@@ -5,7 +5,7 @@ import { useToast } from '../../lib/toast'
 import './admin.css'
 
 interface Acct {
-  user_id: string; username: string | null; name: string | null; client_code: string; status: string; status_message: string | null; last_checked_at: number | null
+  user_id: string; username: string | null; name: string | null; client_code: string; broker?: string; status: string; status_message: string | null; last_checked_at: number | null
   mode: string; effective_mode: string; real_allowed: boolean; real_blockers: string[]; max_lots: number; max_daily_loss: number | null; allowed_symbols: string[]
   mode_changed_at: number | null; mode_changed_by: string | null
 }
@@ -105,8 +105,8 @@ export default function BrokerAdminPage() {
                       <Fragment key={a.user_id}>
                         <tr>
                           <td><b>{a.name ?? a.username ?? a.user_id}</b><div className="sub">{a.username}</div></td>
-                          <td>{a.client_code}</td>
-                          <td><span className={'chip ' + (a.status === 'connected' ? 'ok' : a.status === 'error' ? 'bad' : 'warn')} title={a.status_message ?? ''}>{STATUS[a.status] ?? a.status}</span>
+                          <td>{a.broker === 'sahi' ? <span className="chip muted" title="Only their own Sahi trading key; no Angel One account">Sahi only</span> : a.client_code}</td>
+                          <td>{a.broker === 'sahi' ? <span className={'chip ' + (a.real_blockers.some((b) => b.startsWith('Sahi')) ? 'warn' : 'ok')}>Sahi key</span> : <span className={'chip ' + (a.status === 'connected' ? 'ok' : a.status === 'error' ? 'bad' : 'warn')} title={a.status_message ?? ''}>{STATUS[a.status] ?? a.status}</span>}
                             <div className="sub">{when(a.last_checked_at)}</div></td>
                           <td><span className={'chip ' + (a.effective_mode === 'real' ? 'bad' : 'muted')}>{a.effective_mode === 'real' ? 'REAL' : 'PAPER'}</span>
                             {a.mode === 'real' && a.effective_mode !== 'real' && <div className="sub" title={a.real_blockers.join(' ')}>chose real, blocked</div>}

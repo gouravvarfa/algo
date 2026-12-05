@@ -63,7 +63,7 @@ def save(c, user_id: str, client_code: str, api_key: str, pin: str, totp_secret:
     now = time.time()
     c.execute("INSERT INTO user_broker (user_id, broker, client_code, api_key_enc, pin_enc, totp_enc, mode, status, status_message, last_checked_at, updated_by, updated_at) "
               "VALUES (?, 'angelone', ?, ?, ?, ?, 'paper', 'untested', NULL, NULL, ?, ?) "
-              "ON CONFLICT(user_id) DO UPDATE SET client_code=excluded.client_code, api_key_enc=excluded.api_key_enc, pin_enc=excluded.pin_enc, totp_enc=excluded.totp_enc, "
+              "ON CONFLICT(user_id) DO UPDATE SET broker='angelone', client_code=excluded.client_code, api_key_enc=excluded.api_key_enc, pin_enc=excluded.pin_enc, totp_enc=excluded.totp_enc, "
               "mode='paper', status='untested', status_message=NULL, last_checked_at=NULL, updated_by=excluded.updated_by, updated_at=excluded.updated_at",
               (user_id, client_code, crypto.encrypt(api_key), crypto.encrypt(pin), crypto.encrypt(totp), actor_id, now))
     c.commit()
@@ -78,7 +78,26 @@ def delete(c, user_id: str) -> bool:
 
 
 def row(c, user_id: str):
-    return c.execute("SELECT * FROM user_broker WHERE user_id=?", (user_id,)).fetchone()
+    r = c.execute("SELECT * FROM user_broker WHERE user_id=?", (user_id,)).fetchone()
+    if r is None and ensure_sahi_row(c, user_id):
+        r = c.execute("SELECT * FROM user_broker WHERE user_id=?", (user_id,)).fetchone()
+    return r
+
+
+def ensure_sahi_row(c, user_id: str) -> bool:
+    """A person with only their own Sahi trading key (no Angel One account) still needs the account row that carries the admin's real-access grant,
+    the limits and PAPER / REAL (owner, 5 Dec 2026: 'sahi par api dali hai but real access me admin me kuch nhi aaraha'). broker='sahi', no Angel secrets."""
+    if c.execute("SELECT 1 FROM user_sahi_key WHERE user_id=?", (user_id,)).fetchone() is None:
+        return False
+    n = c.execute("INSERT OR IGNORE INTO user_broker (user_id, broker, client_code, api_key_enc, pin_enc, totp_enc, mode, status, updated_by, updated_at) "
+                  "VALUES (?, 'sahi', '', '', '', '', 'paper', 'untested', 'sahi key', ?)", (user_id, time.time())).rowcount
+    c.commit()
+    return n > 0
+
+
+def ensure_all_sahi_rows(c) -> None:
+    for r in c.execute("SELECT user_id FROM user_sahi_key WHERE user_id NOT IN (SELECT user_id FROM user_broker)").fetchall():
+        ensure_sahi_row(c, r["user_id"])
 
 
 def secrets(r) -> dict:
@@ -100,7 +119,8 @@ def blockers(r) -> list[str]:
     if not r["real_allowed"]:
         out.append("An admin has not allowed real orders for this account.")
     if r["status"] != "connected" and not _sahi_trading(r):
-        out.append("The Angel One login has not been verified (use Test connection).")
+        out.append("Sahi trading key not connected, or market data is not on Sahi (Settings)." if r["broker"] == "sahi"
+                   else "The Angel One login has not been verified (use Test connection).")
     return out
 
 
@@ -137,7 +157,7 @@ def public(r) -> dict:
     if r is None:
         return {"configured": False, "broker": "angelone", "mode": "paper", "effective_mode": "paper", "status": "not_set", "status_message": None,
                 "real_allowed": False, "real_master_on": master, "real_blockers": blockers(None)}
-    return {"configured": True, "broker": r["broker"], "client_code": mask(r["client_code"]), "mode": r["mode"], "effective_mode": effective_mode(r),
+    return {"configured": True, "angel_set": r["broker"] != "sahi", "broker": r["broker"], "client_code": mask(r["client_code"]), "mode": r["mode"], "effective_mode": effective_mode(r),
             "status": r["status"], "status_message": r["status_message"], "last_checked_at": r["last_checked_at"], "updated_at": r["updated_at"],
             "updated_by": r["updated_by"], "real_allowed": bool(r["real_allowed"]), "real_master_on": master, "options_orders": bool(flags.get("real.options")), "real_blockers": blockers(r),
             **limits(r), "mode_changed_at": r["mode_changed_at"], "mode_changed_by": r["mode_changed_by"]}

@@ -15,6 +15,8 @@ def save(c, user_id: str, key_id: str, secret: str, totp_secret: str | None, sta
               "status_message=excluded.status_message, last_checked_at=excluded.last_checked_at, updated_at=excluded.updated_at",
               (user_id, key_id, crypto.encrypt(secret), crypto.encrypt(totp_secret) if totp_secret else None, status, message, now, now))
     c.commit()
+    from app.broker import store
+    store.ensure_sahi_row(c, user_id)            # the row that carries the admin's real-access grant, for a person without Angel One
 
 
 def delete(c, user_id: str) -> bool:

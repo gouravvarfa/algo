@@ -94,6 +94,7 @@ async def my_broker_summary(request: Request, c=Depends(db)):
 # ---- admin: status for everybody, set up / remove for one user. Never a secret. ----------------------------------------------------------
 @router.get("/api/admin/broker")
 def admin_list(actor=Depends(require("users.read")), c=Depends(db)):
+    store.ensure_all_sahi_rows(c)
     rows = c.execute("SELECT b.*, u.username, u.name FROM user_broker b LEFT JOIN users u ON u.id = b.user_id ORDER BY b.updated_at DESC").fetchall()
     return {"accounts": [{**store.public(r), "user_id": r["user_id"], "username": r["username"], "name": r["name"]} for r in rows]}
 
@@ -222,6 +223,7 @@ class MasterBody(BaseModel):
 
 @router.get("/api/admin/broker/overview")
 def admin_overview(actor=Depends(require("users.read")), c=Depends(db)):
+    store.ensure_all_sahi_rows(c)
     rows = c.execute("SELECT b.*, u.username, u.name FROM user_broker b LEFT JOIN users u ON u.id = b.user_id ORDER BY b.updated_at DESC").fetchall()
     accts = [{**store.public(r), "user_id": r["user_id"], "username": r["username"], "name": r["name"]} for r in rows]
     return {"master_on": bool(flags.get("real.enabled")), "can_turn_on": authz.is_owner(actor), "accounts": accts,

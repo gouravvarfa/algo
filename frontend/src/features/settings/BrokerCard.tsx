@@ -4,7 +4,7 @@ import { del, get, post, put } from '../../lib/api'
 import { OrderTicket } from './OrderTicket'
 
 interface Status {
-  configured: boolean; client_code?: string; mode: string; effective_mode: string; status: string; status_message: string | null; last_checked_at?: number | null
+  configured: boolean; angel_set?: boolean; client_code?: string; mode: string; effective_mode: string; status: string; status_message: string | null; last_checked_at?: number | null
   real_allowed: boolean; real_master_on: boolean; options_orders?: boolean; real_blockers: string[]; max_lots?: number; max_daily_loss?: number | null; allowed_symbols?: string[]
 }
 interface Pre { ok: boolean; steps: { name: string; ok: boolean; detail: string }[]; hint: string | null }
@@ -74,7 +74,7 @@ export function BrokerCard() {
         {s && <span className={'chip ' + (s.status === 'connected' ? 'ok' : s.status === 'error' ? 'bad' : 'warn')}>{LABEL[s.status] ?? s.status}</span>}</div>
       <p className="sub">Connect your own Angel One account so this app can read it for you (funds, positions, orders). The buttons here only <b>read</b>: they never place an order.
         Real orders happen only after you switch to <b>REAL</b> below and turn real ON for an instrument on the Top-Bottom page.</p>
-      {s?.configured && !open && (
+      {s?.angel_set && !open && (
         <dl className="kv" style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '6px 16px', alignItems: 'center', margin: '8px 0 12px' }}>
           <dt>Client code</dt><dd>{s.client_code}</dd>
           <dt>Mode</dt><dd><span className={'chip ' + (s.effective_mode === 'real' ? 'bad' : 'muted')}>{s.effective_mode === 'real' ? 'REAL' : 'PAPER'}</span>
@@ -83,7 +83,7 @@ export function BrokerCard() {
           {s.status_message && <><dt>Last problem</dt><dd className="err">{s.status_message}</dd></>}
         </dl>
       )}
-      {(open || !s?.configured) && (
+      {(open || !s?.angel_set) && (
         <form autoComplete="off" onSubmit={(e) => { e.preventDefault(); if (ready) save.mutate() }}
           style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px 16px', maxWidth: 640, marginTop: 4 }}>
           {([['client_code', 'Client code', 'text', 'e.g. A123456'], ['api_key', 'SmartAPI key', 'password', 'from smartapi.angelbroking.com'],
@@ -94,10 +94,10 @@ export function BrokerCard() {
           ))}
           <p className="note" style={{ gridColumn: '1 / -1', margin: 0 }}>🔒 Saved encrypted on the server and never shown again, not even to an admin. To change anything, enter all four again.</p>
           <div className="row" style={{ gridColumn: '1 / -1', gap: 8 }}><button className="btn primary" disabled={!ready || save.isPending}>{save.isPending ? 'Saving…' : 'Save'}</button>
-            {s?.configured && <button type="button" className="btn" onClick={() => { setOpen(false); setErr('') }}>Cancel</button>}</div>
+            {s?.angel_set && <button type="button" className="btn" onClick={() => { setOpen(false); setErr('') }}>Cancel</button>}</div>
         </form>
       )}
-      {s?.configured && !open && (
+      {s?.angel_set && !open && (
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
           <button className="btn" disabled={test.isPending} onClick={() => test.mutate()}>{test.isPending ? 'Checking…' : 'Test connection'}</button>
           <button className="btn" disabled={pre.isPending} title="Checks login, funds, positions, orders, a live price and the margin calculator. Sends no order." onClick={() => pre.mutate()}>{pre.isPending ? 'Running…' : 'Pre-flight check'}</button>
@@ -133,7 +133,7 @@ export function BrokerCard() {
           )}
         </div>
       )}
-      {s?.configured && !open && s.real_allowed && s.options_orders && <OrderTicket symbols={s.allowed_symbols ?? ['NIFTY']} maxLots={s.max_lots ?? 1} canTrade={s.effective_mode === 'real'} />}
+      {s?.angel_set && !open && s.real_allowed && s.options_orders && <OrderTicket symbols={s.allowed_symbols ?? ['NIFTY']} maxLots={s.max_lots ?? 1} canTrade={s.effective_mode === 'real'} />}
       {ok && !err && <p role="status" style={{ color: 'var(--success, #16a34a)', fontWeight: 600 }}>{ok}</p>}
       {err && <p className="err" role="alert" style={{ color: 'var(--danger)' }}>{err}</p>}
       {pre.data && (

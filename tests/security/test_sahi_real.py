@@ -170,3 +170,15 @@ async def test_an_open_angel_one_position_stays_with_angel_one_whatever_the_stra
     a["position"] = None
     assert env.rt.on_sahi(a) is True
     assert env.rt.has_open(env.db, env.uid) == []
+
+
+def test_a_person_with_only_a_sahi_key_shows_up_for_the_admins_real_access(env):
+    from app.broker import sahi_keys, store
+    uid = "u-sahi-only"
+    assert env.db.execute("SELECT 1 FROM user_broker WHERE user_id=?", (uid,)).fetchone() is None
+    sahi_keys.save(env.db, uid, "pk_x", "sk_x", None)
+    r = store.row(env.db, uid)
+    assert r is not None and r["broker"] == "sahi" and r["real_allowed"] == 0 and r["mode"] == "paper"
+    store.grant(env.db, uid, True, 1, None, None, "admin")
+    assert store.row(env.db, uid)["real_allowed"] == 1
+    assert store.public(store.row(env.db, uid))["angel_set"] is False

@@ -39,7 +39,7 @@ def _order(o: dict) -> dict:
 
 async def login(c, user_id: str) -> ao.AngelOneSession:
     r = store.row(c, user_id)
-    if r is None:
+    if r is None or r["broker"] == "sahi":
         raise store.BrokerError(404, "NOT_SET", "No Angel One account is set up for this user.")
     return await ao.login(**store.secrets(r))
 
