@@ -3,7 +3,8 @@
 Two paper engines run side by side:
   * the Angel One engine: everybody on Angel One, every MCX (gold / silver) strategy, and EVERY real order. Nothing here changes it.
   * the Sahi engine (only once the admin has saved a Sahi API key): the NSE / NFO strategies of the people who chose Sahi, with Sahi candles and
-    Sahi live ticks, its own files under data/sahi/, and no shadow account and no real-order executor attached. It can never send an order.
+    Sahi live ticks, its own files under data/sahi/, no shadow account. Its strategies feed the SAME real executor as Angel One's: a person on Sahi who
+    saved their OWN Sahi API key trades real in their own Sahi account (NSE / NFO); without that key Sahi is charts and paper only.
 MCX stays on Angel One for everybody: Sahi's tick stream has no MCX segment.
 
 Rules that keep real money on Angel One: a person whose account is in effective REAL mode cannot switch to Sahi, and a person on Sahi cannot switch
@@ -90,7 +91,17 @@ def _write(c, user_id: str, value: str) -> None:
 def real_blocked_by_source(user_id: str, c=None) -> str | None:
     """Why REAL may not be switched on because of the data source (None = no objection)."""
     if source_of(user_id, c) == SAHI:
-        return "Real orders follow Angel One market data. Switch Market data to Angel One first (Settings)."
+        from app.broker import sahi_keys
+        close = c is None
+        if close:
+            from app.db import platform_db
+            c = platform_db.connect()
+        try:
+            if not sahi_keys.connected(c, user_id):
+                return "On Sahi, real orders go to your own Sahi account: save your own Sahi API key first (Settings, Sahi trading key)."
+        finally:
+            if close:
+                c.close()
     return None
 
 
@@ -284,6 +295,7 @@ class EngineGroup:
                         index_tokens={}, ticker_indices={})
         for fn in self.feed.listeners:
             e.feed.listeners.append(fn)
+        e.real = getattr(self.angel, "real", None)       # one real executor: it sends each order to the broker of the instrument's contract
         self.sahi = e
         e.start()
         self._idx_task = asyncio.ensure_future(attach_sahi_indices(e))
@@ -382,7 +394,8 @@ def _uid(request: Request) -> str:
 @router.get("/api/me/data-source")
 def get_my_source(request: Request, c=Depends(db)):
     uid = _uid(request)
-    return {"source": source_of(uid, c), "sahi_available": bool(group is not None and group.sahi is not None),
+    from app.broker import sahi_keys
+    return {"source": source_of(uid, c), "sahi_available": bool(group is not None and group.sahi is not None), "sahi_trading": sahi_keys.connected(c, uid),
             "sahi_configured": sahi_credential_store.is_configured()}
 
 
@@ -394,12 +407,16 @@ async def put_my_source(body: SourceBody, request: Request, c=Depends(db)):
     cur = source_of(uid, c)
     if body.source == cur:
         return {"source": cur, "moved": [], "kept": []}
-    if body.source == SAHI:
-        if group.sahi is None:
-            raise HTTPException(409, "Sahi market data is not set up yet: the admin has to save a Sahi API key first.")
-        from app.broker import store
-        if store.effective_mode(store.row(c, uid)) == "real":
-            raise HTTPException(409, "Your account is in REAL mode, which follows Angel One. Switch back to PAPER first.")
+    if body.source == SAHI and group.sahi is None:
+        raise HTTPException(409, "Sahi market data is not set up yet: the admin has to save a Sahi API key first.")
+    from app.broker import store
+    if store.effective_mode(store.row(c, uid)) == "real":
+        # real orders follow the source (Angel One, or the person's own Sahi account): never changed under a live account
+        raise HTTPException(409, "Your account is in REAL mode. Switch back to PAPER first, change the market data, then turn REAL on again.")
+    rt = getattr(group.angel, "real", None)
+    busy = rt.has_open(c, uid) if rt is not None else []
+    if busy:
+        raise HTTPException(409, f"A real position or order is still open in {', '.join(busy)}. Close it first: it belongs to the broker it was opened at.")
     result = await move_strategies(group, uid, body.source)
     _write(c, uid, body.source)
     from app.db import audit
@@ -413,6 +430,56 @@ class SahiKeyBody(BaseModel):
     key_id: str = Field(min_length=6, max_length=200, pattern=r"^pk_[A-Za-z0-9_\-]+$")
     secret: str = Field(min_length=10, max_length=500)
     totp_secret: str | None = Field(default=None, max_length=200)
+
+
+# ------------------------------------------------------------------------------------------------------------------ a person's OWN key (real orders)
+@router.get("/api/me/sahi-key")
+def my_sahi_key(request: Request, c=Depends(db)):
+    from app.broker import sahi_keys
+    return sahi_keys.public(sahi_keys.row(c, _uid(request)))
+
+
+@router.put("/api/me/sahi-key")
+async def my_sahi_key_save(body: SahiKeyBody, request: Request, c=Depends(db)):
+    """A person's own Sahi API key, for REAL orders in their own Sahi account. Saved only after Sahi minted a token with the order scopes AND
+    answered a funds read with it. Nothing is ordered here. The secret and the TOTP key are encrypted and never sent back."""
+    from app.broker import sahi_broker, sahi_keys
+    from app.providers.sahi_client import TRADE_SCOPES, SahiApiError, SahiClient
+    from app.services.sahi_credential_store import SahiCredentials
+    uid = _uid(request)
+    totp = (body.totp_secret or "").replace(" ", "").upper() or None
+    creds = SahiCredentials(key_id=body.key_id.strip(), secret=body.secret.strip(), totp_secret=totp)
+    try:
+        cl = SahiClient(creds=lambda: creds, scopes=TRADE_SCOPES)
+        await cl.token()
+        await cl.call("GET", "/v1/funds", "funds")
+    except SahiApiError as exc:
+        hint = " The key needs the scopes orders.write, orders.read, positions.read and funds.read (chosen when the key is made)." if exc.status in (401, 403) else ""
+        raise HTTPException(400, f"Sahi did not accept this key: {exc}.{hint}")
+    sahi_keys.save(c, uid, creds.key_id, creds.secret, totp)
+    sahi_broker.forget(uid)
+    from app.db import audit
+    audit.append(c, "me.sahi_key", actor_id=uid, actor_role=(getattr(request.state, "user", None) or {}).get("role", ""), target_type="user", target_id=uid,
+                 detail={"totp": bool(totp), "action": "saved"})
+    return sahi_keys.public(sahi_keys.row(c, uid))
+
+
+@router.delete("/api/me/sahi-key")
+def my_sahi_key_remove(request: Request, c=Depends(db)):
+    from app.broker import sahi_broker, sahi_keys, store
+    uid = _uid(request)
+    rt = getattr(getattr(group, "angel", None), "real", None) if group is not None else None
+    busy = rt.has_open(c, uid) if rt is not None else []
+    if busy and source_of(uid, c) == SAHI:
+        raise HTTPException(409, f"A real position or order is still open in {', '.join(busy)}: close it first, the app needs this key to manage it.")
+    if source_of(uid, c) == SAHI and store.effective_mode(store.row(c, uid)) == "real":
+        store.set_mode(c, uid, "paper", "sahi key removed")
+    sahi_keys.delete(c, uid)
+    sahi_broker.forget(uid)
+    from app.db import audit
+    audit.append(c, "me.sahi_key", actor_id=uid, actor_role=(getattr(request.state, "user", None) or {}).get("role", ""), target_type="user", target_id=uid,
+                 detail={"action": "removed"})
+    return {"configured": False}
 
 
 @router.get("/api/admin/sahi")

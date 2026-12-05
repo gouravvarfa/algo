@@ -40,7 +40,7 @@ export default function SahiPage() {
   return (
     <div className="page">
       <h1 className="srcchip"><SahiLogo size={26} decorative /> Sahi market data</h1>
-      <p className="sub">The second market-data source (paper only; real orders always use Angel One). Measured on the app's own calls; nothing extra is sent. Refreshes every 15 seconds.
+      <p className="sub">The second market-data source (one admin key for everybody's charts and paper; a person's REAL orders on Sahi use their own Sahi trading key). Measured on the app's own calls; nothing extra is sent. Refreshes every 15 seconds.
         The key itself is set in <Link to="/settings">Settings</Link>.</p>
 
       <div className="card">

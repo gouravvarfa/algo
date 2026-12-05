@@ -40,7 +40,7 @@ def _choose(db, uid, value):
 
 def test_angel_one_is_the_default_and_sahi_needs_the_admins_key(db, new_client):
     u, c = _user(db, new_client)
-    assert c.get("/api/me/data-source").json() == {"source": "angel", "sahi_available": False, "sahi_configured": False}
+    assert c.get("/api/me/data-source").json() == {"source": "angel", "sahi_available": False, "sahi_trading": False, "sahi_configured": False}
     assert api(c, "PUT", "/api/me/data-source", json={"source": "sahi"}).status_code == 503           # no engine at all
     g = data_source.EngineGroup(FakeEngine("angel"))
     data_source.group = g
@@ -66,11 +66,16 @@ def test_switching_to_sahi_moves_the_nse_strategies_and_is_remembered(db, new_cl
     assert api(c, "PUT", "/api/me/data-source", json={"source": "angel"}).json()["moved"][0]["symbol"] == "RELIANCE"
 
 
-def test_a_person_on_sahi_cannot_switch_to_real(db, new_client):
+def test_a_person_on_sahi_trades_real_only_with_their_own_sahi_key(db, new_client):
+    """Owner, 5 Dec 2026: a person who saves their own Sahi API key can turn REAL on; until then Sahi is charts (and paper) only."""
+    from app.broker import sahi_keys
     u, c = _user(db, new_client)
     _choose(db, u.id, "sahi")
     r = api(c, "PUT", "/api/me/broker/mode", json={"mode": "real", "password": PASSWORD})
-    assert r.status_code == 409 and "Angel One" in r.json()["message"]
+    assert r.status_code == 409 and "own Sahi API key" in r.json()["message"]
+    sahi_keys.save(db, u.id, "pk_mine_1234", "sahi_sk_mine_secret", None)
+    assert data_source.real_blocked_by_source(u.id, db) is None
+    assert c.get("/api/me/sahi-key").json()["configured"] is True and "secret" not in c.get("/api/me/sahi-key").text
     _choose(db, u.id, "angel")
     assert data_source.real_blocked_by_source(u.id) is None
 

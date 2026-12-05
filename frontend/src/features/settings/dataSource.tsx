@@ -3,7 +3,7 @@ import { get, put } from '../../lib/api'
 import { AngelMark } from './BrokerCard'
 
 export type SourceName = 'angel' | 'sahi'
-export interface Source { source: SourceName; sahi_available: boolean; sahi_configured: boolean }
+export interface Source { source: SourceName; sahi_available: boolean; sahi_configured: boolean; sahi_trading?: boolean }
 export interface Switch { source: string; moved: { symbol: string }[]; kept: { symbol: string; why: string }[] }
 
 /** Sahi's mark (three magenta waves on a light tile), drawn here so no image has to be fetched. */
@@ -24,7 +24,7 @@ export function SahiLogo({ size = 16, title = 'Sahi', decorative = false }: { si
 export const sourceLabel = (s: string | undefined) => (s === 'sahi' ? 'Sahi' : 'Angel One')
 
 const CONFIRM: Record<SourceName, string> = {
-  sahi: 'Switch your charts and paper strategies to Sahi market data?\n\nYour NSE / F&O strategies move to Sahi and their paper history is worked out again from Sahi candles. Gold / silver stay on Angel One. Real orders are not possible while you are on Sahi.',
+  sahi: 'Switch your charts and paper strategies to Sahi market data?\n\nYour NSE / F&O strategies move to Sahi and their paper history is worked out again from Sahi candles. Gold / silver stay on Angel One. REAL orders on Sahi go to your own Sahi account and need your own Sahi trading key (Settings).',
   angel: 'Switch your charts and paper strategies back to Angel One market data?\n\nYour strategies move back and their paper history is worked out again from Angel One candles.',
 }
 
@@ -57,7 +57,7 @@ export function DataSourceSwitch() {
   if (!s) return null
   const sahiOff = !s.sahi_available && s.source !== 'sahi'
   return (
-    <span className="seg dssw" title="Market data for your charts and paper strategies. Gold / silver always use Angel One; real orders need Angel One.">
+    <span className="seg dssw" title="Market data for your charts and paper strategies. Gold / silver always use Angel One; REAL on Sahi needs your own Sahi trading key.">
       <button className={s.source === 'angel' ? 'on' : ''} disabled={sw.isPending} onClick={() => choose('angel')} aria-pressed={s.source === 'angel'}><AngelMark size={15} decorative /> Angel One</button>
       <button className={s.source === 'sahi' ? 'on' : ''} disabled={sw.isPending || sahiOff} onClick={() => choose('sahi')} aria-pressed={s.source === 'sahi'}
         title={sahiOff ? 'Sahi is not set up yet (the admin saves the Sahi key in Settings).' : 'Use Sahi market data'}>

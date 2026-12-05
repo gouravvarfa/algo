@@ -99,9 +99,26 @@ def blockers(r) -> list[str]:
         out.append("Real orders are switched off for everyone (master switch).")
     if not r["real_allowed"]:
         out.append("An admin has not allowed real orders for this account.")
-    if r["status"] != "connected":
+    if r["status"] != "connected" and not _sahi_trading(r):
         out.append("The Angel One login has not been verified (use Test connection).")
     return out
+
+
+def _sahi_trading(r) -> bool:
+    """A person on Sahi market data with their own verified Sahi key: their NSE / NFO real orders go to Sahi, so Angel One's login is not needed for them."""
+    try:
+        from app import data_source
+        from app.broker import sahi_keys
+        from app.db import platform_db
+        if data_source.source_of(r["user_id"]) != data_source.SAHI:
+            return False
+        c = platform_db.connect()
+        try:
+            return sahi_keys.connected(c, r["user_id"])
+        finally:
+            c.close()
+    except Exception:
+        return False
 
 
 def effective_mode(r) -> str:

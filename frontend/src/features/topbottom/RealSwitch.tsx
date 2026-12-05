@@ -9,7 +9,7 @@ import { useToast } from '../../lib/toast'
 
 interface Item { instrument_id: string; symbol: string; real_on: boolean; real_effective: boolean; real_lots: number; lot_size: number; paper_lots: number; approved?: boolean }
 interface TbState {
-  instrument_id: string; position: { side: string; qty: number; contract: string; entry_price: number | null; entry_at?: string; restored?: { closed_at: number; reentered_at: number; at: string } } | null; pending_entry: boolean; halted: string | null; stop_target: number | null
+  instrument_id: string; position: { side: string; qty: number; contract: string; entry_price: number | null; entry_at?: string; restored?: { closed_at: number; reentered_at: number; at: string } } | null; pending_entry: boolean; halted: string | null; checking?: boolean; no_stop?: boolean; stop_target: number | null
   released: boolean; exiting?: boolean; missed: { at: string; reason: string }[]; events: { at: string; text: string }[]; orders: { id: string; role: string; side: string; qty: number; type: string; price: number | null; trigger: number | null; state: string }[]
 }
 interface Data { account_mode: string; real_allowed: boolean; max_lots: number; blockers: string[]; instruments: Item[] }
@@ -25,7 +25,7 @@ export function RealSwitch({ instrumentId, symbol }: { instrumentId: string; sym
   const tb = useQuery({ queryKey: ['broker-tb'], queryFn: () => get<{ instruments: TbState[] }>('/api/me/broker/tb'), enabled: !ds.readOnly, refetchInterval: 10_000, retry: false })
   const clear = useMutation({
     mutationFn: () => post(`/api/me/broker/tb/${instrumentId}/clear-halt`),
-    onSuccess: () => { toast('Halt cleared. Orders can go out again.'); void qc.invalidateQueries({ queryKey: ['broker-tb'] }) },
+    onSuccess: () => { toast('Noted. The app first reads your position at Angel One (in market hours), matches it, then carries on. No order goes out before that.'); void qc.invalidateQueries({ queryKey: ['broker-tb'] }) },
     onError: (e) => toast(e instanceof ApiError ? e.message : 'Could not clear the halt'),
   })
   const exit = useMutation({
@@ -71,7 +71,7 @@ export function RealSwitch({ instrumentId, symbol }: { instrumentId: string; sym
           <button className="rp-btn" disabled title="An admin approves real orders per symbol: Admin → Broker & Real">Ask admin to approve</button>
         </div>
       </div>
-      {st && <TbStatus st={st} onClear={() => { if (window.confirm('Have you looked at your Angel One orders and positions? Clearing the halt lets the app send orders again.')) clear.mutate() }} clearing={clear.isPending} />}
+      {st && <TbStatus st={st} onClear={() => { if (window.confirm('Have you looked at your Angel One orders and positions? The app will read your position at Angel One first (in market hours) and take it as the truth: if its position is no longer there it becomes flat and buys / sells nothing. Only then can orders go out again.')) clear.mutate() }} clearing={clear.isPending} />}
     </div>
   )
   const on = it.real_on && accountReal
@@ -108,7 +108,7 @@ Real orders go OFF for this instrument, the stop is cancelled and the open real 
       {on && marginLine && <div className="rp-foot">{marginLine}</div>}
       {ticket && <RealTicket symbol={symbol} contract={mg.data?.contract ?? ''} lotSize={it.lot_size} maxLots={d.max_lots} lots={lots} setLots={setPickLots} m={mg.data}
         busy={set.isPending} onClose={() => setTicket(false)} onArm={() => set.mutate(true, { onSuccess: () => setTicket(false) })} />}
-      {st && <TbStatus st={st} onClear={() => { if (window.confirm('Have you looked at your Angel One orders and positions? Clearing the halt lets the app send orders again.')) clear.mutate() }} clearing={clear.isPending} />}
+      {st && <TbStatus st={st} onClear={() => { if (window.confirm('Have you looked at your Angel One orders and positions? The app will read your position at Angel One first (in market hours) and take it as the truth: if its position is no longer there it becomes flat and buys / sells nothing. Only then can orders go out again.')) clear.mutate() }} clearing={clear.isPending} />}
     </div>
   )
 }
@@ -137,9 +137,17 @@ function TbStatus({ st, onClear, clearing }: { st: TbState; onClear: () => void;
     <div style={{ flexBasis: '100%', display: 'grid', gap: 4 }}>
       {st.halted && (
         <div role="alert" style={{ padding: 10, border: '1px solid var(--danger)', borderRadius: 8, background: 'var(--danger-soft)' }}>
-          <b>Halted: no order will be sent.</b> <span className="sub">{st.halted}</span>
-          <div><button className="btn sm" disabled={clearing} onClick={onClear}>I checked Angel One: carry on</button></div>
+          <b>{st.checking ? 'Checking with Angel One: no order will be sent yet.' : 'Halted: no order will be sent.'}</b> <span className="sub">{st.halted}</span>
+          {!st.checking && <div><button className="btn sm" disabled={clearing} onClick={onClear}>I checked Angel One: carry on</button></div>}
         </div>
+      )}
+      {st.no_stop && !st.halted && !st.exiting && (
+        <div role="alert" style={{ padding: 10, border: '1px solid var(--warn, #d98e04)', borderRadius: 8 }}>
+          <b>No stop order at Angel One for this position right now.</b> <span className="sub">The app places it again in the market hours (an exchange can cancel resting orders, e.g. MCX at the end of the day). If the market is open and this stays, check Angel One.</span>
+        </div>
+      )}
+      {st.no_stop && st.halted && p && (
+        <div className="sub err">This position has NO stop order while halted. Square off at Angel One if you are unsure.</div>
       )}
       <div className="sub">
         {p ? <>Real position: <b>{p.side} {p.qty}</b> {p.contract} at {p.entry_price ?? '–'}{p.entry_at ? ` (since ${p.entry_at.slice(0, 16)})` : ''}{st.stop_target != null ? ` · stop ${st.stop_target}` : ''}

@@ -30,9 +30,10 @@ API_BASE = "https://direct.sahi.com"
 AUTH_BASE = "https://apis.sahi.com"
 MINT_PATH = "/api/v1/apikeys/token"
 USER_AGENT = "algo-trading-app/1.0 python-httpx"     # the stream's CDN refuses an upgrade without a User-Agent (SDK ws_client.py); sent on REST too
-SCOPES = ["marketdata.read"]                         # market data only: this app never asks Sahi for order rights
+SCOPES = ["marketdata.read"]                         # the admin's key: market data only, it never gets order rights
+TRADE_SCOPES = ["orders.write", "orders.read", "positions.read", "funds.read"]   # a person's OWN key, for real orders in their own Sahi account
 MAX_CANDLES = 2500                                   # per response (docs); a longer range is paged backwards
-MIN_GAP = {"candles": 0.55, "ltp": 1.05, "quotes": 1.05}   # seconds between calls of one group (2/s and 1/s, with a small margin)
+MIN_GAP = {"candles": 0.55, "ltp": 1.05, "quotes": 1.05, "orders": 0.15, "reads": 0.25, "funds": 1.05}   # seconds between calls of one group (2/s and 1/s, with a small margin)
 TOKEN_EARLY_S = 120                                  # mint a new token this long before the old one expires
 SIZES = {"ONE_MINUTE": "1m", "THREE_MINUTE": "3m", "FIVE_MINUTE": "5m", "FIFTEEN_MINUTE": "15m", "THIRTY_MINUTE": "30m",
          "ONE_HOUR": "1h", "ONE_DAY": "1d"}           # the app's (Angel One) interval names -> Sahi candle sizes
@@ -81,9 +82,10 @@ def _parse_expiry(raw: Any) -> dt.datetime:
         return dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
 
 
-async def mint(key_id: str, secret: str, totp_secret: str | None = None, transport: httpx.AsyncBaseTransport | None = None) -> SahiToken:
+async def mint(key_id: str, secret: str, totp_secret: str | None = None, transport: httpx.AsyncBaseTransport | None = None,
+               scopes: list[str] | None = None) -> SahiToken:
     """One token for the day. A TOTP key sends the current 6-digit code; a Regular key must not send one (docs)."""
-    body: dict[str, Any] = {"key_id": key_id, "secret": secret, "scopes": SCOPES}
+    body: dict[str, Any] = {"key_id": key_id, "secret": secret, "scopes": scopes or SCOPES}
     if totp_secret:
         from app.providers.angelone_client import generate_totp
         body["totp"] = generate_totp(totp_secret)
@@ -117,8 +119,9 @@ class SahiClient:
     """One cached token for the whole server, a gap between calls of the same group, one re-mint on a 401."""
 
     def __init__(self, creds: Callable[[], sahi_credential_store.SahiCredentials | None] = sahi_credential_store.get_credentials,
-                 transport: httpx.AsyncBaseTransport | None = None, sleep=asyncio.sleep, clock=time.monotonic) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None, sleep=asyncio.sleep, clock=time.monotonic, scopes: list[str] | None = None) -> None:
         self._creds, self._transport, self._sleep, self._clock = creds, transport, sleep, clock
+        self._scopes = scopes
         self._token: SahiToken | None = None
         self._mint_lock = asyncio.Lock()
         self._gate: dict[str, tuple[asyncio.Lock, list[float]]] = {}
@@ -137,7 +140,7 @@ class SahiClient:
                 c = self._creds()
                 if c is None:
                     raise SahiNotConfigured("No Sahi API key is set (admin: Settings, Sahi data key).")
-                self._token = await mint(c.key_id, c.secret, c.totp_secret, transport=self._transport)
+                self._token = await mint(c.key_id, c.secret, c.totp_secret, transport=self._transport, scopes=self._scopes)
                 self.mints += 1
                 now = time.time()
                 self.mint_times = [t for t in self.mint_times if now - t < 86400] + [now]
@@ -177,6 +180,11 @@ class SahiClient:
             g[1][0] = max(g[1][0], self._clock())
 
     async def get(self, path: str, params: Any, group: str) -> dict:
+        return await self.call("GET", path, group, params=params)
+
+    async def call(self, method: str, path: str, group: str, params: Any = None, body: dict | None = None) -> dict:
+        """One REST call. A 401 mints once and repeats; a 429 waits once and repeats (both mean Sahi did not take the request). A network error
+        raises SahiApiError with status None: for an ORDER write that means the outcome is unknown (the caller treats it so)."""
         relogged = limited = False
         while True:
             tok = await self.token()
@@ -185,7 +193,7 @@ class SahiClient:
             t0 = time.perf_counter()
             async with httpx.AsyncClient(timeout=20.0, transport=self._transport, headers={"User-Agent": USER_AGENT}) as client:
                 try:
-                    resp = await client.get(API_BASE + path, params=params, headers={"Authorization": f"Bearer {tok}"})
+                    resp = await client.request(method, API_BASE + path, params=params, json=body, headers={"Authorization": f"Bearer {tok}"})
                 except httpx.HTTPError as exc:
                     self.last_error = f"network: {exc}"
                     self._note(group, (time.perf_counter() - t0) * 1000, self.last_error)
@@ -204,13 +212,15 @@ class SahiClient:
                 self._note(group, ms, str(e), limited=True)
                 await self._sleep(min(5.0, max(0.5, e.retry_after if e.retry_after is not None else 1.0)))
                 continue
-            if resp.status_code != 200:
+            if resp.status_code not in (200, 201, 204):
                 e = _err(resp, path)
                 self.last_error = str(e)
                 self._note(group, ms, str(e), limited=resp.status_code == 429)
                 raise e
             self.last_error = None
             self._note(group, ms)
+            if resp.status_code == 204 or not resp.content:
+                return {}
             return resp.json()
 
     async def candles(self, instrument_id: int, size: str, start: dt.datetime, end: dt.datetime, max_pages: int = 40,

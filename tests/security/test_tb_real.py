@@ -378,7 +378,10 @@ async def test_a_request_with_no_clear_answer_halts_the_instrument_until_a_perso
     env.fb.place_error = None
     await go(env, env.ev("ENTRY", "BUY"), now=secs(30))
     assert env.fb.n == 0                                                                                   # halted: nothing more is sent
-    assert env.rt.clear_halt(env.db, env.uid, IID, "tbtrader") is True and env.state()["halted"] is None
+    assert env.rt.clear_halt(env.db, env.uid, IID, "tbtrader") is True
+    assert env.state()["halted"].startswith("Cleared by tbtrader") and env.fb.n == 0                    # not lifted yet: Angel One is read first
+    await env.rt.tick(secs(60))
+    assert env.state()["halted"] is None and any("HALT LIFTED" in e["text"] for e in env.state()["events"])   # then the waiting entry carries on, as before
 
 
 @async_test
@@ -480,8 +483,9 @@ def test_people_and_admins_can_see_the_executor_state_and_a_person_can_clear_a_h
     assert [x["username"] for x in c_admin.get("/api/admin/broker/tb").json()["instruments"]] == ["usertb"]
     assert c_user.get("/api/admin/broker/tb").status_code == 403
     assert api(c_user, "POST", f"/api/me/broker/tb/{IID}/clear-halt").status_code == 200
-    assert c_user.get("/api/me/broker/tb").json()["instruments"][0]["halted"] is None
-    assert api(c_user, "POST", f"/api/me/broker/tb/{IID}/clear-halt").status_code == 404
+    row = c_user.get("/api/me/broker/tb").json()["instruments"][0]
+    assert row["checking"] is True and row["halted"].startswith("Cleared by")                 # lifted only after Angel One's positions are read
+    assert api(c_user, "POST", f"/api/me/broker/tb/{IID}/clear-halt").status_code == 200   # asking again changes nothing
 
 
 @async_test
@@ -1256,3 +1260,67 @@ async def test_a_breakeven_stop_gapped_through_at_the_open_is_exited_at_once_not
     a = env.state()
     assert a["position"] is None and a["pending_entry"] is None and env.fb.n_open() == 0
     assert (t916 + dt.timedelta(seconds=6)) < TUE.replace(minute=30)                         # well before the 15-minute candle completes
+
+
+async def _held_and_halted(env):
+    """BUY 30 held with its stop resting, then halted by a positions mismatch."""
+    env.sync(None)
+    await go(env, env.ev("ENTRY", "BUY"))
+    env.fb.fill(env.fb.last("entry")[0], 50002.5)
+    env.sync(PAPER_BUY, MON)
+    await env.rt.tick(secs(5))
+    assert env.state()["position"]["qty"] == 30 and env.fb.last("stop")[0] is not None
+    a = env.state()
+    env.rt._halt(env.db, a, secs(6), "Angel One shows a net quantity of 0 in X but this app holds 30. If you changed your own position in this contract, check it, then clear the halt.")
+    return a
+
+
+@async_test
+async def test_clearing_a_halt_when_the_position_is_gone_at_angel_one_makes_the_app_flat_and_sends_nothing(env):
+    """4 Dec 2026, Yogesh GOLDTEN: the app held BUY 10 that Angel One no longer had. Lifting the halt as it was would have sent a stop / exit for a
+    position that did not exist (a SELL opening a short). Now the clear reads Angel One first: the app becomes flat, its stop is cancelled, nothing is placed."""
+    await _held_and_halted(env)
+    stop_id = env.fb.last("stop")[0]
+    for o in env.fb.orders.values():                                  # squared off at Angel One by hand: net 0
+        if o["status"] == "complete":
+            o["status"] = "cancelled"
+    placed = env.fb.n
+    env.rt.clear_halt(env.db, env.uid, IID, "tbtrader")
+    await env.rt.tick(secs(70))
+    a = env.state()
+    assert a["halted"] is None and a["position"] is None
+    assert env.fb.n == placed and ("cancel", stop_id) in env.fb.calls          # no order placed; the stop of the gone position is cancelled
+    assert any("FLAT" in e["text"] for e in a["events"])
+    await env.rt.tick(secs(100))
+    assert env.fb.n == placed and env.state()["halted"] is None                # and nothing on the rounds after
+
+
+@async_test
+async def test_clearing_a_halt_when_angel_one_still_holds_the_position_carries_on(env):
+    await _held_and_halted(env)
+    env.rt.clear_halt(env.db, env.uid, IID, "tbtrader")
+    await env.rt.tick(secs(70))
+    a = env.state()
+    assert a["halted"] is None and a["position"]["qty"] == 30 and env.fb.last("stop")[0] is not None
+    assert any("as expected" in e["text"] for e in a["events"])
+
+
+@async_test
+async def test_clearing_a_halt_with_an_extra_quantity_at_angel_one_takes_it_as_held_by_hand(env):
+    await _held_and_halted(env)
+    env.fb.n += 1
+    env.fb.orders["H1"] = {"orderid": "H1", "status": "complete", "averageprice": "50000", "text": "", "p": {"quantity": "60", "transactiontype": "SELL", "tradingsymbol": CONTRACT, "ordertype": "MARKET"}}
+    env.rt.clear_halt(env.db, env.uid, IID, "tbtrader")                        # Angel One: +30 (ours) - 60 (by hand) = -30, opposite side to ours
+    await env.rt.tick(secs(70))
+    a = env.state()
+    assert a["halted"] is None and a["position"] is None and a["baseline"][CONTRACT] == -30   # ours is not there any more: flat, the -30 is the person's
+
+
+@async_test
+async def test_a_cleared_halt_waits_for_the_market_hours_before_reading_angel_one(env):
+    await _held_and_halted(env)
+    env.rt.clear_halt(env.db, env.uid, IID, "tbtrader")
+    sat = dt.datetime(2026, 11, 14, 11, 0)
+    await env.rt.tick(sat)
+    assert env.state()["halted"].startswith("Cleared by") and env.state()["position"]["qty"] == 30
+    assert env.rt.view(env.db, env.uid)[0]["checking"] is True

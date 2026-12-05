@@ -222,8 +222,11 @@ class _RoundBroker:
 
 
 class RealTB:
-    def __init__(self, broker_for=angel_broker_for) -> None:
+    def __init__(self, broker_for=angel_broker_for, sahi_broker_for=None) -> None:
         self.broker_for = broker_for
+        if sahi_broker_for is None:
+            from app.broker.sahi_broker import sahi_broker_for
+        self.sahi_broker_for = sahi_broker_for          # a person on Sahi: NSE / NFO real orders go to their own Sahi account (MCX stays on Angel One)
         self.state: dict[tuple[str, str], dict] = {}
         self.snaps: dict[str, dict] = {}
         self.queue: list[dict] = []
@@ -232,6 +235,27 @@ class RealTB:
         self._fail_since: dict[str, dt.datetime] = {}               # per person: since when every round's first Angel One read has failed
         self._relogin_at: dict[str, dt.datetime] = {}
         self._wake = asyncio.Event()                                 # a signal arrived: the next round starts at once, not after TICK_S
+
+    def on_sahi(self, a: dict) -> bool:
+        """Is this instrument's real trading at Sahi? Its contract tokens tell: Sahi's are 'S' + id, never an Angel One token."""
+        from app.providers.sahi_scrip_master import is_sahi_token
+        # what is OPEN decides (the broker that holds it); only with nothing open does the strategy's current contract decide
+        held = [(a.get("position") or {}).get("token")] + [o.get("token") for o in a.get("orders", []) if o["state"] in TRACKED]
+        held += [((a.get("pending_entry") or {}).get("contract") or {}).get("token")]
+        for t in held:
+            if t:
+                return is_sahi_token(t)
+        t = ((self.snaps.get(a["instrument_id"]) or {}).get("instrument") or {}).get("token")
+        return bool(t) and is_sahi_token(t)
+
+    def has_open(self, c, user_id: str) -> list[str]:
+        """The person's instruments with a real position, a waiting entry or a live order (a market-data switch must wait for these)."""
+        out = []
+        for r in c.execute("SELECT state_json FROM real_tb_state WHERE user_id=?", (user_id,)):
+            a = self.state.get((user_id, json.loads(r["state_json"])["instrument_id"])) or json.loads(r["state_json"])
+            if a.get("position") or a.get("pending_entry") or self._unsettled(a):
+                out.append(a["symbol"])
+        return out
 
     # ------------------------------------------------------------------ what the paper engine tells us (cheap, synchronous, never raises into it)
     def handle(self, events: list[dict], snap: dict, now: dt.datetime) -> None:
@@ -737,7 +761,7 @@ class RealTB:
     async def _step(self, c, uid: str, iid: str, sym: str, now: dt.datetime, memo: dict | None = None) -> None:
         row = c.execute("SELECT real_on, changed_at FROM user_instrument_real WHERE user_id=? AND instrument_id=?", (uid, iid)).fetchone()
         a = self._acct(c, uid, iid, sym, row["changed_at"] if row else 0)
-        busy = bool(a["position"] or a["pending_entry"] or self._unsettled(a) or a.get("_cancel_entry") or a.get("expect_flat"))
+        busy = bool(a["position"] or a["pending_entry"] or self._unsettled(a) or a.get("_cancel_entry") or a.get("expect_flat") or a.get("resync"))
         if not busy and row is not None and row["real_on"]:
             try:
                 await self._restore_check(c, a, iid, row, now)
@@ -759,7 +783,11 @@ class RealTB:
             return
         a["polled_at"] = _s(now)
         try:
-            broker = _RoundBroker(await self.broker_for(c, uid), memo if memo is not None else {})
+            memo = memo if memo is not None else {}
+            if self.on_sahi(a):
+                broker = _RoundBroker(await self.sahi_broker_for(c, uid), memo.setdefault("sahi", {}))
+            else:
+                broker = _RoundBroker(await self.broker_for(c, uid), memo.setdefault("angel", {}))
             book = {str(o.get("orderid")): o for o in await broker.book()}
         except Exception as exc:
             self._unreachable(c, a, uid, exc, now)
@@ -767,6 +795,8 @@ class RealTB:
             return
         self._fail_since.pop(uid, None)
         await self._update_orders(c, a, book, now)
+        if a.get("resync"):                                                 # a person cleared the halt: Angel One's position first (real switch on or off)
+            await self._resync(c, broker, a, now)
         if a.get("manual_exit") and not a["position"]:
             a.pop("manual_exit", None)
         if a.get("manual_exit") and not a["halted"]:                       # the person pressed Exit now: drop any entry, then close with a LIMIT order
@@ -1315,10 +1345,73 @@ class RealTB:
             self.state[(user_id, inst_id)] = a
         if not a["halted"]:
             return False
-        self._ev(a, now_ist(), f"halt cleared by {actor}: {a['halted'][:100]}")
-        a["halted"] = None
+        if a.get("resync"):
+            return True                                               # already asked: waiting for the market to compare
+        self._ev(a, now_ist(), f"halt cleared by {actor}: {a['halted'][:100]}; Angel One's position is read first, before any order")
+        # Not lifted here (4 Dec 2026, Yogesh GOLDTEN: this app held BUY 10 that Angel One no longer had; lifting the halt as it was would have placed a
+        # stop / exit for a position that did not exist, i.e. opened a short). The next round in the market hours reads Angel One and takes it as the truth.
+        a["resync"] = {"by": actor, "at": _s(now_ist()), "was": a["halted"]}
+        a["halted"] = (f"Cleared by {actor}: waiting to compare with Angel One's positions in the market hours before any order "
+                       f"(it was: {a['halted'][:120]})")
         self._save(c, a)
         return True
+
+    async def _resync(self, c, broker, a: dict, now: dt.datetime) -> None:
+        """A person cleared the halt: Angel One's net quantity (in the market hours, when its positions book is right) becomes this app's view.
+        Position still there: carry on. Position gone (closed at Angel One, by hand or by anyone): this app is flat, its stop / exit orders are
+        cancelled, nothing is opened. Anything else: the difference is taken as the person's own quantity (the baseline). Nothing is ever bought or sold here."""
+        session = ((self.snaps.get(a["instrument_id"]) or {}).get("instrument") or {}).get("session", "NSE")
+        p = a["position"]
+        if p and p.get("exch") == "MCX":
+            session = "MCX" if session == "NSE" else session
+        if not self._market_open(session, now):
+            return
+        try:
+            pos = await broker.positions()
+        except Exception as exc:
+            self._ev(a, now, f"halt clear: Angel One's positions could not be read ({type(exc).__name__}); trying again next round")
+            return
+
+        def net_of(contract: str) -> int:
+            n = 0
+            for r in pos or []:
+                if r.get("tradingsymbol") == contract:
+                    try:
+                        n += int(float(r.get("netqty") or 0))
+                    except ValueError:
+                        pass
+            return n
+
+        rs = a.pop("resync")
+        base = dict(a.get("baseline") or {})
+        if p:
+            k = p["contract"]
+            net, mine = net_of(k), p["qty"] * (1 if p["side"] == "BUY" else -1)
+            old = base.get(k, 0)
+            if net - old == mine:
+                what = f"Angel One shows {net} in {k}, as expected: this app carries on with {p['side']} {p['qty']}"
+            elif net == 0 or net == old or (net > 0) != (mine > 0):
+                for o in self._active(a, "stop") + self._active(a, "exit") + self._active(a, "entry"):
+                    await self._cancel(c, broker, a, o, now, "the position is no longer at Angel One (halt cleared)")
+                a["position"], a["stop_target"], a["exit_since"], a["pending_entry"] = None, None, None, None
+                for x in ("manual_exit", "expect_flat", "exit_tries", "exit_rejects", "unwanted_fill", "stop_watch", "mismatch_since"):
+                    a.pop(x, None)
+                base[k] = net
+                what = (f"Angel One shows {net} in {k}: this app's {p['side']} {p['qty']} is no longer there (closed at Angel One), so this app is FLAT now; "
+                        f"its orders for it are cancelled, nothing was bought or sold; the next entry comes from a new strategy signal")
+            else:
+                base[k] = net - mine
+                what = f"Angel One shows {net} in {k}: this app keeps {p['side']} {p['qty']}, the other {net - mine} are taken as held by hand"
+        else:
+            for k in {o["contract"] for o in a["orders"][-10:] if o.get("contract")}:
+                base[k] = net_of(k)
+            what = "this app holds nothing: Angel One's quantities are noted as held by hand"
+        a["baseline"] = base
+        a["halted"] = None
+        a.pop("mismatch_since", None)
+        self._ev(a, now, f"HALT LIFTED after the check asked by {rs['by']}: {what}")
+        audit.append(c, "broker.tb.resync", actor_id=None, actor_role="system", target_type="user", target_id=a["user_id"],
+                     detail={"instrument": a["symbol"], "by": rs["by"], "result": what[:300]})
 
     def exit_now(self, c, user_id: str, inst_id: str, actor: str) -> str:
         """The person wants out right now: the waiting entry is dropped, the resting stop is cancelled and the position is closed with a LIMIT
@@ -1389,7 +1482,7 @@ class RealTB:
             out.append({"user_id": live["user_id"], "instrument_id": live["instrument_id"], "symbol": live["symbol"], "position": live["position"], "pending_entry": bool(live["pending_entry"]),
                         "units": self._units(live, live["position"]) if live["position"] and live["position"].get("qty") else None,
                         "stop_resting": resting, "stop_watch_pct": STOP_WITHIN_PCTS[step] * 100 if watched else None,
-                        "halted": live["halted"], "stop_target": live["stop_target"], "released": live.get("released", False), "exiting": bool(live.get("manual_exit")), "missed": live["missed"][-5:], "events": live["events"][-15:],
+                        "halted": live["halted"], "checking": bool(live.get("resync")), "no_stop": bool(live["position"]) and not resting and not live.get("released"), "stop_target": live["stop_target"], "released": live.get("released", False), "exiting": bool(live.get("manual_exit")), "missed": live["missed"][-5:], "events": live["events"][-15:],
                         "orders": [{k: o[k] for k in ("id", "role", "side", "qty", "type", "price", "trigger", "state", "why", "contract")} for o in live["orders"][-10:]]})
         return out
 

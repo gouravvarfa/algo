@@ -145,6 +145,30 @@ def _tb_engine():
     return getattr(e, "angel", e) if e is not None else None
 
 
+def _engines() -> list:
+    """Every engine whose strategies may trade real: Angel One's, and Sahi's (a person on Sahi with their own Sahi key)."""
+    from app import main as appmain
+    e = appmain.engine
+    if e is None:
+        return []
+    out = [getattr(e, "angel", e)]
+    if getattr(e, "sahi", None) is not None:
+        out.append(e.sahi)
+    return out
+
+
+def _engine_of(instrument_id: str):
+    return next((e for e in _engines() if instrument_id in (getattr(e, "instruments", None) or {})), _tb_engine())
+
+
+def _owned_any(instrument_id: str, owner):
+    for e in _engines():
+        inst = e.owned(instrument_id, owner)
+        if inst is not None:
+            return inst
+    return None
+
+
 @router.put("/api/me/broker/mode")
 def set_my_mode(body: ModeBody, request: Request, c=Depends(db)):
     u = getattr(request.state, "user", None)
@@ -226,7 +250,7 @@ class InstrumentSwitch(BaseModel):
 def _owned_instrument(request: Request, instrument_id: str):
     from app import main as appmain
     u = getattr(request.state, "user", None)
-    inst = _tb_engine().owned(instrument_id, u["id"] if u else None)
+    inst = _owned_any(instrument_id, u["id"] if u else None)
     if inst is None:
         raise AuthError(404, "NOT_FOUND", "Instrument not found.")
     return inst
@@ -245,7 +269,7 @@ def my_instruments(request: Request, c=Depends(db)):
     items = [{"instrument_id": i.id, "symbol": i.symbol, "trading_symbol": i.trading_symbol, "real_on": sw.get(i.id, False), "real_effective": sw.get(i.id, False) and mode == "real",
               "approved": store.symbol_allowed(i.symbol, approved),
               "real_lots": store.instrument_lots(c, uid, i.id), "lot_size": _active(i)["lot_size"], "contract": _active(i)["trading_symbol"], "paper_lots": getattr(i, "lots", None) or 1}
-             for i in _tb_engine().instruments.values() if i.owner == owner]
+             for e in _engines() for i in e.instruments.values() if i.owner == owner]
     return {"account_mode": mode, "real_allowed": bool(r and r["real_allowed"]), "max_lots": store.MAX_REAL_LOTS, "blockers": store.blockers(r), "instruments": items}
 
 
@@ -267,7 +291,7 @@ def set_my_instrument(instrument_id: str, body: InstrumentSwitch, request: Reque
 def _active(inst) -> dict:
     """The contract the strategy trades NOW (after any expiry roll), from the engine's latest snapshot; the instrument record keeps the contract it was created with."""
     from app import main as appmain
-    act = ((getattr(_tb_engine(), "snapshots", None) or {}).get(inst.id) or {}).get("instrument") or {}
+    act = ((getattr(_engine_of(inst.id), "snapshots", None) or {}).get(inst.id) or {}).get("instrument") or {}
     lots = getattr(inst, "lots", None) or 1
     return {"trading_symbol": act.get("trading_symbol") or getattr(inst, "trading_symbol", None), "token": str(act.get("token") or getattr(inst, "token", "")), "exch_seg": act.get("exch_seg") or getattr(inst, "exch_seg", "NFO"),
             "lot_size": act.get("lot_size") or getattr(inst, "lot_size", None) or (getattr(inst, "quantity", 0) // lots) or 1}
@@ -311,7 +335,7 @@ def my_tb_exit(instrument_id: str, request: Request, c=Depends(db)):
     out = rt.exit_now(c, uid, instrument_id, actor) if rt is not None else "nothing"
     audit.append(c, "broker.tb.exit_now", actor_id=uid, actor_role=u["role"] if u else None, target_type="user", target_id=uid, detail={"instrument_id": instrument_id, "result": out})
     msg = {"exiting": "Exiting: the stop is cancelled and a LIMIT exit order goes to Angel One now (or when the market opens).", "entry_cancelled": "The waiting entry is cancelled. Real is off for this instrument.",
-           "halted": "This instrument is halted: check Angel One, clear the halt, then press Exit again (or square off at Angel One).", "nothing": "No real position to exit. Real is off for this instrument."}[out]
+           "halted": "Not sent: this instrument is halted, so the app sends no order, not even an exit. Square off at Angel One yourself, then press 'I checked Angel One: carry on' (the app then reads Angel One and becomes flat).", "nothing": "No real position to exit. Real is off for this instrument."}[out]
     return {"result": out, "message": msg}
 
 
@@ -327,7 +351,7 @@ def my_tb_real_trades_all(request: Request, c=Depends(db)):
     ids = set(sw) | {r["instrument_id"] for r in c.execute("SELECT DISTINCT instrument_id FROM real_tb_orders WHERE user_id=?", (uid,))}
     trades, instruments = [], []
     for iid in sorted(ids):
-        inst = _tb_engine().owned(iid, uid)
+        inst = _owned_any(iid, uid)
         per_qty = inst.pnl_units / inst.quantity if inst is not None and inst.quantity else 1.0
         st = states.get(iid) or {}
         sym = (inst.symbol if inst is not None else None) or (sw.get(iid) or {}).get("symbol") or st.get("symbol") or iid
@@ -363,9 +387,16 @@ async def my_tb_margin(instrument_id: str, request: Request, c=Depends(db)):
     from app.broker import tb_real
     inst = _owned_instrument(request, instrument_id)
     uid = user_id_of(request)
-    r = store.row(c, uid)
-    if r is None or r["status"] != "connected":
-        return {"connected": False}
+    from app.broker import sahi_broker, sahi_keys
+    from app.providers.sahi_scrip_master import is_sahi_token
+    on_sahi = is_sahi_token(_active(inst)["token"])               # a strategy on Sahi data: its real orders (and margin) are at the person's own Sahi account
+    if on_sahi:
+        if not sahi_keys.connected(c, uid):
+            return {"connected": False}
+    else:
+        r = store.row(c, uid)
+        if r is None or r["status"] != "connected":
+            return {"connected": False}
     hit = _MARGIN.get((uid, instrument_id))
     if hit and time.time() - hit[0] < 120:
         return hit[1]
@@ -373,11 +404,11 @@ async def my_tb_margin(instrument_id: str, request: Request, c=Depends(db)):
     ac = _active(inst)
     qty = lots * ac["lot_size"]
     try:
-        b = await tb_real.angel_broker_for(c, uid)
+        b = await (sahi_broker.sahi_broker_for(c, uid) if on_sahi else tb_real.angel_broker_for(c, uid))
         f = await b.funds()
     except Exception as exc:
         orders.drop_if_dead(uid, exc)                             # only an expired session is forgotten: a busy Angel One is asked again next time
-        return {"connected": True, "error": f"Angel One not reachable: {str(exc)[:160] or type(exc).__name__}"}
+        return {"connected": True, "error": f"{'Sahi' if on_sahi else 'Angel One'} not reachable: {str(exc)[:160] or type(exc).__name__}"}
     need, err, ltp = {"BUY": None, "SELL": None}, None, None
     for side in ("BUY", "SELL"):                                  # one side per call: a BUY+SELL basket would net the margin out
         try:
