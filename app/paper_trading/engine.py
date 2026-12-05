@@ -587,6 +587,10 @@ class PaperEngine:
         return n
 
     # ---- evaluation ------------------------------------------------------
+    def _source_name(self) -> str:
+        """Whose data this engine reads, for messages: the Sahi engine said "No candle data returned by Angel One" (5 Dec 2026)."""
+        return "Sahi" if getattr(getattr(self, "provider", None), "name", "") == "sahi" else "Angel One"
+
     @tracked("engine.build_snapshot")
     async def _build_snapshot(self, inst: Instrument) -> dict:
         interval, minutes, max_days = TIMEFRAMES[inst.timeframe]
@@ -610,7 +614,7 @@ class PaperEngine:
         # contract has expired and Angel One no longer serves it, so an empty answer for it must not stop the chain.
         chain_capable = minutes is None and inst.instrument_type == "FUTURE"
         if raw.empty and not chain_capable:
-            raise PaperError("No candle data returned by Angel One")
+            raise PaperError(f"No candle data returned by {self._source_name()}")
         confirmed = raw if raw.empty else (drop_incomplete_trailing_daily_bar(raw, now, inst.sess.close) if minutes is None else drop_incomplete_trailing_bars(raw, minutes, now))
         if len(confirmed) < 5 and not chain_capable:
             raise PaperError("Not enough confirmed candles yet")
@@ -627,7 +631,7 @@ class PaperEngine:
             except Exception:
                 log.exception("contract chain evaluation failed for %s; using the single-contract result", inst.symbol)
         if chain is None and len(confirmed) < 5:
-            raise PaperError("No candle data returned by Angel One" if raw.empty else "Not enough confirmed candles yet")
+            raise PaperError(f"No candle data returned by {self._source_name()}" if raw.empty else "Not enough confirmed candles yet")
         active, rolls, roll_marks, prev_line = inst, [], [], None
         # real_ready: may a real account act on this result? Only a proper intraday evaluation of a contract that still trades. The daily-close
         # fallback (1-minute data unavailable) and the result of an EXPIRED own contract (the roll window, before the next contract's first minute)
@@ -834,7 +838,7 @@ class PaperEngine:
                     df = df[df.index >= cut]
                 return df.copy()
             if _t.monotonic() < self._backoff_until:
-                raise RuntimeError(f"Angel One refused recently (HTTP 403 / rate limit); pausing requests for {self._backoff_until - _t.monotonic():.0f} s")
+                raise RuntimeError(f"{self._source_name()} refused recently (HTTP 403 / rate limit); pausing requests for {self._backoff_until - _t.monotonic():.0f} s")
             wait = CANDLE_CALL_GAP - (_t.monotonic() - self._rest_last)
             if wait > 0:
                 await asyncio.sleep(wait)
@@ -845,7 +849,7 @@ class PaperEngine:
                 if "403" in msg or "too many" in msg or "rate" in msg:
                     self._backoff = min(CANDLE_BACKOFF_MAX, self._backoff * 2 or CANDLE_BACKOFF_FIRST)
                     self._backoff_until = _t.monotonic() + self._backoff
-                    log.warning("Angel One refused a candle request (%s); pausing candle requests for %.0f s", str(exc)[:60], self._backoff)
+                    log.warning("%s refused a candle request (%s); pausing candle requests for %.0f s", self._source_name(), str(exc)[:60], self._backoff)
                 raise
             finally:
                 self._rest_last = _t.monotonic()

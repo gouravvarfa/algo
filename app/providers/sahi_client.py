@@ -169,8 +169,16 @@ class SahiClient:
                 await self._sleep(wait)
             last[0] = self._clock()
 
+    def _done_turn(self, group: str) -> None:
+        """The gap is counted from the ANSWER too: two calls sent 0.55 s apart can reach Sahi closer together (network jitter), and Sahi
+        answered 429 to the third 1-minute page of a strategy on the 5 Dec 2026 restart."""
+        g = self._gate.get(group)
+        if g is not None:
+            g[1][0] = max(g[1][0], self._clock())
+
     async def get(self, path: str, params: Any, group: str) -> dict:
-        for attempt in (1, 2):
+        relogged = limited = False
+        while True:
             tok = await self.token()
             await self._wait_turn(group)
             self.calls += 1
@@ -182,10 +190,19 @@ class SahiClient:
                     self.last_error = f"network: {exc}"
                     self._note(group, (time.perf_counter() - t0) * 1000, self.last_error)
                     raise SahiApiError(f"Could not reach Sahi: {exc}") from exc
+                finally:
+                    self._done_turn(group)
             ms = (time.perf_counter() - t0) * 1000
-            if resp.status_code == 401 and attempt == 1:
+            if resp.status_code == 401 and not relogged:
+                relogged = True
                 self._note(group, ms, "401: token expired, logging in again")
                 self.reset_token()                    # expired or revoked: one fresh mint, then the same call once more
+                continue
+            if resp.status_code == 429 and not limited:
+                limited = True                        # rate limited: wait what Sahi asks (Retry-After, at most 5 s) and send the same call once more
+                e = _err(resp, path)
+                self._note(group, ms, str(e), limited=True)
+                await self._sleep(min(5.0, max(0.5, e.retry_after if e.retry_after is not None else 1.0)))
                 continue
             if resp.status_code != 200:
                 e = _err(resp, path)
@@ -195,7 +212,6 @@ class SahiClient:
             self.last_error = None
             self._note(group, ms)
             return resp.json()
-        raise SahiApiError("Sahi refused the token twice (401)", 401)
 
     async def candles(self, instrument_id: int, size: str, start: dt.datetime, end: dt.datetime, max_pages: int = 40,
                       include_partial: bool = False) -> list[list]:

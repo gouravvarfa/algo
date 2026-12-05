@@ -145,6 +145,41 @@ def test_a_rate_limit_answer_carries_retry_after_and_reads_as_a_rate_limit():
     assert e.value.retry_after == 3.0 and "rate" in str(e.value).lower()      # the engine's candle back-off looks for "rate"
 
 
+def test_a_rate_limit_is_waited_out_once_as_sahi_asks_then_given_up():
+    """5 Dec 2026 restart: one 429 on a 1-minute page left four Sahi strategies without a snapshot until the fault retry."""
+    slept, n = [], {"c": 0}
+
+    def handler(req):
+        if req.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 3600})
+        n["c"] += 1
+        return httpx.Response(429, json={"code": "RATE_LIMITED", "message": "rate limit exceeded"}, headers={"Retry-After": "2"})
+
+    async def sleep(s):
+        slept.append(s)
+    c = sahi_client.SahiClient(creds=lambda: CREDS, transport=httpx.MockTransport(handler), sleep=sleep)
+    with pytest.raises(sahi_client.SahiApiError):
+        run(c.ltp([1]))
+    assert n["c"] == 2 and 2.0 in slept                          # one more try after Sahi's Retry-After, not a loop
+
+
+def test_the_gap_between_calls_counts_from_the_answer():
+    t = {"now": 0.0}
+    slept = []
+
+    async def sleep(s):
+        slept.append(round(s, 2)); t["now"] += s
+
+    def handler(req):
+        if req.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 3600})
+        t["now"] += 0.4                                           # Sahi takes 0.4 s to answer
+        return httpx.Response(200, json={"data": {"1": {"last_trade_price": 100}}})
+    c = sahi_client.SahiClient(creds=lambda: CREDS, transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: t["now"])
+    run(c.ltp([1])); run(c.ltp([1]))
+    assert slept == [sahi_client.MIN_GAP["ltp"]]                 # the full gap after the answer, not 1.05 - 0.4
+
+
 def test_no_key_is_a_clear_error():
     c = sahi_client.SahiClient(creds=lambda: None)
     with pytest.raises(sahi_client.SahiNotConfigured):
@@ -432,10 +467,9 @@ def test_the_client_counts_calls_errors_and_rate_limits_per_endpoint():
         return httpx.Response(200, json={"data": {"10854": {"last_trade_price": 2579630}}})
     c = _client(handler)
     assert run(c.ltp([10854]))[10854][0] == 25796.30
-    with pytest.raises(sahi_client.SahiApiError):
-        run(c.ltp([10854]))
+    assert run(c.ltp([10854]))[10854][0] == 25796.30           # the 429 is waited out and the call sent once more
     st = c.stats["ltp"]
-    assert (st["calls"], st["errors"], st["rate_limited"]) == (2, 1, 1) and "429" in st["last_error"] and st["last_ms"] is not None
+    assert (st["calls"], st["errors"], st["rate_limited"]) == (3, 1, 1) and "429" in st["last_error"] and st["last_ms"] is not None
     assert len(c.mint_times) == 1 and c.token_expires_at() is not None
 
 
