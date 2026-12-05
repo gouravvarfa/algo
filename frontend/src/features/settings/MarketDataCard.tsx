@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type ChangeEvent } from 'react'
+import { Link } from 'react-router-dom'
 import { del, get, put } from '../../lib/api'
+import { AngelMark } from './BrokerCard'
 import { SahiLogo, sourceLabel, useDataSource, type Switch } from './dataSource'
 
 interface SahiStatus { configured: boolean; key_id?: string; totp?: boolean; connected_at?: string | null; engine_running?: boolean
@@ -15,30 +17,38 @@ export function MarketDataCard() {
   const [done, setDone] = useState<Switch | null>(null)
   const { q, s, sw, choose } = useDataSource((r) => setDone(r), (e) => setErr(msg(e)))
   const pick = (v: 'angel' | 'sahi') => { setErr(''); setDone(null); choose(v) }
+  const sahiOff = !!s && !s.sahi_available && s.source !== 'sahi'
+  const chip = (on: boolean, off?: string) => on ? <span className="chip ok">In use</span> : off ? <span className="chip muted">{off}</span> : <span className="chip">Available</span>
   return (
     <div className="card">
-      <div className="card-head" style={{ alignItems: 'center' }}><h2 className="srcchip">Market data {s?.source === 'sahi' && <SahiLogo size={18} title="on Sahi" />}</h2><span className="spacer" />
-        {s && <span className="seg">
-          <button className={s.source === 'angel' ? 'on' : ''} disabled={sw.isPending} onClick={() => pick('angel')}>Angel One</button>
-          <button className={'srcchip' + (s.source === 'sahi' ? ' on' : '')} disabled={sw.isPending || (!s.sahi_available && s.source !== 'sahi')}
-            title={s.sahi_available ? '' : 'Sahi is not set up yet: the admin has to save a Sahi API key first.'} onClick={() => pick('sahi')}><SahiLogo size={15} decorative /> Sahi</button>
-        </span>}
-      </div>
-      {q.isLoading ? <div className="skeleton" style={{ height: 40 }} /> : s && (
-        <>
-          <p className="sub">Your charts, the market bar, live prices and paper strategies use <b>{sourceLabel(s.source)}</b> market data. You can also switch it from the top bar.
-            {' '}Gold and silver (MCX) always use Angel One, because Sahi has no MCX live feed. Real orders follow Angel One data only, so REAL needs Angel One here.</p>
-          {!s.sahi_available && <p className="sub" style={{ marginTop: 6 }}>Sahi is not available yet: {s.sahi_configured ? 'its engine is starting.' : 'the admin has not saved a Sahi API key.'}</p>}
-        </>
+      <div className="card-head"><h2>Market data source</h2><span className="spacer" />{s && <span className="sub">now: <b>{sourceLabel(s.source)}</b></span>}</div>
+      <p className="sub">Where your charts, the market bar and your paper strategies get their prices. Switching moves your strategies and works their history out again from the new source. You can also switch from the top bar.</p>
+      {q.isLoading ? <div className="skeleton" style={{ height: 120, marginTop: 12 }} /> : s && (
+        <div className="provider-grid" role="radiogroup" aria-label="Market data source">
+          <button type="button" role="radio" aria-checked={s.source === 'angel'} aria-label="Angel One" className={'provider' + (s.source === 'angel' ? ' active' : '')}
+            disabled={sw.isPending} onClick={() => pick('angel')}>
+            <span className="provider-head"><AngelMark size={30} decorative /><span className="provider-name">Angel One<small>Default</small></span><span className="spacer" />{chip(s.source === 'angel')}</span>
+            <ul className="provider-list"><li>NSE, F&amp;O and MCX (gold, silver)</li><li>Needed for real orders</li></ul>
+          </button>
+          <button type="button" role="radio" aria-checked={s.source === 'sahi'} aria-label="Sahi" className={'provider' + (s.source === 'sahi' ? ' active' : '')}
+            disabled={sw.isPending || sahiOff} onClick={() => pick('sahi')} title={sahiOff ? 'The admin has to save a Sahi API key first.' : undefined}>
+            <span className="provider-head"><SahiLogo size={30} decorative /><span className="provider-name">Sahi<small>Paper only</small></span><span className="spacer" />{chip(s.source === 'sahi', sahiOff ? (s.sahi_configured ? 'Starting' : 'Not set up') : undefined)}</span>
+            <ul className="provider-list"><li>NSE and F&amp;O charts, market bar, paper strategies</li><li>Gold / silver stay on Angel One</li></ul>
+          </button>
+        </div>
       )}
-      {sw.isPending && <p className="sub" style={{ marginTop: 6 }}>Moving your strategies… this can take a minute while the history is loaded.</p>}
+      <ul className="provider-notes">
+        <li>Real orders always use Angel One data: switch back to Angel One before turning REAL on.</li>
+        <li>Sahi lists only running futures contracts, so a Sahi futures chart starts at that contract's first day.</li>
+      </ul>
+      {sw.isPending && <div className="alert warn" style={{ marginTop: 10 }}>Moving your strategies… this can take a minute while their history is loaded.</div>}
       {done && (
-        <div className="alert ok" style={{ marginTop: 8 }}>
+        <div className="alert ok" style={{ marginTop: 10 }}>
           Now on {sourceLabel(done.source)}. {done.moved.length ? `Moved: ${done.moved.map((m) => m.symbol).join(', ')}.` : 'No strategy needed moving.'}
           {done.kept.length > 0 && <> Stayed: {done.kept.map((k) => `${k.symbol} (${k.why})`).join('; ')}.</>}
         </div>
       )}
-      {err && <div className="alert" role="alert" style={{ marginTop: 8 }}>{err}</div>}
+      {err && <div className="alert" role="alert" style={{ marginTop: 10 }}>{err}</div>}
     </div>
   )
 }
@@ -51,11 +61,12 @@ export function SahiKeyCard() {
   const [f, setF] = useState({ key_id: '', secret: '', totp_secret: '' })
   const [err, setErr] = useState('')
   const [ok, setOk] = useState('')
+  const [open, setOpen] = useState(false)
   const refresh = () => { qc.invalidateQueries({ queryKey: ['admin-sahi'] }); qc.invalidateQueries({ queryKey: ['data-source'] }) }
   const save = useMutation({
     mutationFn: () => put<SahiStatus>('/api/admin/sahi', { key_id: f.key_id.trim(), secret: f.secret.trim(), totp_secret: f.totp_secret.trim() || null }),
     onMutate: () => { setErr(''); setOk('') },
-    onSuccess: () => { setF({ key_id: '', secret: '', totp_secret: '' }); setOk('✓ Sahi accepted the key. It is saved and the Sahi engine is running.'); refresh() },
+    onSuccess: () => { setF({ key_id: '', secret: '', totp_secret: '' }); setOpen(false); setOk('✓ Sahi accepted the key. It is saved and the Sahi engine is running.'); refresh() },
     onError: (e) => setErr(msg(e)),
   })
   const remove = useMutation({
@@ -65,34 +76,52 @@ export function SahiKeyCard() {
   })
   const s = q.data
   const set = (k: keyof typeof f) => (e: ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value })
+  const showForm = !s?.configured || open
+  const live = !!s?.engine_running && !!s?.feed?.connected
   return (
     <div className="card">
-      <div className="card-head"><h2 className="srcchip"><SahiLogo size={18} decorative /> Sahi data key (admin)</h2></div>
-      <p className="sub">One Sahi API key serves market data to everybody who picks Sahi. In the Sahi web app: profile → API Dashboard → Create API key,
-        type <b>TOTP</b> (so the server can log in every day by itself), scope <b>marketdata.read</b>. No order rights are needed or asked for.</p>
+      <div className="card-head" style={{ alignItems: 'center', gap: 10 }}><SahiLogo size={32} decorative /><h2>Sahi API key</h2><span className="chip muted">Admin</span><span className="spacer" />
+        {s && <span className={'chip ' + (!s.configured ? 'warn' : live ? 'ok' : 'bad')}>{!s.configured ? 'Not set up' : live ? 'Connected' : s.engine_running ? 'Stream down' : 'Stopped'}</span>}</div>
+      <p className="sub">One Sahi key serves market data to everybody who picks Sahi. It reads market data only: no orders, no account details.</p>
       {s?.configured && (
-        <dl className="kv" style={{ marginTop: 8 }}>
-          <dt>Key</dt><dd>{s.key_id} · {s.totp ? 'TOTP key' : 'Regular key (approve it in Sahi every day)'}</dd>
+        <dl className="kv" style={{ margin: '10px 0 4px' }}>
+          <dt>Key</dt><dd>{s.key_id} · {s.totp ? 'TOTP (logs in by itself every day)' : 'Regular (approve it in Sahi every day)'}</dd>
           <dt>Engine</dt><dd>{s.engine_running ? `running · ${s.strategies ?? 0} strategies` : 'not running'}</dd>
-          {s.feed && <><dt>Live feed</dt><dd>{s.feed.connected ? 'connected' : 'not connected'} · {s.feed.subscribed} instruments
+          {s.feed && <><dt>Live stream</dt><dd>{s.feed.connected ? 'connected' : 'not connected'} · {s.feed.subscribed} instruments
             {s.feed.last_tick_age_s != null && ` · last tick ${s.feed.last_tick_age_s}s ago`}{s.feed.error && ` · ${s.feed.error}`}</dd></>}
+          {s.connected_at && <><dt>Saved</dt><dd>{new Date(s.connected_at).toLocaleString('en-IN')}</dd></>}
         </dl>
       )}
-      <div style={{ display: 'grid', gap: 8, marginTop: 10, maxWidth: 460 }}>
-        {([['key_id', 'Key ID', 'text', 'pk_…'], ['secret', 'Secret', 'password', 'sahi_sk_… (shown once in Sahi)'],
-          ['totp_secret', 'TOTP setup key', 'password', 'letters shown next to the QR code (TOTP key only)']] as const).map(([k, label, typ, ph]) => (
-          <label key={k} style={{ display: 'grid', gap: 4, fontSize: 13, fontWeight: 600 }}>{label}
-            <input type={typ} value={f[k]} onChange={set(k)} placeholder={ph} autoComplete="off" />
-          </label>
-        ))}
-        <div className="row" style={{ gap: 8 }}>
-          <button className="btn primary" disabled={!f.key_id || !f.secret || save.isPending} onClick={() => save.mutate()}>{save.isPending ? 'Checking with Sahi…' : s?.configured ? 'Replace key' : 'Save and test'}</button>
-          {s?.configured && <button className="btn danger" disabled={remove.isPending}
-            onClick={() => { if (window.confirm('Remove the Sahi key? Everybody on Sahi goes back to Angel One.')) remove.mutate() }}>Remove</button>}
+      {s?.configured && !open && (
+        <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+          <button className="btn" onClick={() => { setOpen(true); setOk(''); setErr('') }}>Replace key</button>
+          <button className="btn danger" disabled={remove.isPending}
+            onClick={() => { if (window.confirm('Remove the Sahi key? Everybody on Sahi goes back to Angel One.')) remove.mutate() }}>Remove key</button>
+          <Link className="btn" to="/dev/sahi">Details in developer panel</Link>
         </div>
-      </div>
-      {ok && <div className="alert ok" style={{ marginTop: 8 }}>{ok}</div>}
-      {err && <div className="alert" role="alert" style={{ marginTop: 8 }}>{err}</div>}
+      )}
+      {showForm && (
+        <div className="keyform">
+          <ol className="keysteps">
+            <li>Sahi web app → profile → <b>API Dashboard</b> → <b>Create API key</b>.</li>
+            <li>Type <b>TOTP</b> (the server then logs in every day by itself), scope <b>marketdata.read</b>.</li>
+            <li>Copy the three values below. Never paste them in a chat or a message.</li>
+          </ol>
+          <div className="keygrid">
+            {([['key_id', 'Key ID', 'text', 'pk_…'], ['secret', 'Secret', 'password', 'sahi_sk_… (shown once in Sahi)'],
+              ['totp_secret', 'TOTP setup key', 'password', 'letters next to the QR code']] as const).map(([k, label, typ, ph]) => (
+              <label key={k}>{label}<input type={typ} value={f[k]} onChange={set(k)} placeholder={ph} autoComplete="off" spellCheck={false} /></label>
+            ))}
+          </div>
+          <div className="row" style={{ gap: 8, marginTop: 10 }}>
+            <button className="btn primary" disabled={!f.key_id || !f.secret || save.isPending} onClick={() => save.mutate()}>{save.isPending ? 'Checking with Sahi…' : s?.configured ? 'Check and replace' : 'Save and test'}</button>
+            {s?.configured && <button className="btn" onClick={() => { setOpen(false); setF({ key_id: '', secret: '', totp_secret: '' }) }}>Cancel</button>}
+            <span className="sub">Sahi is asked first; a key it refuses is not saved. The secret is never shown again.</span>
+          </div>
+        </div>
+      )}
+      {ok && <div className="alert ok" style={{ marginTop: 10 }}>{ok}</div>}
+      {err && <div className="alert" role="alert" style={{ marginTop: 10 }}>{err}</div>}
     </div>
   )
 }

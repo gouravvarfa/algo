@@ -15,9 +15,9 @@ describe('Market data card', () => {
   it('Angel One by default; Sahi cannot be picked before the admin saves a key', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => ok({ source: 'angel', sahi_available: false, sahi_configured: false }))
     mount(<MarketDataCard />)
-    expect(await screen.findByText(/the admin has not saved a Sahi API key/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Angel One' })).toHaveClass('on')
-    expect(screen.getByRole('button', { name: 'Sahi' })).toBeDisabled()
+    expect(await screen.findByText('Not set up')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Angel One' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('radio', { name: 'Sahi' })).toBeDisabled()
   })
 
   it('switching to Sahi asks first, then shows what moved and what stayed on Angel One', async () => {
@@ -30,7 +30,7 @@ describe('Market data card', () => {
     })
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     mount(<MarketDataCard />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Sahi' }))
+    fireEvent.click(await screen.findByRole('radio', { name: 'Sahi' }))
     expect(await screen.findByText(/Moved: RELIANCE/)).toBeInTheDocument()
     expect(screen.getByText(/GOLDTEN \(MCX stays on Angel One\)/)).toBeInTheDocument()
     const put = calls.find((c) => c.method === 'PUT')!
@@ -42,7 +42,7 @@ describe('Market data card', () => {
     const f = vi.spyOn(globalThis, 'fetch').mockImplementation(() => ok({ source: 'angel', sahi_available: true, sahi_configured: true }))
     vi.spyOn(window, 'confirm').mockReturnValue(false)
     mount(<MarketDataCard />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Sahi' }))
+    fireEvent.click(await screen.findByRole('radio', { name: 'Sahi' }))
     await waitFor(() => expect(f.mock.calls.every(([, i]) => (i?.method ?? 'GET') === 'GET')).toBe(true))
   })
 })
@@ -52,11 +52,14 @@ describe('Sahi key card (developer)', () => {
   it('shows the masked key and the feed, never a secret field filled in', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => ok({ configured: true, key_id: 'pk_ab…3456', totp: true, engine_running: true, strategies: 2,
       feed: { connected: true, last_tick_age_s: 1.2, subscribed: 3, error: null } }))
-    mount(<SahiKeyCard />)
-    expect(await screen.findByText(/pk_ab…3456 · TOTP key/)).toBeInTheDocument()
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><SahiKeyCard /></MemoryRouter></QueryClientProvider>)
+    expect(await screen.findByText(/pk_ab…3456 · TOTP/)).toBeInTheDocument()
     expect(screen.getByText(/running · 2 strategies/)).toBeInTheDocument()
+    expect(screen.getByText('Connected')).toBeInTheDocument()
+    expect(screen.queryByPlaceholderText(/sahi_sk_/)).toBeNull()                       // a saved key: the form stays closed
+    fireEvent.click(screen.getByRole('button', { name: 'Replace key' }))
     expect(screen.getByPlaceholderText(/sahi_sk_/)).toHaveValue('')
-    expect(screen.getByRole('button', { name: 'Replace key' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Check and replace' })).toBeDisabled()     // nothing typed yet
   })
 })
 

@@ -18,6 +18,17 @@ export default function SettingsPage() {
   return (
     <div className="page" style={{ maxWidth: 860 }}>
       <h1>Settings</h1>
+      {mode === 'platform' && me && (
+        <div className="card">
+          <div className="card-head"><h2>Account</h2></div>
+          <p className="sub">Signed in as <b>{me.user.name}</b> ({me.user.role}). Change your password and see who opened your dashboard on the <Link to="/account">Account</Link> page.</p>
+        </div>
+      )}
+      {mode === 'platform' && me && <><div className="settings-group">Market data</div><MarketDataCard /></>}
+      <div className="settings-group">Connections</div>
+      <BrokerCard />
+      {mode === 'platform' && me?.user.role === 'developer' && <SahiKeyCard />}
+      <div className="settings-group">App</div>
       <div className="card">
         <div className="card-head"><h2>Appearance</h2></div>
         <div className="row" style={{ alignItems: 'center' }}>
@@ -29,15 +40,6 @@ export default function SettingsPage() {
           </span>
         </div>
       </div>
-      {mode === 'platform' && me && (
-        <div className="card">
-          <div className="card-head"><h2>Account</h2></div>
-          <p className="sub">Signed in as <b>{me.user.name}</b> ({me.user.role}). Change your password and see who opened your dashboard on the <Link to="/account">Account</Link> page.</p>
-        </div>
-      )}
-      <BrokerCard />
-      {mode === 'platform' && me && <MarketDataCard />}
-      {mode === 'platform' && me?.user.role === 'developer' && <SahiKeyCard />}
       <div className="card">
         <div className="card-head"><h2>Historical options data</h2></div>
         {data.isLoading ? <div className="skeleton" style={{ height: 60 }} /> : data.data?.symbols.length ? (

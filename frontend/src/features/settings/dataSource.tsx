@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { get, put } from '../../lib/api'
+import { AngelMark } from './BrokerCard'
 
 export type SourceName = 'angel' | 'sahi'
 export interface Source { source: SourceName; sahi_available: boolean; sahi_configured: boolean }
@@ -57,7 +58,7 @@ export function DataSourceSwitch() {
   const sahiOff = !s.sahi_available && s.source !== 'sahi'
   return (
     <span className="seg dssw" title="Market data for your charts and paper strategies. Gold / silver always use Angel One; real orders need Angel One.">
-      <button className={s.source === 'angel' ? 'on' : ''} disabled={sw.isPending} onClick={() => choose('angel')} aria-pressed={s.source === 'angel'}>Angel One</button>
+      <button className={s.source === 'angel' ? 'on' : ''} disabled={sw.isPending} onClick={() => choose('angel')} aria-pressed={s.source === 'angel'}><AngelMark size={15} decorative /> Angel One</button>
       <button className={s.source === 'sahi' ? 'on' : ''} disabled={sw.isPending || sahiOff} onClick={() => choose('sahi')} aria-pressed={s.source === 'sahi'}
         title={sahiOff ? 'Sahi is not set up yet (the admin saves the Sahi key in Settings).' : 'Use Sahi market data'}>
         <SahiLogo size={15} decorative /> Sahi

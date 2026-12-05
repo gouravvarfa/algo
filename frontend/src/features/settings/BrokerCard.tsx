@@ -21,9 +21,10 @@ const LABEL: Record<string, string> = { not_set: 'Not connected', untested: 'Sav
 const msg = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong')
 
 /** A small Angel One badge (brand orange/blue) for the broker card. */
-export function AngelMark({ size = 32 }: { size?: number }) {
+export function AngelMark({ size = 32, decorative = false }: { size?: number; decorative?: boolean }) {
+  const a11y = decorative ? { 'aria-hidden': true } : { role: 'img', 'aria-label': 'Angel One' }
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" role="img" aria-label="Angel One" style={{ flex: 'none' }}>
+    <svg width={size} height={size} viewBox="0 0 32 32" {...a11y} style={{ flex: 'none', verticalAlign: 'middle' }}>
       <rect width="32" height="32" rx="7" fill="#fff" />
       <path d="M17.6 4 L19.6 3 L29.5 28.5 L26.4 29 Z" fill="#17A84B" strokeLinejoin="round" />
       {[0, 1, 2, 3].flatMap((r) => Array.from({ length: r + 1 }, (_, i) => {

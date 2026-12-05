@@ -27,6 +27,7 @@ from app.providers.angelone_scrip_master import FutureContract, ScripMatch
 log = logging.getLogger("sahi")
 URL = "https://assets.sahi.com/external/instruments.csv"
 CACHE_PATH = Path("data/sahi/instruments.json")
+CACHE_VERSION = 2                     # raised whenever parse_csv keeps different rows (2: SENSEX, 5 Dec 2026): an older copy is read again from Sahi
 PREFIX = "S"
 KEEP_TYPES = {"IDX", "STK", "FUTSTK", "FUTIDX"}
 INDEX_NAMES = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FIN SERVICE", "MIDCPNIFTY": "NIFTY MID SELECT",
@@ -126,7 +127,7 @@ async def rows(transport: httpx.AsyncBaseTransport | None = None, now: dt.dateti
             return _rows
         try:
             cached = json.loads(CACHE_PATH.read_text())
-            if cached.get("day") == day and cached.get("rows"):
+            if cached.get("day") == day and cached.get("rows") and cached.get("version") == CACHE_VERSION:
                 _rows, _loaded_for = cached["rows"], day
                 return _rows
         except (OSError, ValueError):
@@ -151,7 +152,7 @@ async def rows(transport: httpx.AsyncBaseTransport | None = None, now: dt.dateti
         try:
             CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = CACHE_PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"day": day, "rows": parsed}))
+            tmp.write_text(json.dumps({"day": day, "version": CACHE_VERSION, "rows": parsed}))
             tmp.replace(CACHE_PATH)
         except OSError:
             log.warning("could not store the Sahi scrip master copy")

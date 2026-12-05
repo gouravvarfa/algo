@@ -225,7 +225,7 @@ def test_the_feed_stores_builds_minutes_and_tells_listeners():
 class FakeInst:
     def __init__(self, iid, owner, symbol, instrument_type="FUTURE", lots=2):
         self.id, self.owner, self.symbol, self.instrument_type, self.lots, self.quantity = iid, owner, symbol, instrument_type, lots, lots * 10
-        self.timeframe, self.from_date, self.token = "1D", "2026-11-01T00:00:00", ""
+        self.timeframe, self.from_date, self.token, self.added_at = "1D", "2026-11-01T00:00:00", "", "2026-11-10T13:50:31"
 
 
 class FakeFeed:
@@ -244,10 +244,11 @@ class FakeEngine:
         self.name, self.instruments, self.snapshots, self.errors, self.faults, self.feed = name, {}, {}, {}, {}, FakeFeed()
         self.added, self.removed = [], []
 
-    async def add(self, symbol, instrument_type, timeframe, size, lookback_days, owner=None):
+    async def add(self, symbol, instrument_type, timeframe, size, lookback_days, owner=None, added_at=None, from_date=None):
         if symbol == "BAD":
             raise RuntimeError("not on Sahi")
         i = FakeInst(f"{self.name}-{symbol}", owner, symbol, instrument_type, size)
+        i.added_at, i.from_date = added_at or "2026-12-05T11:15:00", from_date or i.from_date
         self.instruments[i.id] = i
         self.added.append((symbol, size, lookback_days))
         return i
@@ -436,3 +437,34 @@ def test_the_client_counts_calls_errors_and_rate_limits_per_endpoint():
     st = c.stats["ltp"]
     assert (st["calls"], st["errors"], st["rate_limited"]) == (2, 1, 1) and "429" in st["last_error"] and st["last_ms"] is not None
     assert len(c.mint_times) == 1 and c.token_expires_at() is not None
+
+
+def test_a_cached_list_from_older_code_is_read_again_from_sahi(tmp_path, monkeypatch):
+    """5 Dec 2026: the server kept the morning's copy (written before SENSEX was kept) and the market bar lost SENSEX until 06:00 next day."""
+    day = sahi_scrip_master._trading_day()
+    path = tmp_path / "instruments.json"
+    path.write_text(json.dumps({"day": day, "rows": [r for r in sahi_scrip_master.parse_csv(CSV_IDX) if r["segment"] != "BSE"]}))   # no version: old code
+    monkeypatch.setattr(sahi_scrip_master, "CACHE_PATH", path)
+    sahi_scrip_master._reset_for_tests()
+    hits = []
+
+    async def download(transport=None):
+        hits.append(1)
+        return CSV_IDX
+    monkeypatch.setattr(sahi_scrip_master, "_download", download)
+    rows = run(sahi_scrip_master.rows())
+    assert hits == [1] and any(r["name"] == "SENSEX" for r in rows)
+    assert json.loads(path.read_text())["version"] == sahi_scrip_master.CACHE_VERSION
+    sahi_scrip_master._reset_for_tests()
+    assert run(sahi_scrip_master.rows()) and hits == [1]                               # today's new copy is used, not downloaded again
+    sahi_scrip_master._reset_for_tests()
+
+
+def test_a_moved_strategy_keeps_its_add_time_and_history_start_so_its_position_carries_on(group):
+    """5 Dec 2026: gaurav's first switch to Sahi added every strategy as new (added now), so DLF SELL, SUNPHARMA SELL ... showed flat."""
+    i = FakeInst("old-DLF", "u1", "DLF")
+    i.added_at, i.from_date = "2026-11-11T10:19:43", "2025-12-31T00:00:00"
+    group.angel.instruments[i.id] = i
+    run(data_source.move_strategies(group, "u1", "sahi"))
+    new = group.sahi.instruments["sahi-DLF"]
+    assert (new.added_at, new.from_date) == ("2026-11-11T10:19:43", "2025-12-31T00:00:00")

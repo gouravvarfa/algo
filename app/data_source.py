@@ -358,7 +358,8 @@ async def move_strategies(g: EngineGroup, user_id: str, to: str) -> dict:
             continue
         size = inst.lots if inst.instrument_type == "FUTURE" and inst.lots else inst.quantity
         try:
-            new = await dst.add(inst.symbol, inst.instrument_type, inst.timeframe, size, _lookback_days(inst), owner=user_id)
+            new = await dst.add(inst.symbol, inst.instrument_type, inst.timeframe, size, _lookback_days(inst), owner=user_id,
+                                added_at=inst.added_at, from_date=inst.from_date)        # the same strategy, not a new one that starts flat
         except (PaperError, Exception) as exc:
             kept.append({"symbol": inst.symbol, "why": str(exc)[:160]})
             continue

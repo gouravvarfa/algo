@@ -501,7 +501,10 @@ class PaperEngine:
         STATE_PATH.write_text(json.dumps([i.model_dump() for i in self.instruments.values()], indent=2))
 
     # ---- watchlist -------------------------------------------------------
-    async def add(self, symbol: str, instrument_type: str, timeframe: str, size: int, lookback_days: int | None, owner: str | None = None) -> Instrument:
+    async def add(self, symbol: str, instrument_type: str, timeframe: str, size: int, lookback_days: int | None, owner: str | None = None,
+                  added_at: str | None = None, from_date: str | None = None) -> Instrument:
+        """`added_at` / `from_date` (optional): kept from the same strategy moved here from the other market-data engine, so it is not a NEW
+        strategy that starts flat (5 Dec 2026: the first switch to Sahi showed every position flat)."""
         symbol = symbol.strip().upper()
         instrument_type = instrument_type.upper()
         if timeframe not in TIMEFRAMES:
@@ -537,8 +540,8 @@ class PaperEngine:
 
         inst = Instrument(
             id=uuid.uuid4().hex[:10], symbol=symbol, instrument_type=instrument_type, timeframe=timeframe,
-            from_date=(now - dt.timedelta(days=lookback)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
-            added_at=now.isoformat(), owner=owner, **fields,
+            from_date=from_date or (now - dt.timedelta(days=lookback)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+            added_at=added_at or now.isoformat(), owner=owner, **fields,
         )
         self.instruments[inst.id] = inst
         self._save()
