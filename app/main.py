@@ -21,7 +21,7 @@ from app.providers.angelone_provider import AngelOneProvider
 from app.options import api as options_api
 from app.options import collector as option_collector
 from app import auth, auth_api
-from app import admin_extra, admin_view, option_journal, user_data
+from app import admin_extra, admin_view, data_source, option_journal, user_data
 from app.broker import api as broker_api
 from app.ops import api as ops_api, context as ops_context, selftests as ops_selftests, stats as ops_stats
 from app.security import authz, mode as login_mode
@@ -30,7 +30,7 @@ from app.services import angelone_credential_store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 
-engine: PaperEngine | None = None
+engine: "data_source.EngineGroup | None" = None     # the Angel One engine (+ the Sahi engine once a Sahi key exists): see app/data_source.py
 hub: live_stream.StreamHub | None = None
 
 
@@ -40,18 +40,24 @@ async def lifespan(_: FastAPI):
     from app.ops import logbuffer
     logbuffer.install()                   # the developer's Live logs page reads this copy (the server's logs go to the journal)
     provider = AngelOneProvider()
-    engine = PaperEngine(provider)
+    angel = PaperEngine(provider)
+    engine = data_source.EngineGroup(angel)          # lookups search both engines; adds go to the person's engine; the rest is Angel One's
+    data_source.group = engine
     options_api.provider = provider
-    options_api.live_engine = engine     # live option chain shares the engine's single WebSocket feed
+    options_api.live_engine = angel      # live option chain shares the Angel One engine's single WebSocket feed
     ops_context.engine = engine          # the developer panel reads the engine's health from here
     hub = live_stream.StreamHub(engine.feed)       # pushes the live ticks to browsers; it only listens, the paper engine is untouched
     engine.feed.listeners.append(hub.on_tick)
     ops_context.stream_hub = hub
-    engine.start()
+    angel.start()
     from app.broker import tb_real
-    engine.real = tb_real.RealTB()        # real Top-Bottom orders for accounts that switched them on (nothing happens for anybody else)
-    engine.real.tick_minutes = engine.feed.builder.minutes   # today's minutes from live ticks, for the 15-minute rule of a flat real account
-    engine.real.start()
+    angel.real = tb_real.RealTB()        # real Top-Bottom orders for accounts that switched them on (nothing happens for anybody else)
+    angel.real.tick_minutes = angel.feed.builder.minutes   # today's minutes from live ticks, for the 15-minute rule of a flat real account
+    angel.real.start()
+    try:
+        engine.start_sahi()               # only when the admin has saved a Sahi API key; Sahi engines never send an order
+    except Exception:
+        logging.getLogger(__name__).exception("the Sahi engine did not start; everything on Angel One goes on")
     try:                                  # legs saved before the options journal existed go into it once (idempotent)
         from app.db import platform_db
         _c = platform_db.connect()
@@ -67,8 +73,9 @@ async def lifespan(_: FastAPI):
     from app.ops import market_calendar
     asyncio.create_task(market_calendar.loop())             # NSE trading holidays into the market calendar (at start, then every 12 h)
     yield
-    await engine.real.stop()
-    await engine.stop()
+    await angel.real.stop()
+    await engine.stop_sahi()
+    await angel.stop()
 
 
 async def _selftest_loop():
@@ -104,6 +111,7 @@ app.include_router(broker_api.router)
 app.include_router(admin_view.router)
 app.include_router(admin_extra.router)
 app.include_router(option_journal.router)
+app.include_router(data_source.router)
 app.add_exception_handler(AuthError, auth_api.handle_auth_error)
 app.add_middleware(SelectiveGZip)                 # outermost: compresses scripts, styles and JSON for browsers that accept it (never the live stream)
 

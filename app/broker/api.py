@@ -138,6 +138,13 @@ _bad_pw: dict[str, list[float]] = {}
 PW_TRIES, PW_WINDOW = 5, 600.0
 
 
+def _tb_engine():
+    """The Angel One engine: the only one real orders follow (app/data_source.py). None before the app has started."""
+    from app import main as appmain
+    e = appmain.engine
+    return getattr(e, "angel", e) if e is not None else None
+
+
 @router.put("/api/me/broker/mode")
 def set_my_mode(body: ModeBody, request: Request, c=Depends(db)):
     u = getattr(request.state, "user", None)
@@ -145,6 +152,10 @@ def set_my_mode(body: ModeBody, request: Request, c=Depends(db)):
     if body.mode == "real":
         if u is None:
             raise AuthError(403, "LOGIN_REQUIRED", "Real orders need a signed-in account with a password.")
+        from app import data_source
+        why = data_source.real_blocked_by_source(uid, c)
+        if why:
+            raise AuthError(409, "DATA_SOURCE", why)
         now = time.time()
         tries = [t for t in _bad_pw.get(uid, []) if now - t < PW_WINDOW]
         if len(tries) >= PW_TRIES:
@@ -215,7 +226,7 @@ class InstrumentSwitch(BaseModel):
 def _owned_instrument(request: Request, instrument_id: str):
     from app import main as appmain
     u = getattr(request.state, "user", None)
-    inst = appmain.engine.owned(instrument_id, u["id"] if u else None)
+    inst = _tb_engine().owned(instrument_id, u["id"] if u else None)
     if inst is None:
         raise AuthError(404, "NOT_FOUND", "Instrument not found.")
     return inst
@@ -234,7 +245,7 @@ def my_instruments(request: Request, c=Depends(db)):
     items = [{"instrument_id": i.id, "symbol": i.symbol, "trading_symbol": i.trading_symbol, "real_on": sw.get(i.id, False), "real_effective": sw.get(i.id, False) and mode == "real",
               "approved": store.symbol_allowed(i.symbol, approved),
               "real_lots": store.instrument_lots(c, uid, i.id), "lot_size": _active(i)["lot_size"], "contract": _active(i)["trading_symbol"], "paper_lots": getattr(i, "lots", None) or 1}
-             for i in appmain.engine.instruments.values() if i.owner == owner]
+             for i in _tb_engine().instruments.values() if i.owner == owner]
     return {"account_mode": mode, "real_allowed": bool(r and r["real_allowed"]), "max_lots": store.MAX_REAL_LOTS, "blockers": store.blockers(r), "instruments": items}
 
 
@@ -256,7 +267,7 @@ def set_my_instrument(instrument_id: str, body: InstrumentSwitch, request: Reque
 def _active(inst) -> dict:
     """The contract the strategy trades NOW (after any expiry roll), from the engine's latest snapshot; the instrument record keeps the contract it was created with."""
     from app import main as appmain
-    act = ((getattr(appmain.engine, "snapshots", None) or {}).get(inst.id) or {}).get("instrument") or {}
+    act = ((getattr(_tb_engine(), "snapshots", None) or {}).get(inst.id) or {}).get("instrument") or {}
     lots = getattr(inst, "lots", None) or 1
     return {"trading_symbol": act.get("trading_symbol") or getattr(inst, "trading_symbol", None), "token": str(act.get("token") or getattr(inst, "token", "")), "exch_seg": act.get("exch_seg") or getattr(inst, "exch_seg", "NFO"),
             "lot_size": act.get("lot_size") or getattr(inst, "lot_size", None) or (getattr(inst, "quantity", 0) // lots) or 1}
@@ -264,7 +275,7 @@ def _active(inst) -> dict:
 
 def _executor():
     from app import main as appmain
-    return getattr(appmain.engine, "real", None) if appmain.engine is not None else None
+    return getattr(_tb_engine(), "real", None) if _tb_engine() is not None else None
 
 
 @router.get("/api/me/broker/tb")
@@ -316,7 +327,7 @@ def my_tb_real_trades_all(request: Request, c=Depends(db)):
     ids = set(sw) | {r["instrument_id"] for r in c.execute("SELECT DISTINCT instrument_id FROM real_tb_orders WHERE user_id=?", (uid,))}
     trades, instruments = [], []
     for iid in sorted(ids):
-        inst = appmain.engine.owned(iid, uid)
+        inst = _tb_engine().owned(iid, uid)
         per_qty = inst.pnl_units / inst.quantity if inst is not None and inst.quantity else 1.0
         st = states.get(iid) or {}
         sym = (inst.symbol if inst is not None else None) or (sw.get(iid) or {}).get("symbol") or st.get("symbol") or iid

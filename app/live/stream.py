@@ -32,7 +32,7 @@ BATCH_SECONDS = 0.15              # ticks arriving within this window travel in 
 HEARTBEAT_SECONDS = 15
 RECHECK_SECONDS = 60              # the login is checked again this often; a signed-out browser is cut off (the daily 04:00 sign-out included)
 MAX_LIFETIME_SECONDS = 3600       # then the stream ends and the browser reconnects (this also clears any half-dead connection)
-SPEC = re.compile(r"^[A-Z]{3,4}:\d{1,10}$")
+SPEC = re.compile(r"^[A-Z]{3,4}:S?\d{1,10}$")          # S + digits: a Sahi instrument (app/providers/sahi_scrip_master.py)
 
 
 @dataclass

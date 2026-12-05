@@ -1,0 +1,428 @@
+"""Market data per person: Angel One (the default) or Sahi. A person's choice is the user setting "data_source".
+
+Two paper engines run side by side:
+  * the Angel One engine: everybody on Angel One, every MCX (gold / silver) strategy, and EVERY real order. Nothing here changes it.
+  * the Sahi engine (only once the admin has saved a Sahi API key): the NSE / NFO strategies of the people who chose Sahi, with Sahi candles and
+    Sahi live ticks, its own files under data/sahi/, and no shadow account and no real-order executor attached. It can never send an order.
+MCX stays on Angel One for everybody: Sahi's tick stream has no MCX segment.
+
+Rules that keep real money on Angel One: a person whose account is in effective REAL mode cannot switch to Sahi, and a person on Sahi cannot switch
+to REAL (app/broker/api.py asks real_blocked_by_source). Switching moves the person's NSE / NFO strategies to the other engine (same symbol, lots,
+timeframe and history start); the strategy's paper history is replayed there from that source's candles.
+
+EngineGroup stands where app.main.engine used to be a single PaperEngine: lookups search both engines, an add goes to the person's engine, and
+everything else (the market bar, index charts, the real executor, the shadow account) is the Angel One engine's, exactly as before.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import time
+from collections import ChainMap
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.auth_api import db, require
+from app.paper_trading.engine import ALL
+from app.providers.commodities import COMMODITIES
+from app.providers.sahi_scrip_master import is_sahi_token
+from app.services import sahi_credential_store
+
+log = logging.getLogger("data_source")
+router = APIRouter()
+ANGEL, SAHI = "angel", "sahi"
+SETTING = "data_source"
+SAHI_DIR = Path("data/sahi")
+SAHI_PATHS = {"STATE_PATH": SAHI_DIR / "watchlist.json", "SNAPSHOT_DIR": SAHI_DIR / "snapshots", "CONTRACTS_PATH": SAHI_DIR / "contracts.json",
+              "INDEX_CLOSE_PATH": SAHI_DIR / "index_close.json", "JOURNAL_PATH": SAHI_DIR / "journal.jsonl", "JOURNAL_SEEN": SAHI_DIR / "journal_seen.json"}
+CACHE_S = 5.0
+_cache: dict[str, tuple[float, str]] = {}
+
+group: "EngineGroup | None" = None           # set by app.main
+
+
+# ------------------------------------------------------------------------------------------------------------------ the choice
+def _read(c, user_id: str) -> str:
+    r = c.execute("SELECT value_json FROM user_settings WHERE user_id=? AND key=?", (user_id, SETTING)).fetchone()
+    try:
+        v = json.loads(r["value_json"]) if r else ANGEL
+    except (ValueError, TypeError):
+        v = ANGEL
+    return SAHI if v == SAHI else ANGEL
+
+
+def source_of(user_id: str | None, c=None) -> str:
+    """The person's market data source; anything unreadable is Angel One (the safe default)."""
+    if not user_id:
+        return ANGEL
+    hit = _cache.get(user_id)
+    if hit and time.monotonic() - hit[0] < CACHE_S and c is None:
+        return hit[1]
+    try:
+        if c is not None:
+            v = _read(c, user_id)
+        else:
+            from app.db import platform_db
+            conn = platform_db.connect()
+            try:
+                v = _read(conn, user_id)
+            finally:
+                conn.close()
+    except Exception:
+        log.warning("could not read the data source of %s; using Angel One", user_id)
+        return ANGEL
+    _cache[user_id] = (time.monotonic(), v)
+    return v
+
+
+def _write(c, user_id: str, value: str) -> None:
+    c.execute("INSERT INTO user_settings (user_id, key, value_json, updated_at) VALUES (?,?,?,?) "
+              "ON CONFLICT(user_id, key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+              (user_id, SETTING, json.dumps(value), time.time()))
+    c.commit()
+    _cache.pop(user_id, None)
+
+
+def real_blocked_by_source(user_id: str, c=None) -> str | None:
+    """Why REAL may not be switched on because of the data source (None = no objection)."""
+    if source_of(user_id, c) == SAHI:
+        return "Real orders follow Angel One market data. Switch Market data to Angel One first (Settings)."
+    return None
+
+
+def runs_on_sahi(symbol: str) -> bool:
+    """MCX gold / silver can never run on Sahi (no MCX in Sahi's tick stream)."""
+    return symbol.strip().upper() not in COMMODITIES
+
+
+# ------------------------------------------------------------------------------------------------------------------ feeds
+class _Listeners(list):
+    """engine.feed.listeners.append(fn) on the group registers fn on every feed, also on a Sahi feed started later."""
+
+    def __init__(self, g: "EngineGroup") -> None:
+        super().__init__()
+        self._g = g
+
+    def append(self, fn) -> None:
+        super().append(fn)
+        for e in self._g.engines():
+            if fn not in e.feed.listeners:
+                e.feed.listeners.append(fn)
+
+
+class _Latest:
+    def __init__(self, router: "FeedRouter") -> None:
+        self._r = router
+
+    def get(self, token, default=None):
+        return self._r.feed_for(token).latest.get(token, default)
+
+    def __contains__(self, token) -> bool:
+        return token in self._r.feed_for(token).latest
+
+    def __getitem__(self, token):
+        return self._r.feed_for(token).latest[token]
+
+
+class _Builder:
+    def __init__(self, router: "FeedRouter") -> None:
+        self._r = router
+
+    def minutes(self, token: str):
+        return self._r.feed_for(token).builder.minutes(token)
+
+
+class FeedRouter:
+    """One feed object for the browser stream and the chart routes: Sahi tokens ("S" + id) go to the Sahi feed, everything else to Angel One's."""
+
+    def __init__(self, g: "EngineGroup") -> None:
+        self._g = g
+        self.listeners = _Listeners(g)
+        self.latest = _Latest(self)
+        self.builder = _Builder(self)
+
+    def feed_for(self, token):
+        s = self._g.sahi
+        return s.feed if s is not None and is_sahi_token(token) else self._g.angel.feed
+
+    def subscribe(self, exch_seg: str, token: str) -> None:
+        if is_sahi_token(token) and self._g.sahi is None:
+            return                                   # no Sahi engine (no key): nothing to subscribe to
+        self.feed_for(token).subscribe(exch_seg, token)
+
+    def age(self, token):
+        return self.feed_for(token).age(token)
+
+    def healthy(self, token=None) -> bool:
+        return self.feed_for(token).healthy(token) if token else self._g.angel.feed.healthy()
+
+    @property
+    def connected(self) -> bool:
+        return self._g.angel.feed.connected
+
+    def status(self) -> dict:
+        d = dict(self._g.angel.feed.status())
+        if self._g.sahi is not None:
+            d["sahi"] = self._g.sahi.feed.status()
+        return d
+
+    def __getattr__(self, name):
+        return getattr(self._g.angel.feed, name)
+
+
+# ------------------------------------------------------------------------------------------------------------------ the engines
+class EngineGroup:
+    def __init__(self, angel) -> None:
+        self.angel = angel
+        self.sahi = None
+        self.feed = FeedRouter(self)
+
+    def engines(self) -> list:
+        return [e for e in (self.angel, self.sahi) if e is not None]
+
+    def __getattr__(self, name):                     # real, ticker, index_chart, index_quote, shadow_view, adopt_orphans, last_tick, sweep_stats ...
+        return getattr(self.angel, name)
+
+    @property
+    def instruments(self):
+        return ChainMap(*[e.instruments for e in self.engines()])
+
+    @property
+    def snapshots(self):
+        return ChainMap(*[e.snapshots for e in self.engines()])
+
+    @property
+    def errors(self):
+        return ChainMap(*[e.errors for e in self.engines()])
+
+    @property
+    def faults(self):
+        return ChainMap(*[e.faults for e in self.engines()])
+
+    def engine_of(self, instrument_id: str):
+        for e in self.engines():
+            if instrument_id in e.instruments:
+                return e
+        return None
+
+    def owned(self, instrument_id: str, owner):
+        e = self.engine_of(instrument_id)
+        return e.owned(instrument_id, owner) if e is not None else None
+
+    def remove(self, instrument_id: str, owner=ALL) -> bool:
+        e = self.engine_of(instrument_id)
+        return e.remove(instrument_id, owner=owner) if e is not None else False
+
+    async def refresh_one(self, inst) -> None:
+        e = self.engine_of(inst.id)
+        if e is not None:
+            await e.refresh_one(inst)
+
+    def target_for(self, owner: str | None, symbol: str):
+        if self.sahi is not None and owner and runs_on_sahi(symbol) and source_of(owner) == SAHI:
+            return self.sahi
+        return self.angel
+
+    async def add(self, symbol: str, instrument_type: str, timeframe: str, size: int, lookback_days, owner: str | None = None):
+        return await self.target_for(owner, symbol).add(symbol, instrument_type, timeframe, size, lookback_days, owner=owner)
+
+    def journal(self, limit: int = 300, owner=ALL) -> list[dict]:
+        parts = [e.journal(limit, owner=owner) for e in self.engines()]
+        if len(parts) == 1:
+            return parts[0]
+        merged = [x for p in parts for x in p]
+        merged.sort(key=lambda e: str(e.get("at", "")), reverse=True)
+        return merged[:limit]
+
+    def overview(self, owner=ALL) -> dict:
+        own = owner
+        a = self.angel.overview(owner=own)
+        for it in a["items"]:
+            it["source"] = ANGEL
+        if self.sahi is None:
+            return a
+        b = self.sahi.overview(owner=own)
+        if not b["items"]:
+            return a
+        for it in b["items"]:
+            it["source"] = SAHI
+        items = a["items"] + b["items"]
+        stats = [i["stats"] for i in items if i["stats"]]
+        trades = sum(s["live_trades"] for s in stats)
+        wins = sum(s["live_wins"] for s in stats)
+        out = dict(a)
+        out["items"] = items
+        out["feeds"] = {ANGEL: a["feed"], SAHI: b["feed"]}
+        if not a["items"]:
+            out["feed"] = b["feed"]
+        out["last_tick"] = max(x for x in (a.get("last_tick"), b.get("last_tick"), "") if x is not None) or None
+        out["totals"] = {
+            "live_realized": round(sum(s["live_realized"] for s in stats), 2),
+            "unrealized": round(sum(s["unrealized"] for s in stats), 2),
+            "live_trades": trades,
+            "live_win_rate": round(wins / trades * 100.0, 1) if trades else None,
+            "open_positions": len([i for i in items if i["position"]]),
+        }
+        return out
+
+    # ---- the Sahi engine
+    def start_sahi(self) -> bool:
+        """Start the Sahi engine once a key exists (at start-up, or right after the admin saved one). True = running."""
+        if self.sahi is not None:
+            return True
+        if not sahi_credential_store.is_configured():
+            return False
+        from app.live.sahi_ticks import SahiTickFeed
+        from app.paper_trading.engine import PaperEngine
+        from app.providers import sahi_scrip_master
+        from app.providers.sahi_provider import SahiProvider
+        e = PaperEngine(SahiProvider(), source=SAHI, paths=SAHI_PATHS, scrip=sahi_scrip_master, feed_factory=SahiTickFeed,
+                        index_tokens={}, ticker_indices={})
+        for fn in self.feed.listeners:
+            e.feed.listeners.append(fn)
+        self.sahi = e
+        e.start()
+        log.info("Sahi engine started (%d strategies)", len(e.instruments))
+        return True
+
+    async def stop_sahi(self) -> None:
+        e, self.sahi = self.sahi, None
+        if e is not None:
+            await e.stop()
+
+
+# ------------------------------------------------------------------------------------------------------------------ switching
+def _lookback_days(inst) -> int:
+    try:
+        start = dt.datetime.fromisoformat(inst.from_date).date()
+    except ValueError:
+        return 0
+    return max(1, (dt.date.today() - start).days)
+
+
+async def move_strategies(g: EngineGroup, user_id: str, to: str) -> dict:
+    """Move the person's strategies that may run on `to` from the other engine: added there first (same symbol, type, timeframe, lots and
+    history start), then removed here. A strategy that cannot be added there stays where it is and is reported."""
+    from app.paper_trading.engine import PaperError
+    src, dst = (g.angel, g.sahi) if to == SAHI else (g.sahi, g.angel)
+    moved, kept = [], []
+    if src is None or dst is None:
+        return {"moved": moved, "kept": kept}
+    for inst in [i for i in list(src.instruments.values()) if i.owner == user_id]:
+        if to == SAHI and not runs_on_sahi(inst.symbol):
+            kept.append({"symbol": inst.symbol, "why": "gold / silver (MCX) stay on Angel One: Sahi has no MCX live feed"})
+            continue
+        size = inst.lots if inst.instrument_type == "FUTURE" and inst.lots else inst.quantity
+        try:
+            new = await dst.add(inst.symbol, inst.instrument_type, inst.timeframe, size, _lookback_days(inst), owner=user_id)
+        except (PaperError, Exception) as exc:
+            kept.append({"symbol": inst.symbol, "why": str(exc)[:160]})
+            continue
+        src.remove(inst.id, owner=user_id)
+        moved.append({"symbol": inst.symbol, "from": inst.id, "to": new.id})
+    return {"moved": moved, "kept": kept}
+
+
+class SourceBody(BaseModel):
+    source: str = Field(pattern="^(angel|sahi)$")
+
+
+def _uid(request: Request) -> str:
+    u = getattr(request.state, "user", None)
+    if u is None:
+        raise HTTPException(401, "Login required.")
+    return u["id"]
+
+
+@router.get("/api/me/data-source")
+def get_my_source(request: Request, c=Depends(db)):
+    uid = _uid(request)
+    return {"source": source_of(uid, c), "sahi_available": bool(group is not None and group.sahi is not None),
+            "sahi_configured": sahi_credential_store.is_configured()}
+
+
+@router.put("/api/me/data-source")
+async def put_my_source(body: SourceBody, request: Request, c=Depends(db)):
+    uid = _uid(request)
+    if group is None:
+        raise HTTPException(503, "engine not running")
+    cur = source_of(uid, c)
+    if body.source == cur:
+        return {"source": cur, "moved": [], "kept": []}
+    if body.source == SAHI:
+        if group.sahi is None:
+            raise HTTPException(409, "Sahi market data is not set up yet: the admin has to save a Sahi API key first.")
+        from app.broker import store
+        if store.effective_mode(store.row(c, uid)) == "real":
+            raise HTTPException(409, "Your account is in REAL mode, which follows Angel One. Switch back to PAPER first.")
+    result = await move_strategies(group, uid, body.source)
+    _write(c, uid, body.source)
+    from app.db import audit
+    audit.append(c, "me.data_source", actor_id=uid, actor_role=(getattr(request.state, "user", None) or {}).get("role", ""), target_type="user",
+                 target_id=uid, detail={"from": cur, "to": body.source, "moved": len(result["moved"]), "kept": len(result["kept"])})
+    return {"source": body.source, **result}
+
+
+# ------------------------------------------------------------------------------------------------------------------ the admin's key
+class SahiKeyBody(BaseModel):
+    key_id: str = Field(min_length=6, max_length=200, pattern=r"^pk_[A-Za-z0-9_\-]+$")
+    secret: str = Field(min_length=10, max_length=500)
+    totp_secret: str | None = Field(default=None, max_length=200)
+
+
+@router.get("/api/admin/sahi")
+def sahi_status(actor=Depends(require("system.manage"))):
+    out = sahi_credential_store.status()
+    out["engine_running"] = bool(group is not None and group.sahi is not None)
+    if group is not None and group.sahi is not None:
+        out["feed"] = group.sahi.feed.status()
+        out["strategies"] = len(group.sahi.instruments)
+    return out
+
+
+@router.put("/api/admin/sahi")
+async def sahi_save(body: SahiKeyBody, actor=Depends(require("system.manage")), c=Depends(db)):
+    """Saved only after a real token mint worked with it; the secret is never sent back."""
+    from app.providers.sahi_client import SahiApiError, mint
+    totp = (body.totp_secret or "").replace(" ", "").upper() or None
+    try:
+        await mint(body.key_id.strip(), body.secret.strip(), totp)
+    except SahiApiError as exc:
+        raise HTTPException(400, f"Sahi did not accept this key: {exc}")
+    sahi_credential_store.save_credentials(sahi_credential_store.SahiCredentials(
+        key_id=body.key_id.strip(), secret=body.secret.strip(), totp_secret=totp, connected_at=dt.datetime.now(dt.timezone.utc).isoformat()))
+    from app.db import audit
+    audit.append(c, "admin.sahi_key", actor_id=actor["id"], actor_role=actor["role"], target_type="system", target_id="sahi",
+                 detail={"actor": actor["username"], "totp": bool(totp)})
+    started = group.start_sahi() if group is not None else False
+    if group is not None and group.sahi is not None:
+        group.sahi.provider.reset_session()          # a new key: the next call mints with it
+    return {**sahi_credential_store.status(), "engine_running": started}
+
+
+@router.delete("/api/admin/sahi")
+async def sahi_remove(actor=Depends(require("system.manage")), c=Depends(db)):
+    """Everybody on Sahi goes back to Angel One (their strategies move back), then the Sahi engine stops and the key is deleted."""
+    back = []
+    if group is not None and group.sahi is not None:
+        users = sorted({i.owner for i in group.sahi.instruments.values() if i.owner})
+        for r in c.execute("SELECT user_id FROM user_settings WHERE key=?", (SETTING,)).fetchall():
+            if source_of(r["user_id"], c) == SAHI and r["user_id"] not in users:
+                users.append(r["user_id"])
+        for uid in users:
+            res = await move_strategies(group, uid, ANGEL)
+            _write(c, uid, ANGEL)
+            back.append({"user_id": uid, "moved": len(res["moved"]), "kept": len(res["kept"])})
+        await group.stop_sahi()
+    else:
+        c.execute("UPDATE user_settings SET value_json=? WHERE key=?", (json.dumps(ANGEL), SETTING))
+        c.commit()
+        _cache.clear()
+    sahi_credential_store.clear_credentials()
+    from app.db import audit
+    audit.append(c, "admin.sahi_key_removed", actor_id=actor["id"], actor_role=actor["role"], target_type="system", target_id="sahi",
+                 detail={"actor": actor["username"], "users_moved_back": len(back)})
+    return {"configured": False, "users_moved_back": back}

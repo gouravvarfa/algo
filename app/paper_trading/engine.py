@@ -402,8 +402,16 @@ def _iso(d: dt.datetime | None) -> str | None:
 
 
 class PaperEngine:
-    def __init__(self, provider: AngelOneProvider) -> None:
+    def __init__(self, provider: AngelOneProvider, source: str = "angel", paths: dict | None = None, scrip=None, feed_factory=None,
+                 index_tokens: dict | None = None, ticker_indices: dict | None = None) -> None:
+        # source "angel" (the default) is the engine every real order follows; a second engine (source "sahi", app/data_source.py) runs the
+        # strategies of the people who chose Sahi market data, with its own files (paths), contract list (scrip), tick feed and no shadow / real.
         self.provider = provider
+        self.source = source
+        self._paths = dict(paths or {})              # module path name -> Path; a name not given uses the module value (read at call time)
+        self._scrip = scrip
+        self._index_tokens = index_tokens
+        self._ticker_indices = ticker_indices
         self.instruments: dict[str, Instrument] = {}
         self.snapshots: dict[str, dict] = {}
         self.errors: dict[str, str] = {}
@@ -413,9 +421,10 @@ class PaperEngine:
         self._task: asyncio.Task | None = None
         self._bars15: dict[str, tuple[dt.datetime, dict]] = {}  # instrument id -> (fetched at, date -> [Bar15])
         self._minutes: dict[str, tuple[dt.datetime, list]] = {}  # instrument id -> (fetched at, 1-minute candles)
-        self.feed = TickFeed(provider.get_session, provider.reset_session)
-        self.shadow = Shadow()                           # the simulated "real account" (BankNifty only); it never sends anything to a broker
-        self.feed.listeners.append(self.shadow.on_tick)
+        self.feed = (feed_factory or TickFeed)(provider.get_session, provider.reset_session)
+        self.shadow = Shadow() if source == "angel" else None    # the simulated "real account" (BankNifty only); it never sends anything to a broker
+        if self.shadow is not None:
+            self.feed.listeners.append(self.shadow.on_tick)
         self._raw_cache: dict[str, tuple[dt.datetime, pd.DataFrame]] = {}
         self._prev_close: dict[str, tuple] = {}
         self._live_good: dict[str, tuple[dt.datetime, list, str]] = {}  # instrument id -> (evaluated at, trades, note) of the last SUCCESSFUL intraday run
@@ -426,8 +435,27 @@ class PaperEngine:
         self.last_sweep_cpu_s = 0.0                          # the CPU that pass used (the pause after it is based on this)
         self._load()
 
+    # ---- per-source settings ---------------------------------------------
+    # (read with getattr: tests and tools build an engine with PaperEngine.__new__, without __init__; that is the Angel One engine)
+    def _p(self, name: str) -> Path:
+        over = (getattr(self, "_paths", None) or {}).get(name)
+        return over if over is not None else globals()[name]
+
+    def _scrip_mod(self):
+        m = getattr(self, "_scrip", None)
+        return m if m is not None else scrip_master
+
+    def _idx(self) -> dict:
+        v = getattr(self, "_index_tokens", None)
+        return INDEX_TOKENS if v is None else v
+
+    def _tick_idx(self) -> dict:
+        v = getattr(self, "_ticker_indices", None)
+        return TICKER_INDICES if v is None else v
+
     # ---- persistence -----------------------------------------------------
     def _load(self) -> None:
+        STATE_PATH = self._p("STATE_PATH")
         if STATE_PATH.exists():
             seen: dict[tuple, str] = {}
             dropped = 0
@@ -446,7 +474,7 @@ class PaperEngine:
 
     def _restore_snapshot(self, instrument_id: str) -> None:
         try:
-            snap = json.loads((SNAPSHOT_DIR / f"{instrument_id}.json").read_text(encoding="utf-8"))
+            snap = json.loads((self._p("SNAPSHOT_DIR") / f"{instrument_id}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
         snap["restored"] = True                     # shown until the first fresh evaluation replaces it
@@ -458,6 +486,7 @@ class PaperEngine:
         if time.monotonic() - saved.get(instrument_id, -SNAPSHOT_SAVE_SECONDS) < SNAPSHOT_SAVE_SECONDS:
             return
         saved[instrument_id] = time.monotonic()
+        SNAPSHOT_DIR = self._p("SNAPSHOT_DIR")
         try:
             SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
             tmp = SNAPSHOT_DIR / f"{instrument_id}.tmp"
@@ -467,6 +496,7 @@ class PaperEngine:
             log.warning("could not store the snapshot of %s", instrument_id)
 
     def _save(self) -> None:
+        STATE_PATH = self._p("STATE_PATH")
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         STATE_PATH.write_text(json.dumps([i.model_dump() for i in self.instruments.values()], indent=2))
 
@@ -492,7 +522,7 @@ class PaperEngine:
             fields = dict(quantity=size, token=match.token, trading_symbol=match.trading_symbol, exch_seg=match.exch_seg)
         elif instrument_type == "FUTURE":
             today = now.date().isoformat()
-            contracts = [c for c in await scrip_master.get_future_contracts(symbol) if c.underlying == symbol and c.expiry >= today]
+            contracts = [c for c in await self._scrip_mod().get_future_contracts(symbol) if c.underlying == symbol and c.expiry >= today]
             if not contracts:
                 raise PaperError(f"{symbol}: no live futures contract found")
             c = min(contracts, key=lambda x: x.expiry)
@@ -826,13 +856,14 @@ class PaperEngine:
     # ---- multi-contract chain (Oct -> Nov -> Dec ...) --------------------------
     async def _known_contracts(self, inst: Instrument) -> list[ContractRef]:
         """Live contracts from Angel One's master plus the ones remembered from earlier runs (an expired contract is no longer in the master)."""
+        CONTRACTS_PATH = self._p("CONTRACTS_PATH")
         try:
             known = json.loads(CONTRACTS_PATH.read_text()) if CONTRACTS_PATH.exists() else {}
         except ValueError:
             known = {}
         mine = {c["trading_symbol"]: c for c in known.get(inst.symbol, [])}
         try:
-            for c in await scrip_master.get_future_contracts(inst.symbol):
+            for c in await self._scrip_mod().get_future_contracts(inst.symbol):
                 if c.underlying == inst.symbol:
                     mine[c.trading_symbol] = {"trading_symbol": c.trading_symbol, "token": c.token, "exch_seg": c.exch_seg, "expiry": c.expiry, "lot_size": c.lot_size, "tick_size": c.tick_size}
         except Exception:
@@ -1079,6 +1110,7 @@ class PaperEngine:
         trades are not the live rules' trades, and every one of them would look new."""
         if not snap.get("real_ready", True):
             return
+        JOURNAL_SEEN, JOURNAL_PATH = self._p("JOURNAL_SEEN"), self._p("JOURNAL_PATH")
         try:
             seen = json.loads(JOURNAL_SEEN.read_text()) if JOURNAL_SEEN.exists() else {}
         except ValueError:
@@ -1146,6 +1178,7 @@ class PaperEngine:
         return self.shadow.view(None if owner is ALL else owner, exits, everyone=owner is ALL)
 
     def journal(self, limit: int = 300, owner=ALL) -> list[dict]:
+        JOURNAL_PATH = self._p("JOURNAL_PATH")
         if not JOURNAL_PATH.exists():
             return []
         lines = JOURNAL_PATH.read_text(encoding="utf-8").splitlines()
@@ -1278,10 +1311,10 @@ class PaperEngine:
             log.warning("could not clear today's stored daily bars")
         for inst in self.instruments.values():
             self.feed.subscribe(inst.exch_seg, inst.token)
-        for ex, tok in INDEX_TOKENS.values():        # index prices for the day-change display
+        for ex, tok in self._idx().values():        # index prices for the day-change display
             self.feed.subscribe(ex, tok)
-        for key, (ex, tok, _label) in TICKER_INDICES.items():     # the market bar: shown only, their ticks never wake the strategy loop
-            if key not in INDEX_TOKENS:
+        for key, (ex, tok, _label) in self._tick_idx().items():     # the market bar: shown only, their ticks never wake the strategy loop
+            if key not in self._idx():
                 self.feed.display_only.add(tok)
             self.feed.subscribe(ex, tok)
         self.feed.start()
@@ -1294,7 +1327,7 @@ class PaperEngine:
 
     async def index_quote(self, name: str) -> dict:
         """Index price and change (real Angel One data), by the same rule as the market bar (_index_view)."""
-        ex, tok = INDEX_TOKENS[name]
+        ex, tok = self._idx()[name]
         now = now_ist()
         self._closes_from_disk()
         cached = self._prev_close.get(name)
@@ -1353,7 +1386,7 @@ class PaperEngine:
         self._closes_from_disk()
         self._warm_index_charts(now)
         out = []
-        for key, (ex, tok, label) in TICKER_INDICES.items():
+        for key, (ex, tok, label) in self._tick_idx().items():
             cached = self._prev_close.get(key)
             if self._index_close_due(key, cached, now):
                 self._refresh_later(("i", key), lambda k=key: self._load_index_close(k))
@@ -1381,7 +1414,7 @@ class PaperEngine:
             return
         charts = self.__dict__.setdefault("_index_charts", {})
         interval, days, _ttl = INDEX_CHART_TF["5m"]
-        for key, (_ex, tok, _label) in TICKER_INDICES.items():
+        for key, (_ex, tok, _label) in self._tick_idx().items():
             if (key, "5m") in charts:
                 continue
             stored = candle_store.get(tok, interval, now - dt.timedelta(days=days + 3))
@@ -1399,7 +1432,7 @@ class PaperEngine:
         still shows when Angel One refuses the candle request (it refuses about half of them in market hours: the chart said "not available" right
         after the restart of 11 Nov 2026). Only a chart with nothing at all to show waits for Angel One (and says so when it fails).
         Returns {"candles": [...], "partial": True when the earlier candles are still missing (only today's from the ticks: the screen asks again soon)}."""
-        ex, tok, _label = TICKER_INDICES[key]
+        ex, tok, _label = self._tick_idx()[key]
         interval, days, ttl = INDEX_CHART_TF[tf]
         now = now_ist()
         charts = self.__dict__.setdefault("_index_charts", {})
@@ -1456,7 +1489,7 @@ class PaperEngine:
         return pd.concat([df, bar[[c for c in df.columns if c in bar.columns]]])
 
     async def _load_index_chart(self, key: str, tf: str):
-        ex, tok, _label = TICKER_INDICES[key]
+        ex, tok, _label = self._tick_idx()[key]
         interval, days, _ttl = INDEX_CHART_TF[tf]
         df = await self._candles(ex, tok, interval, days, include_partial=True)
         self.__dict__.setdefault("_index_charts", {})[(key, tf)] = (now_ist(), df)
@@ -1467,7 +1500,7 @@ class PaperEngine:
         return df
 
     async def _load_index_close(self, name: str) -> tuple:
-        ex, tok = INDEX_TOKENS[name] if name in INDEX_TOKENS else TICKER_INDICES[name][:2]
+        ex, tok = self._idx()[name] if name in self._idx() else self._tick_idx()[name][:2]
         now = now_ist()
         df = await self._candles(ex, tok, "ONE_DAY", 10, include_partial=True)
         closes = [] if df is None or df.empty else [(t.date(), float(c)) for t, c in df["close"].tail(6).items()]
@@ -1479,6 +1512,7 @@ class PaperEngine:
         """Failing to store must never touch the engine."""
         try:
             rows = {k: [v[0].isoformat(), [[d.isoformat(), c] for d, c in v[1]]] for k, v in self._prev_close.items() if len(v) == 2}
+            INDEX_CLOSE_PATH = self._p("INDEX_CLOSE_PATH")
             INDEX_CLOSE_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = INDEX_CLOSE_PATH.with_suffix(".tmp")
             tmp.write_text(json.dumps(rows), encoding="utf-8")
@@ -1492,7 +1526,7 @@ class PaperEngine:
             return
         self._closes_loaded = True
         try:
-            rows = json.loads(INDEX_CLOSE_PATH.read_text(encoding="utf-8"))
+            rows = json.loads(self._p("INDEX_CLOSE_PATH").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
         for k, v in rows.items():
