@@ -5,7 +5,7 @@ import { get } from '../../lib/api'
 import { useSession } from '../../lib/session'
 import { useTheme } from '../../lib/theme'
 import { BrokerCard } from './BrokerCard'
-import { MarketDataCard, SahiKeyCard, SahiTradingKeyCard } from './MarketDataCard'
+import { MarketDataCard, SahiTradingKeyCard } from './MarketDataCard'
 
 interface Bhav { symbols: { symbol: string; days: number; rows: number; expiries: number; from: string; to: string }[]; days: { date: string; status: string }[] }
 
@@ -28,7 +28,6 @@ export default function SettingsPage() {
       <div className="settings-group">Connections</div>
       <BrokerCard />
       {mode === 'platform' && me && <SahiTradingKeyCard />}
-      {mode === 'platform' && me?.user.role === 'developer' && <SahiKeyCard />}
       <div className="settings-group">App</div>
       <div className="card">
         <div className="card-head"><h2>Appearance</h2></div>

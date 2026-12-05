@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { ApiError, get, post } from '../../lib/api'
 import { useToast } from '../../lib/toast'
 import { SahiLogo } from '../settings/dataSource'
+import { SahiKeyCard } from '../settings/MarketDataCard'
 
 interface Group { group: string; calls: number; errors: number; rate_limited: number; last_at: number | null; last_ms: number | null; max_ms: number | null; last_error: string | null; last_error_at: number | null }
 interface Strat { id: string; symbol: string; type: string; timeframe: string; trading_symbol: string; token: string; owner: string; ltp: number | null; updated_at: string | null
@@ -41,7 +42,9 @@ export default function SahiPage() {
     <div className="page">
       <h1 className="srcchip"><SahiLogo size={26} decorative /> Sahi market data</h1>
       <p className="sub">The second market-data source (one admin key for everybody's charts and paper; a person's REAL orders on Sahi use their own Sahi trading key). Measured on the app's own calls; nothing extra is sent. Refreshes every 15 seconds.
-        The key itself is set in <Link to="/settings">Settings</Link>.</p>
+        Each person's own key for REAL orders is in their <Link to="/settings">Settings</Link>.</p>
+
+      <SahiKeyCard />
 
       <div className="card">
         <div className="card-head" style={{ gap: 10, flexWrap: 'wrap' }}>

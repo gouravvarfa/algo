@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type ChangeEvent } from 'react'
-import { Link } from 'react-router-dom'
 import { del, get, put } from '../../lib/api'
 import { AngelMark } from './BrokerCard'
 import { SahiLogo, sourceLabel, useDataSource, type Switch } from './dataSource'
@@ -80,7 +79,7 @@ export function SahiKeyCard() {
   const live = !!s?.engine_running && !!s?.feed?.connected
   return (
     <div className="card">
-      <div className="card-head" style={{ alignItems: 'center', gap: 10 }}><SahiLogo size={32} decorative /><h2>Sahi API key</h2><span className="chip muted">Admin</span><span className="spacer" />
+      <div className="card-head" style={{ alignItems: 'center', gap: 10 }}><SahiLogo size={32} decorative /><h2>Sahi chart key</h2><span className="chip muted">Whole server</span><span className="spacer" />
         {s && <span className={'chip ' + (!s.configured ? 'warn' : live ? 'ok' : 'bad')}>{!s.configured ? 'Not set up' : live ? 'Connected' : s.engine_running ? 'Stream down' : 'Stopped'}</span>}</div>
       <p className="sub">One Sahi key serves market data to everybody who picks Sahi. It reads market data only: no orders, no account details.</p>
       {s?.configured && (
@@ -97,7 +96,6 @@ export function SahiKeyCard() {
           <button className="btn" onClick={() => { setOpen(true); setOk(''); setErr('') }}>Replace key</button>
           <button className="btn danger" disabled={remove.isPending}
             onClick={() => { if (window.confirm('Remove the Sahi key? Everybody on Sahi goes back to Angel One.')) remove.mutate() }}>Remove key</button>
-          <Link className="btn" to="/dev/sahi">Details in developer panel</Link>
         </div>
       )}
       {showForm && (
@@ -177,7 +175,7 @@ export function SahiTradingKeyCard() {
           <ol className="keysteps">
             <li>Sahi web app → profile → <b>API Dashboard</b> → <b>Create API key</b>, type <b>TOTP</b>.</li>
             <li>Scopes: <b>orders.write</b>, <b>orders.read</b>, <b>positions.read</b>, <b>funds.read</b> (and marketdata.read).</li>
-            <li>Register this server's IP in the Sahi API dashboard (Sahi refuses orders from an unregistered IP).</li>
+            <li>Register this server's IP <b>52.66.143.58</b> in the Sahi API dashboard (Sahi refuses orders from an unregistered IP).</li>
             <li>Copy the three values below. Never paste them in a chat or a message.</li>
           </ol>
           <div className="keygrid">
