@@ -1,9 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type ChangeEvent } from 'react'
 import { del, get, put } from '../../lib/api'
+import { SahiLogo, sourceLabel, useDataSource, type Switch } from './dataSource'
 
-interface Source { source: 'angel' | 'sahi'; sahi_available: boolean; sahi_configured: boolean }
-interface Switch { source: string; moved: { symbol: string }[]; kept: { symbol: string; why: string }[] }
 interface SahiStatus { configured: boolean; key_id?: string; totp?: boolean; connected_at?: string | null; engine_running?: boolean
   feed?: { connected: boolean; last_tick_age_s: number | null; subscribed: number; error: string | null }; strategies?: number }
 
@@ -12,36 +11,22 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : 'Something went wr
 /** Where this person's charts, live prices and paper strategies get their market data: Angel One (default) or Sahi.
  * Real orders always follow Angel One data, so Sahi is paper only. Gold / silver (MCX) stay on Angel One: Sahi has no MCX live feed. */
 export function MarketDataCard() {
-  const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['data-source'], queryFn: () => get<Source>('/api/me/data-source') })
   const [err, setErr] = useState('')
   const [done, setDone] = useState<Switch | null>(null)
-  const sw = useMutation({
-    mutationFn: (source: string) => put<Switch>('/api/me/data-source', { source }),
-    onMutate: () => { setErr(''); setDone(null) },
-    onSuccess: (r) => { setDone(r); qc.invalidateQueries({ queryKey: ['data-source'] }); qc.invalidateQueries({ queryKey: ['overview'] }) },
-    onError: (e) => setErr(msg(e)),
-  })
-  const s = q.data
-  const choose = (v: 'angel' | 'sahi') => {
-    if (!s || v === s.source || sw.isPending) return
-    const text = v === 'sahi'
-      ? 'Switch your market data to Sahi?\n\nYour NSE / F&O strategies move to Sahi data and their paper history is worked out again from Sahi candles. Gold / silver stay on Angel One. Real orders are not possible while you are on Sahi.'
-      : 'Switch your market data back to Angel One?\n\nYour strategies move back and their paper history is worked out again from Angel One candles.'
-    if (window.confirm(text)) sw.mutate(v)
-  }
+  const { q, s, sw, choose } = useDataSource((r) => setDone(r), (e) => setErr(msg(e)))
+  const pick = (v: 'angel' | 'sahi') => { setErr(''); setDone(null); choose(v) }
   return (
     <div className="card">
-      <div className="card-head" style={{ alignItems: 'center' }}><h2>Market data</h2><span className="spacer" />
+      <div className="card-head" style={{ alignItems: 'center' }}><h2 className="srcchip">Market data {s?.source === 'sahi' && <SahiLogo size={18} title="on Sahi" />}</h2><span className="spacer" />
         {s && <span className="seg">
-          <button className={s.source === 'angel' ? 'on' : ''} disabled={sw.isPending} onClick={() => choose('angel')}>Angel One</button>
-          <button className={s.source === 'sahi' ? 'on' : ''} disabled={sw.isPending || (!s.sahi_available && s.source !== 'sahi')}
-            title={s.sahi_available ? '' : 'Sahi is not set up yet: the admin has to save a Sahi API key first.'} onClick={() => choose('sahi')}>Sahi</button>
+          <button className={s.source === 'angel' ? 'on' : ''} disabled={sw.isPending} onClick={() => pick('angel')}>Angel One</button>
+          <button className={'srcchip' + (s.source === 'sahi' ? ' on' : '')} disabled={sw.isPending || (!s.sahi_available && s.source !== 'sahi')}
+            title={s.sahi_available ? '' : 'Sahi is not set up yet: the admin has to save a Sahi API key first.'} onClick={() => pick('sahi')}><SahiLogo size={15} decorative /> Sahi</button>
         </span>}
       </div>
       {q.isLoading ? <div className="skeleton" style={{ height: 40 }} /> : s && (
         <>
-          <p className="sub">Your charts, live prices and paper strategies use <b>{s.source === 'sahi' ? 'Sahi' : 'Angel One'}</b> market data.
+          <p className="sub">Your charts, the market bar, live prices and paper strategies use <b>{sourceLabel(s.source)}</b> market data. You can also switch it from the top bar.
             {' '}Gold and silver (MCX) always use Angel One, because Sahi has no MCX live feed. Real orders follow Angel One data only, so REAL needs Angel One here.</p>
           {!s.sahi_available && <p className="sub" style={{ marginTop: 6 }}>Sahi is not available yet: {s.sahi_configured ? 'its engine is starting.' : 'the admin has not saved a Sahi API key.'}</p>}
         </>
@@ -49,7 +34,7 @@ export function MarketDataCard() {
       {sw.isPending && <p className="sub" style={{ marginTop: 6 }}>Moving your strategies… this can take a minute while the history is loaded.</p>}
       {done && (
         <div className="alert ok" style={{ marginTop: 8 }}>
-          Now on {done.source === 'sahi' ? 'Sahi' : 'Angel One'}. {done.moved.length ? `Moved: ${done.moved.map((m) => m.symbol).join(', ')}.` : 'No strategy needed moving.'}
+          Now on {sourceLabel(done.source)}. {done.moved.length ? `Moved: ${done.moved.map((m) => m.symbol).join(', ')}.` : 'No strategy needed moving.'}
           {done.kept.length > 0 && <> Stayed: {done.kept.map((k) => `${k.symbol} (${k.why})`).join('; ')}.</>}
         </div>
       )}
@@ -82,7 +67,7 @@ export function SahiKeyCard() {
   const set = (k: keyof typeof f) => (e: ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value })
   return (
     <div className="card">
-      <div className="card-head"><h2>Sahi data key (admin)</h2></div>
+      <div className="card-head"><h2 className="srcchip"><SahiLogo size={18} decorative /> Sahi data key (admin)</h2></div>
       <p className="sub">One Sahi API key serves market data to everybody who picks Sahi. In the Sahi web app: profile → API Dashboard → Create API key,
         type <b>TOTP</b> (so the server can log in every day by itself), scope <b>marketdata.read</b>. No order rights are needed or asked for.</p>
       {s?.configured && (

@@ -15,6 +15,7 @@ everything else (the market bar, index charts, the real executor, the shadow acc
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -285,13 +286,53 @@ class EngineGroup:
             e.feed.listeners.append(fn)
         self.sahi = e
         e.start()
+        self._idx_task = asyncio.ensure_future(attach_sahi_indices(e))
         log.info("Sahi engine started (%d strategies)", len(e.instruments))
         return True
 
     async def stop_sahi(self) -> None:
+        t = getattr(self, "_idx_task", None)
+        if t is not None:
+            t.cancel()
         e, self.sahi = self.sahi, None
         if e is not None:
             await e.stop()
+
+
+async def attach_sahi_indices(e, tries: int = 6, wait: float = 60.0) -> bool:
+    """Give the Sahi engine its own market bar and index prices (Sahi tokens), so a person on Sahi sees those from Sahi too. Needs Sahi's
+    instrument list; if it cannot be read the bar stays empty for Sahi users (they get Angel One's bar) and it is tried again a few times."""
+    from app.paper_trading.engine import TICKER_INDICES
+    from app.providers import sahi_scrip_master as sm
+    for n in range(tries):
+        try:
+            t = await sm.ticker_indices(TICKER_INDICES)
+            break
+        except Exception as exc:
+            log.warning("Sahi market bar: instrument list not read (%s); again in %.0f s", str(exc)[:80], wait)
+            await asyncio.sleep(wait)
+    else:
+        return False
+    idx = {k: t[k][:2] for k in ("BANKNIFTY", "NIFTY") if k in t}
+    e._index_tokens, e._ticker_indices = idx, t
+    for ex, tok in idx.values():
+        e.feed.subscribe(ex, tok)
+    for key, (ex, tok, _label) in t.items():
+        if key not in idx:
+            e.feed.display_only.add(tok)
+        e.feed.subscribe(ex, tok)
+    log.info("Sahi market bar: %d indices", len(t))
+    return True
+
+
+def market_engine(owner):
+    """The engine whose market bar / index charts a person sees: Sahi's for a person on Sahi once its bar is ready, else Angel One's."""
+    g = group
+    if g is None:
+        return None
+    if owner and g.sahi is not None and getattr(g.sahi, "_ticker_indices", None) and source_of(owner) == SAHI:
+        return g.sahi
+    return g.angel
 
 
 # ------------------------------------------------------------------------------------------------------------------ switching
@@ -426,3 +467,63 @@ async def sahi_remove(actor=Depends(require("system.manage")), c=Depends(db)):
     audit.append(c, "admin.sahi_key_removed", actor_id=actor["id"], actor_role=actor["role"], target_type="system", target_id="sahi",
                  detail={"actor": actor["username"], "users_moved_back": len(back)})
     return {"configured": False, "users_moved_back": back}
+
+
+# ------------------------------------------------------------------------------------------------------------------ developer panel
+def _sahi_client():
+    e = group.sahi if group is not None else None
+    return getattr(getattr(e, "provider", None), "client", None)
+
+
+@router.get("/api/dev/sahi")
+def dev_sahi(_=Depends(require("system.read")), c=Depends(db)):
+    """Everything about the Sahi data side in one place: the key (masked), the engine, its live stream, the API calls it made, the instrument
+    list, who uses Sahi and their strategies. Nothing here is a secret and nothing is sent to Sahi."""
+    from app.providers import sahi_scrip_master as sm
+    names = {r["id"]: r["username"] for r in c.execute("SELECT id, username FROM users")}
+    users = [{"username": names.get(r["user_id"], r["user_id"][:6]), "user_id": r["user_id"]}
+             for r in c.execute("SELECT user_id, value_json FROM user_settings WHERE key=?", (SETTING,)) if r["value_json"] == json.dumps(SAHI)]
+    e = group.sahi if group is not None else None
+    out: dict = {"key": sahi_credential_store.status(), "engine_running": e is not None}
+    cl = _sahi_client()
+    if cl is not None:
+        now = time.time()
+        out["api"] = {"mints_24h": len([t for t in cl.mint_times if now - t < 86400]), "mint_limit": 100, "last_mint_at": cl.mint_times[-1] if cl.mint_times else None,
+                      "token_expires_at": cl.token_expires_at(), "calls": cl.calls, "last_error": cl.last_error,
+                      "groups": [{"group": k, **v} for k, v in sorted(cl.stats.items())]}
+    if e is not None:
+        out["feed"] = e.feed.status()
+        insts = []
+        for i in e.instruments.values():
+            s = e.snapshots.get(i.id) or {}
+            insts.append({"id": i.id, "symbol": i.symbol, "type": i.instrument_type, "timeframe": i.timeframe, "trading_symbol": i.trading_symbol, "token": i.token,
+                          "owner": names.get(i.owner, (i.owner or "")[:6]), "ltp": s.get("ltp"), "updated_at": s.get("updated_at"), "candles": len(s.get("candles") or []),
+                          "latest_top": s.get("latest_top"), "latest_bottom": s.get("latest_bottom"), "position": (s.get("position") or {}).get("direction"),
+                          "error": e.errors.get(i.id)})
+        out["strategies"] = sorted(insts, key=lambda x: (x["owner"] or "", x["symbol"]))
+        for u in users:
+            u["strategies"] = len([i for i in e.instruments.values() if i.owner == u["user_id"]])
+    out["users"] = [{k: v for k, v in u.items() if k != "user_id"} for u in users]
+    out["scrip_master"] = {"rows": len(sm._rows) if sm._rows is not None else None, "day": sm._loaded_for}
+    return out
+
+
+@router.post("/api/dev/sahi/probe")
+async def dev_sahi_probe(actor=Depends(require("system.manage")), c=Depends(db)):
+    """One live NIFTY 50 price from Sahi, timed (token login + LTP call). Read-only."""
+    cl = _sahi_client()
+    if cl is None:
+        raise HTTPException(409, "The Sahi engine is not running (no Sahi key saved).")
+    from app.providers import sahi_scrip_master as sm
+    t0 = time.perf_counter()
+    try:
+        await cl.token()
+        t1 = time.perf_counter()
+        m = await sm.resolve_index("NIFTY")
+        px = (await cl.ltp([sm.id_of(m.token)])).get(sm.id_of(m.token)) if m else None
+        out = {"ok": px is not None, "token_ms": round((t1 - t0) * 1000, 1), "ltp_ms": round((time.perf_counter() - t1) * 1000, 1), "nifty": px[0] if px else None}
+    except Exception as exc:
+        out = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    from app.db import audit
+    audit.append(c, "dev.sahi_probe", actor_id=actor["id"], actor_role=actor["role"], target_type="system", target_id="sahi", detail={"ok": out["ok"]})
+    return out

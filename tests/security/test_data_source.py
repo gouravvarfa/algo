@@ -139,3 +139,51 @@ def test_removing_the_key_sends_everybody_back_to_angel_one(db, new_client):
     assert r.status_code == 200, r.text
     assert g.sahi is None and "angel-RELIANCE" in g.angel.instruments and not sahi_credential_store.is_configured()
     assert data_source.source_of(u.id) == "angel"
+
+
+def test_the_developer_sahi_panel_shows_status_but_never_the_secret(db, new_client):
+    owner = make_owner(db)
+    c_owner = new_client()
+    assert login(c_owner, owner).status_code == 200
+    u, c_user = _user(db, new_client)
+    assert c_user.get("/api/dev/sahi").status_code == 403                             # developer panel only
+    sahi_credential_store.save_credentials(sahi_credential_store.SahiCredentials(key_id="pk_abcdef123456", secret="sahi_sk_topsecret999", totp_secret="JBSWY3DPEHPK3PXP"))
+    g = data_source.EngineGroup(FakeEngine("angel"))
+    g.sahi = FakeEngine("sahi")
+    data_source.group = g
+    _choose(db, u.id, "sahi")
+    i = FakeInst("s-RELIANCE", u.id, "RELIANCE")
+    i.trading_symbol = "RELIANCE29DEC26F"
+    g.sahi.instruments[i.id] = i
+    g.sahi.snapshots[i.id] = {"ltp": 1341.6, "latest_top": 1383.4, "latest_bottom": 1335.7, "position": None, "candles": [1, 2, 3], "updated_at": "2026-12-05 10:00"}
+    r = c_owner.get("/api/dev/sahi")
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["engine_running"] and d["key"]["configured"] and d["users"] == [{"username": "trader", "strategies": 1}]
+    s = d["strategies"][0]
+    assert (s["owner"], s["symbol"], s["ltp"], s["candles"], s["position"]) == ("trader", "RELIANCE", 1341.6, 3, None)
+    assert "topsecret" not in r.text and "JBSWY3DP" not in r.text and "pk_abcdef123456" not in r.text
+    assert api(c_owner, "POST", "/api/dev/sahi/probe").status_code == 409              # the fake engine has no Sahi client: says so, sends nothing
+
+
+def test_the_market_bar_comes_from_sahi_for_a_person_on_sahi(db, new_client):
+    u, c = _user(db, new_client)
+
+    class Bar(FakeEngine):
+        def __init__(self, name, source):
+            super().__init__(name)
+            self.source = source
+            self._ticker_indices = {"NIFTY": ("NSE", "S10854" if source == "sahi" else "99926000", "NIFTY 50")}
+
+        def ticker(self):
+            return [{"key": "NIFTY", "token": self._ticker_indices["NIFTY"][1]}]
+    g = data_source.EngineGroup(Bar("angel", "angel"))
+    g.sahi = Bar("sahi", "sahi")
+    data_source.group = g
+    main.engine = g
+    assert c.get("/api/market/ticker").json()["source"] == "angel"
+    _choose(db, u.id, "sahi")
+    body = c.get("/api/market/ticker").json()
+    assert body["source"] == "sahi" and body["items"][0]["token"] == "S10854"
+    _choose(db, u.id, "angel")
+    assert c.get("/api/market/ticker").json()["items"][0]["token"] == "99926000"

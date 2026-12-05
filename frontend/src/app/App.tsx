@@ -29,6 +29,7 @@ const FlagsPage = lazy(() => import('../features/developer/FlagsPage'))
 const AnnouncementsPage = lazy(() => import('../features/admin/AnnouncementsPage'))
 const CalendarPage = lazy(() => import('../features/admin/CalendarPage'))
 const AngelHealthPage = lazy(() => import('../features/developer/AngelHealthPage'))
+const SahiPage = lazy(() => import('../features/developer/SahiPage'))
 const BrokerAdminPage = lazy(() => import('../features/admin/BrokerAdminPage'))
 const AdminOverview = lazy(() => import('../features/admin/OverviewPage'))
 const SessionsPage = lazy(() => import('../features/developer/MorePages').then((m) => ({ default: m.SessionsPage })))
@@ -95,6 +96,7 @@ export function App() {
         <Route path="errors" element={<ErrorsPage />} />
         <Route path="stream" element={<StreamPage />} />
         <Route path="angel" element={<AngelHealthPage />} />
+        <Route path="sahi" element={<SahiPage />} />
         <Route path="flags" element={<FlagsPage />} />
         <Route path="sessions" element={<SessionsPage />} />
         <Route path="logins" element={<LoginAttemptsPage />} />

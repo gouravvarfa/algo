@@ -338,3 +338,101 @@ def test_a_sahi_engine_has_its_own_files_and_no_shadow(tmp_path, monkeypatch):
     e._save()
     assert (tmp_path / "watchlist.json").exists()
     assert e._scrip_mod() is sahi_scrip_master and e._idx() == {} and e.journal() == []
+
+
+# ---------------------------------------------------------------------------------------------------------------- market bar on Sahi (5 Dec 2026)
+CSV_IDX = CSV + """10811,,,Nifty Fin Service,,,NSE,NSE,26037,IDX,,,0.00,0,0.00,0,0,0
+11266,,,NIFTY MID SELECT,,,NSE,NSE,26074,IDX,,,0.00,0,0.00,0,0,0
+1025962,,,Nifty Infrastructure,,,NSE,NSE,26019,IDX,,,0.00,0,0.00,0,0,0
+736320,,,Sensex,,,BSE,BSE,1,IDX,,,0.00,0,0.00,0,0,0
+736282,,,METAL,,,BSE,BSE,2,IDX,,,0.00,0,0.00,0,0,0
+"""
+
+
+@pytest.fixture
+def master_idx():
+    sahi_scrip_master._reset_for_tests(sahi_scrip_master.parse_csv(CSV_IDX), sahi_scrip_master._trading_day())
+    yield
+    sahi_scrip_master._reset_for_tests()
+
+
+def test_sensex_is_the_only_bse_index_kept_and_the_index_names_are_sahis_own(master_idx):
+    rows = sahi_scrip_master.parse_csv(CSV_IDX)
+    bse = [r for r in rows if r["segment"] == "BSE"]
+    assert [r["name"] for r in bse] == ["SENSEX"]                                      # BSE METAL etc. never collide with NSE names
+    assert run(sahi_scrip_master.resolve_index("FINNIFTY")).token == "S10811"           # Sahi calls it "Nifty Fin Service"
+    assert run(sahi_scrip_master.resolve_index("MIDCPNIFTY")).token == "S11266"         # ... and "NIFTY MID SELECT"
+
+
+def test_the_market_bar_maps_to_sahi_tokens_and_leaves_out_what_sahi_does_not_list(master_idx):
+    from app.paper_trading.engine import TICKER_INDICES
+    t = run(sahi_scrip_master.ticker_indices(TICKER_INDICES))
+    assert t["NIFTY"] == ("NSE", "S10854", "NIFTY 50") and t["BANKNIFTY"][1] == "S10860"
+    assert t["SENSEX"] == ("BSE", "S736320", "SENSEX") and t["NIFTY INFRA"][1] == "S1025962" and t["FINNIFTY"][2] == "FINNIFTY"
+    assert "NIFTY PHARMA" not in t                                                     # not in this list: left out, never guessed
+    assert all(tok.startswith("S") for _ex, tok, _l in t.values())
+
+
+def test_a_bse_index_tick_keeps_its_exchange():
+    t = sahi_ticks.tick_from({"instrument_id": 736320, "segment": "BSE", "ltp_paise": 8512345, "ltt_ms": None}, recv_at=1796342400.0)
+    assert t.token == "S736320" and t.exchange_type == 3 and t.ltp == 85123.45
+
+
+class _BarFeed:
+    def __init__(self):
+        self.subs, self.display_only = [], set()
+
+    def subscribe(self, ex, tok):
+        self.subs.append((ex, tok))
+
+
+def test_the_sahi_engine_gets_its_own_market_bar_and_index_prices(master_idx):
+    class E:
+        feed = _BarFeed()
+    e = E()
+    assert run(data_source.attach_sahi_indices(e, tries=1, wait=0))
+    assert e._index_tokens == {"BANKNIFTY": ("NSE", "S10860"), "NIFTY": ("NSE", "S10854")}
+    assert e._ticker_indices["SENSEX"][1] == "S736320"
+    assert ("BSE", "S736320") in e.feed.subs and "S736320" in e.feed.display_only
+    assert "S10854" not in e.feed.display_only                                         # NIFTY / BANKNIFTY prices may wake the engine, like Angel's
+
+
+def test_without_the_instrument_list_the_bar_stays_angel_ones(monkeypatch):
+    async def fail(_labels):
+        raise RuntimeError("download failed")
+    monkeypatch.setattr(sahi_scrip_master, "ticker_indices", fail)
+
+    class E:
+        feed = _BarFeed()
+    e = E()
+    assert not run(data_source.attach_sahi_indices(e, tries=2, wait=0))
+    assert not hasattr(e, "_ticker_indices") and e.feed.subs == []
+
+
+def test_the_market_bar_a_person_sees_follows_their_source(group, monkeypatch):
+    monkeypatch.setattr(data_source, "group", group)
+    assert data_source.market_engine("u1") is group.angel                               # Sahi's bar not ready yet: Angel One's
+    group.sahi._ticker_indices = {"NIFTY": ("NSE", "S10854", "NIFTY 50")}
+    assert data_source.market_engine("u1") is group.sahi
+    assert data_source.market_engine("u2") is group.angel and data_source.market_engine(None) is group.angel
+    group.sahi = None
+    assert data_source.market_engine("u1") is group.angel
+
+
+def test_the_client_counts_calls_errors_and_rate_limits_per_endpoint():
+    n = {"ltp": 0}
+
+    def handler(req: httpx.Request):
+        if req.url.path.endswith("/apikeys/token"):
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        n["ltp"] += 1
+        if n["ltp"] == 2:
+            return httpx.Response(429, json={"code": "RATE_LIMITED", "message": "slow down"}, headers={"Retry-After": "1"})
+        return httpx.Response(200, json={"data": {"10854": {"last_trade_price": 2579630}}})
+    c = _client(handler)
+    assert run(c.ltp([10854]))[10854][0] == 25796.30
+    with pytest.raises(sahi_client.SahiApiError):
+        run(c.ltp([10854]))
+    st = c.stats["ltp"]
+    assert (st["calls"], st["errors"], st["rate_limited"]) == (2, 1, 1) and "429" in st["last_error"] and st["last_ms"] is not None
+    assert len(c.mint_times) == 1 and c.token_expires_at() is not None

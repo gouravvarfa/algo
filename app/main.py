@@ -273,35 +273,50 @@ async def shadow_api(request: Request):
     return engine.shadow_view(_owner(request))
 
 
+def _market_engine(request: Request):
+    """Angel One's engine, or Sahi's for a person whose market data is Sahi (their bar and index charts then come from Sahi too)."""
+    u = getattr(request.state, "user", None)
+    return data_source.market_engine(u["id"] if u else None) or engine
+
+
 @app.get("/api/market/ticker")
-async def market_ticker():
+async def market_ticker(request: Request):
     """The scrolling market bar: index prices and day change (display only)."""
     from app.paper_trading.engine import NSE, SESSIONS, market_open
     if engine is None:
         return {"items": [], "nse_open": False, "mcx_open": False}
-    return {"items": engine.ticker(), "nse_open": market_open(session=NSE), "mcx_open": market_open(session=SESSIONS["MCX"])}
+    eng = _market_engine(request)
+    return {"items": eng.ticker(), "nse_open": market_open(session=NSE), "mcx_open": market_open(session=SESSIONS["MCX"]),
+            "source": getattr(eng, "source", "angel")}
 
 
 @app.get("/api/market/chart/{key}")
-async def market_chart(key: str, tf: str = "1D"):
+async def market_chart(key: str, request: Request, tf: str = "1D"):
     """Candles of one market-bar index (opened by a click on the bar)."""
-    from app.paper_trading.engine import INDEX_CHART_TF, TICKER_INDICES
+    from app.paper_trading.engine import INDEX_CHART_TF
     key = key.upper()
-    if engine is None or key not in TICKER_INDICES or tf not in INDEX_CHART_TF:
+    if engine is None or tf not in INDEX_CHART_TF:
+        raise HTTPException(404, "unknown index or timeframe")
+    eng = _market_engine(request)
+    idx = eng._tick_idx()
+    if key not in idx:
         raise HTTPException(404, "unknown index or timeframe")
     try:
-        return {"key": key, "label": TICKER_INDICES[key][2], "tf": tf, **await engine.index_chart(key, tf)}
+        return {"key": key, "label": idx[key][2], "tf": tf, "source": getattr(eng, "source", "angel"), **await eng.index_chart(key, tf)}
     except Exception as exc:
         raise HTTPException(502, f"chart unavailable: {str(exc)[:80]}")
 
 
 @app.get("/api/index/{name}")
-async def index_quote(name: str):
+async def index_quote(name: str, request: Request):
     name = name.upper()
     if engine is None or name not in ("BANKNIFTY", "NIFTY"):
         raise HTTPException(404, "unknown index")
+    eng = _market_engine(request)
+    if name not in eng._idx():
+        eng = engine
     try:
-        return await engine.index_quote(name)
+        return await eng.index_quote(name)
     except Exception as exc:
         raise HTTPException(502, f"index quote unavailable: {exc}")
 

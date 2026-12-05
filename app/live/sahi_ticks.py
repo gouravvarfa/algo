@@ -137,7 +137,7 @@ def tick_from(d: dict, recv_at: float | None = None) -> Tick | None:
         return None
     recv_at = recv_at or time.time()
     ts = dt.datetime.fromtimestamp((d["ltt_ms"] / 1000.0) if d.get("ltt_ms") else recv_at, IST)   # an index tick has no trade time
-    et = EXCHANGE_TYPE.get("NFO" if seg in ("NFO", "BFO") else "NSE")
+    et = EXCHANGE_TYPE.get(seg if seg in ("NSE", "NFO", "BSE", "BFO") else "NSE")
     return Tick(sahi_scrip_master.token_of(iid), et, ltp / 100.0, ts, recv_at)
 
 

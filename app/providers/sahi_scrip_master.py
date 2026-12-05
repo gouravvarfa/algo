@@ -29,8 +29,15 @@ URL = "https://assets.sahi.com/external/instruments.csv"
 CACHE_PATH = Path("data/sahi/instruments.json")
 PREFIX = "S"
 KEEP_TYPES = {"IDX", "STK", "FUTSTK", "FUTIDX"}
-INDEX_NAMES = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FINANCIAL SERVICES", "MIDCPNIFTY": "NIFTY MIDCAP SELECT",
-               "INDIAVIX": "INDIA VIX", "NIFTYIT": "NIFTY IT"}
+INDEX_NAMES = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FIN SERVICE", "MIDCPNIFTY": "NIFTY MID SELECT",
+               "INDIAVIX": "INDIA VIX", "NIFTYIT": "NIFTY IT"}      # Sahi's company_name of each index (checked in instruments.csv, 5 Dec 2026)
+# The market bar's indices (engine.TICKER_INDICES keys) by their name in Sahi's list; SENSEX is the one BSE index kept.
+TICKER_NAMES = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "SENSEX": "SENSEX", "FINNIFTY": "NIFTY FIN SERVICE", "MIDCPNIFTY": "NIFTY MID SELECT",
+                "INDIA VIX": "INDIA VIX", "NIFTYNXT50": "NIFTY NEXT 50", "NIFTY MIDCAP 100": "NIFTY MIDCAP 100", "NIFTY SMLCAP 100": "NIFTY SMALLCAP 100",
+                "NIFTY IT": "NIFTY IT", "NIFTY AUTO": "NIFTY AUTO", "NIFTY FMCG": "NIFTY FMCG", "NIFTY PHARMA": "NIFTY PHARMA", "NIFTY METAL": "NIFTY METAL",
+                "NIFTY ENERGY": "NIFTY ENERGY", "NIFTY REALTY": "NIFTY REALTY", "NIFTY MEDIA": "NIFTY MEDIA", "NIFTY PSU BANK": "NIFTY PSU BANK",
+                "NIFTY INFRA": "NIFTY INFRASTRUCTURE"}
+BSE_INDICES = {"SENSEX"}
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 _rows: list[dict] | None = None
@@ -84,7 +91,9 @@ def parse_csv(text: str) -> list[dict]:
         if it not in KEEP_TYPES:
             continue
         seg = (r.get("segment") or "").strip().upper()
-        if it in ("IDX", "STK") and seg != "NSE":
+        if it == "STK" and seg != "NSE":
+            continue
+        if it == "IDX" and not (seg == "NSE" or (seg == "BSE" and (r.get("company_name") or "").strip().upper() in BSE_INDICES)):
             continue
         if it in ("FUTSTK", "FUTIDX") and seg != "NFO":
             continue
@@ -159,8 +168,20 @@ async def resolve_index(name: str) -> ScripMatch | None:
     want = INDEX_NAMES.get(name.upper(), name.upper())
     for r in await rows():
         if r["type"] == "IDX" and (r["name"] == want or r["name"].replace(" ", "") == want.replace(" ", "")):
-            return ScripMatch(token=token_of(r["id"]), trading_symbol=name.upper(), exch_seg="NSE")
+            return ScripMatch(token=token_of(r["id"]), trading_symbol=name.upper(), exch_seg="BSE" if r.get("segment") == "BSE" else "NSE")
     return None
+
+
+async def ticker_indices(labels: dict[str, tuple[str, str, str]]) -> dict[str, tuple[str, str, str]]:
+    """The market bar for the Sahi engine: {key: (exchange, Sahi token, label)} for every key of `labels` (engine.TICKER_INDICES) found in
+    Sahi's list; a missing one is left out (never guessed)."""
+    by_name = {r["name"]: r for r in await rows() if r["type"] == "IDX"}
+    out = {}
+    for key, (_ex, _tok, label) in labels.items():
+        r = by_name.get(TICKER_NAMES.get(key, ""))
+        if r is not None:
+            out[key] = ("BSE" if r.get("segment") == "BSE" else "NSE", token_of(r["id"]), label)
+    return out
 
 
 async def resolve_equity(symbol: str) -> ScripMatch | None:

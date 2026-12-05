@@ -12,6 +12,7 @@ import { BrandMark } from './BrandMark'
 import { BottomNav, Hamburger, NavBackdrop } from './MobileNav'
 import { ThemeToggle } from './ThemeToggle'
 import '../features/admin/admin.css'
+import { DataSourceSwitch } from '../features/settings/dataSource'
 import { IndexChart, MarketTicker, type TickerItem } from '../features/market/MarketTicker'
 
 interface Item { to: string; label: string; icon: IconName; tone?: string }
@@ -122,6 +123,7 @@ function StatusBar({ navOpen, onNav }: { navOpen: boolean; onNav: () => void }) 
       <span className={'pill' + (open ? ' open' : '')} title="NSE 09:15-15:30 IST, MCX 09:00-23:55 IST, Mon-Fri.">
         <i />{mkt}
       </span>
+      <DataSourceSwitch />
       {connected && f?.connected && (
         <Link to="/settings" className="pill marginpill" style={{ textDecoration: 'none', color: 'inherit' }} title={f.error ?? `Angel One margin available. Used: SPAN ${rs(f.span_margin)} · Exposure ${rs(f.exposure_margin)}. Updated every minute.`}>
           <b>Angel One</b>&nbsp;{f.error ? 'not reachable' : `margin ${rs(f.available_cash)}`}

@@ -123,8 +123,10 @@ class SahiClient:
         self._mint_lock = asyncio.Lock()
         self._gate: dict[str, tuple[asyncio.Lock, list[float]]] = {}
         self.mints = 0
+        self.mint_times: list[float] = []            # wall-clock times of the token logins (Sahi allows 100 a day)
         self.calls = 0
         self.last_error: str | None = None
+        self.stats: dict[str, dict] = {}             # per group (candles / ltp): calls, errors, rate_limited, timings (developer panel)
 
     # ---- token
     async def token(self) -> str:
@@ -137,10 +139,26 @@ class SahiClient:
                     raise SahiNotConfigured("No Sahi API key is set (admin: Settings, Sahi data key).")
                 self._token = await mint(c.key_id, c.secret, c.totp_secret, transport=self._transport)
                 self.mints += 1
+                now = time.time()
+                self.mint_times = [t for t in self.mint_times if now - t < 86400] + [now]
             return self._token.access_token
 
     def reset_token(self) -> None:
         self._token = None
+
+    def token_expires_at(self) -> float | None:
+        return self._token.expires_at.timestamp() if self._token is not None and self._token.expires_at else None
+
+    def _note(self, group: str, ms: float, error: str | None = None, limited: bool = False) -> None:
+        st = self.stats.setdefault(group, {"calls": 0, "errors": 0, "rate_limited": 0, "last_at": None, "last_ms": None, "max_ms": None, "last_error": None, "last_error_at": None})
+        st["calls"] += 1
+        st["last_at"], st["last_ms"] = time.time(), round(ms, 1)
+        st["max_ms"] = round(max(st["max_ms"] or 0, ms), 1)
+        if error:
+            st["errors"] += 1
+            st["last_error"], st["last_error_at"] = error[:200], time.time()
+        if limited:
+            st["rate_limited"] += 1
 
     # ---- REST
     async def _wait_turn(self, group: str) -> None:
@@ -156,20 +174,26 @@ class SahiClient:
             tok = await self.token()
             await self._wait_turn(group)
             self.calls += 1
+            t0 = time.perf_counter()
             async with httpx.AsyncClient(timeout=20.0, transport=self._transport, headers={"User-Agent": USER_AGENT}) as client:
                 try:
                     resp = await client.get(API_BASE + path, params=params, headers={"Authorization": f"Bearer {tok}"})
                 except httpx.HTTPError as exc:
                     self.last_error = f"network: {exc}"
+                    self._note(group, (time.perf_counter() - t0) * 1000, self.last_error)
                     raise SahiApiError(f"Could not reach Sahi: {exc}") from exc
+            ms = (time.perf_counter() - t0) * 1000
             if resp.status_code == 401 and attempt == 1:
+                self._note(group, ms, "401: token expired, logging in again")
                 self.reset_token()                    # expired or revoked: one fresh mint, then the same call once more
                 continue
             if resp.status_code != 200:
                 e = _err(resp, path)
                 self.last_error = str(e)
+                self._note(group, ms, str(e), limited=resp.status_code == 429)
                 raise e
             self.last_error = None
+            self._note(group, ms)
             return resp.json()
         raise SahiApiError("Sahi refused the token twice (401)", 401)
 
