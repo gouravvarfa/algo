@@ -192,3 +192,17 @@ def test_the_market_bar_comes_from_sahi_for_a_person_on_sahi(db, new_client):
     assert body["source"] == "sahi" and body["items"][0]["token"] == "S10854"
     _choose(db, u.id, "angel")
     assert c.get("/api/market/ticker").json()["items"][0]["token"] == "99926000"
+
+
+def test_an_open_gold_position_does_not_stop_a_switch_but_an_nse_one_does(db, new_client):
+    """Gold / silver stay on Angel One whatever the source, so only an NSE / NFO real position blocks the switch (owner, 6 Dec 2026)."""
+    u, c = _user(db, new_client)
+    g = data_source.EngineGroup(FakeEngine("angel"))
+    g.sahi = FakeEngine("sahi")
+    data_source.group = g
+    g.angel.real = type("RT", (), {"has_open": lambda self, c, uid: ["GOLDTEN"]})()
+    assert api(c, "PUT", "/api/me/data-source", json={"source": "sahi"}).status_code == 200
+    api(c, "PUT", "/api/me/data-source", json={"source": "angel"})
+    g.angel.real = type("RT", (), {"has_open": lambda self, c, uid: ["GOLDTEN", "DLF"]})()
+    r = api(c, "PUT", "/api/me/data-source", json={"source": "sahi"})
+    assert r.status_code == 409 and "DLF" in r.json()["detail"] and "GOLDTEN" not in r.json()["detail"]

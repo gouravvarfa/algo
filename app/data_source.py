@@ -414,7 +414,8 @@ async def put_my_source(body: SourceBody, request: Request, c=Depends(db)):
         # real orders follow the source (Angel One, or the person's own Sahi account): never changed under a live account
         raise HTTPException(409, "Your account is in REAL mode. Switch back to PAPER first, change the market data, then turn REAL on again.")
     rt = getattr(group.angel, "real", None)
-    busy = rt.has_open(c, uid) if rt is not None else []
+    # gold / silver never move off Angel One, so their open real positions do not stop a switch (owner, 6 Dec 2026, Yogesh's halted GOLDTEN)
+    busy = [s for s in (rt.has_open(c, uid) if rt is not None else []) if runs_on_sahi(s)]
     if busy:
         raise HTTPException(409, f"A real position or order is still open in {', '.join(busy)}. Close it first: it belongs to the broker it was opened at.")
     result = await move_strategies(group, uid, body.source)
