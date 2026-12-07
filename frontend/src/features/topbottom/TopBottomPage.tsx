@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { ApiError, get, post } from '../../lib/api'
+import { ApiError, get, post, put } from '../../lib/api'
 import { useToast } from '../../lib/toast'
 import { useDataSource } from '../../lib/datasource'
 import { dt, money, n2, num, sign, words } from '../../lib/format'
@@ -204,6 +204,32 @@ function StrategySwitch() {
   )
 }
 
+/** 'BUY + SELL' (the strategy as it always was) or 'Only BUY': a SELL signal then only closes the BUY and no short is taken (owner, 7 Dec 2026). Per strategy. */
+function DirectionPick({ id, longOnly }: { id: string; longOnly: boolean }) {
+  const qc = useQueryClient()
+  const toast = useToast()
+  const set = useMutation({
+    mutationFn: (v: boolean) => put<{ long_only: boolean }>(`/api/instruments/${id}/direction`, { long_only: v }),
+    onSuccess: (d) => { toast(d.long_only ? 'Only BUY: a SELL signal now only closes the BUY' : 'BUY + SELL: the strategy takes both sides again'); void qc.invalidateQueries({ queryKey: ['tb'] }) },
+    onError: (e) => toast(e instanceof ApiError ? e.message : 'Could not change it'),
+  })
+  const pick = (v: boolean) => {
+    if (v === longOnly || set.isPending) return
+    if (!confirm(v ? 'Only BUY: SELL signals will only close the BUY position; no short entry is taken (paper and real). The paper history is worked out again this way. Continue?'
+      : 'BUY + SELL: the strategy takes SELL (short) entries again (paper and real). Continue?')) return
+    set.mutate(v)
+  }
+  return (
+    <div className="stratswitch" title="BUY + SELL: the strategy reverses into a short on a SELL signal. Only BUY: a SELL signal only closes the BUY and the account stays flat until the next BUY.">
+      <span className="k">Trades</span>
+      <div className="symtabs" role="radiogroup" aria-label="Which side the strategy trades">
+        <button role="radio" aria-checked={!longOnly} className={!longOnly ? 'on' : ''} disabled={set.isPending} onClick={() => pick(false)}>BUY + SELL</button>
+        <button role="radio" aria-checked={longOnly} className={longOnly ? 'on' : ''} disabled={set.isPending} onClick={() => pick(true)}>Only BUY</button>
+      </div>
+    </div>
+  )
+}
+
 function StrategyOffBanner() {
   const q = useQuery({ queryKey: ['me', 'strategy'], queryFn: () => get<{ enabled: boolean; locked: boolean }>('/api/me/strategy'), refetchInterval: 30_000 })
   if (q.data?.enabled !== false) return null
@@ -273,6 +299,7 @@ function Content({ tabs, snap: s0, ov, idx, journal, kind, setKind, tf, pickTf, 
           {idx?.price != null && inst.symbol === 'BANKNIFTY' && <div className="hero-q" title={`previous close ${num(idx.prev_close)} · source: ${idx.source}`}><span className="k">BankNifty index</span><b className="num">{num(ixLive ?? idx.price)}</b>{idx.change != null && <span className={`num ${up ? 'pos' : 'neg'}`}>{up ? '+' : '−'}{num(Math.abs(idx.change))} ({up ? '+' : '−'}{Math.abs(idx.pct ?? 0).toFixed(2)}%)</span>}</div>}
           <div className="hero-q"><span className="k">Updated</span><span className="num">{updated ? new Date(updated).toLocaleTimeString() : '–'}</span></div>
           {!readOnly && <StrategySwitch />}
+          {!readOnly && <DirectionPick id={inst.id} longOnly={!!inst.long_only} />}
           {!readOnly && <button className="btn sm" onClick={onRefresh} disabled={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh'}</button>}
         </div>
       </section>

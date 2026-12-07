@@ -247,3 +247,15 @@ def test_a_paused_strategy_still_gets_one_read_only_snapshot_after_a_restart(tmp
     assert e.snapshots["p1"]["paused"] is True and calls == ["p1"]            # one look, marked paused, nothing journaled
     asyncio.run(e.refresh_one(inst))
     assert calls == ["p1"]                                                    # while paused it is never evaluated again
+
+
+def test_only_buy_keeps_every_buy_with_its_reversal_exit_and_takes_no_sell():
+    """Owner, 7 Dec 2026: 'wapis se reverse hokar short me entry nhi lega'. Off by default: BUY and SELL as before."""
+    T = type("T", (), {})
+    def t(d, x, why):
+        o = T(); o.direction, o.exit_date, o.exit_reason = d, x, why
+        return o
+    both = [t("BUY", 1, "STOP_LOSS_REVERSAL"), t("SELL", 2, "STOP_LOSS_REVERSAL"), t("BUY", 3, "END_OF_BACKTEST")]
+    got = pe.only_buy(both)
+    assert [(x.direction, x.exit_date, x.exit_reason) for x in got] == [("BUY", 1, "STOP_LOSS_REVERSAL"), ("BUY", 3, "END_OF_BACKTEST")]
+    assert pe.Instrument.model_fields["long_only"].default is False

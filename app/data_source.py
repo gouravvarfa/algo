@@ -375,6 +375,10 @@ async def move_strategies(g: EngineGroup, user_id: str, to: str) -> dict:
         except (PaperError, Exception) as exc:
             kept.append({"symbol": inst.symbol, "why": str(exc)[:160]})
             continue
+        if getattr(inst, "long_only", False):
+            new.long_only = True                                                         # 'Only BUY' moves with the strategy
+            dst._save()
+            await dst.refresh_one(new)
         src.remove(inst.id, owner=user_id)
         moved.append({"symbol": inst.symbol, "from": inst.id, "to": new.id})
     return {"moved": moved, "kept": kept}

@@ -136,6 +136,7 @@ class Instrument(BaseModel):
     added_at: str  # trades entered at/after this are LIVE paper trades
     owner: str | None = None  # platform user id; None = the single-user / open-mode watchlist
     session: str = "NSE"  # the trading day the strategy's first-candle / gap rules use: NSE, or MCX for gold and silver
+    long_only: bool = False  # 'Only BUY' (owner, 7 Dec 2026): a SELL signal only closes the BUY, no short is taken; off = BUY and SELL as before
     point_value: float | None = None  # rupees per lot for a price move of 1.00 when the lot size alone does not say (MCX gold / silver); None = quantity x points
 
     @property
@@ -150,6 +151,12 @@ class Instrument(BaseModel):
 
 class PaperError(ValueError):
     pass
+
+
+def only_buy(trades: list) -> list:
+    """'Only BUY' (owner, 7 Dec 2026): the strategy's SELL trades are not taken. A BUY still ends where the strategy reverses (its exit and exit
+    reason are unchanged), then the account stays flat until the next BUY."""
+    return [t for t in trades if t.direction == "BUY"]
 
 
 def now_ist() -> dt.datetime:
@@ -690,6 +697,7 @@ class PaperEngine:
         if live_tick:
             ltp = tick.ltp
 
+        trades = only_buy(trades) if getattr(inst, "long_only", False) else trades
         swings = detect_confirmed_swings(dates, closes, SWING_LEFT_BARS, SWING_RIGHT_BARS)
         tops = [s for s in swings if s.kind == "TOP"]
         bottoms = [s for s in swings if s.kind == "BOTTOM"]

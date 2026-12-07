@@ -413,6 +413,32 @@ async def add_instrument(body: AddInstrument, request: Request):
     return {"instrument": inst.model_dump(), "error": engine.errors.get(inst.id)}
 
 
+class DirectionBody(BaseModel):
+    long_only: bool
+
+
+@app.put("/api/instruments/{instrument_id}/direction")
+async def set_direction(instrument_id: str, body: DirectionBody, request: Request):
+    """'BUY + SELL' (default) or 'Only BUY' for one strategy (owner, 7 Dec 2026). Changed only while no SELL is open (paper or real): a SELL that
+    disappeared from the strategy would leave nothing to close it."""
+    inst = engine.owned(instrument_id, _owner(request))
+    if inst is None:
+        raise HTTPException(404, "Instrument not found")
+    if bool(getattr(inst, "long_only", False)) == body.long_only:
+        return {"long_only": body.long_only}
+    pos = (engine.snapshots.get(instrument_id) or {}).get("position") or {}
+    rt = getattr(engine, "real", None)
+    real = (rt.state.get((inst.owner, instrument_id)) or {}) if rt is not None and inst.owner else {}
+    rp, pe = real.get("position") or {}, real.get("pending_entry") or {}
+    if pos.get("direction") == "SELL" or rp.get("side") == "SELL" or pe.get("side") == "SELL":
+        raise HTTPException(409, "A SELL is open on this strategy. Change BUY + SELL / Only BUY after it closes.")
+    inst.long_only = body.long_only
+    e = engine.engine_of(instrument_id)
+    e._save()
+    await engine.refresh_one(inst)
+    return {"long_only": inst.long_only}
+
+
 @app.delete("/api/instruments/{instrument_id}")
 async def remove_instrument(instrument_id: str, request: Request):
     if not engine.remove(instrument_id, owner=_owner(request)):
