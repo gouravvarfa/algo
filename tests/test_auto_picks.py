@@ -121,10 +121,12 @@ def test_best_candidates_leading_sector_first_then_strong_sectors_by_three_month
         {"key": "bank", "now": {"m3": 1.8, "m6": 5}, "consistent": [{"symbol": "FEDERALBNK"}]},
         {"key": "it", "now": {"m3": None}, "consistent": [{"symbol": "INFY"}]}]}
     fo = {"SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA", "LUPIN", "INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN", "PNB", "FEDERALBNK", "INFY"}
-    leading, order = ap.best_candidates(rot, {"pharma", "bank"}, fo)
+    leading, order = ap.best_candidates(rot, {"psu_bank", "pharma", "bank"}, fo)
     assert leading == "psu_bank"
     assert order == [("psu_bank", ["INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN"]),          # top 5 only: PNB (6th) is not Best
-                     ("bank", ["FEDERALBNK"]), ("pharma", ["SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA"])]   # non-F&O VIYASH dropped; LUPIN is 6th
+                     ("bank", ["FEDERALBNK"]), ("pharma", ["SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA"])]
+    leading, order = ap.best_candidates(rot, {"pharma", "bank"}, fo)
+    assert leading == "psu_bank" and [k for k, _ in order] == ["bank", "pharma"]     # leading but not STRONG: not tested (owner, 8 Dec 2026)   # non-F&O VIYASH dropped; LUPIN is 6th
 
 
 def test_scan_takes_the_leading_sector_when_it_has_a_setup_else_the_strong_sectors(monkeypatch):
@@ -141,6 +143,7 @@ def test_scan_takes_the_leading_sector_when_it_has_a_setup_else_the_strong_secto
         async def get_daily_ohlc_range(self, ex, tok, a, b):
             return frame([100.0] * 40)
     monkeypatch.setattr(ap, "sector_verdict", lambda df: {"verdict": "STRONG", "d": 70, "w": 70, "m": 70})
+    monkeypatch.setattr(ap, "rel_strength", lambda df, n: {"ok": True})
     monkeypatch.setattr(ap, "buy_setup", lambda sym, df: S(sym, "SELL", 100.0, 98.0 if good[sym] else 90.0, 2.0 if good[sym] else 10.0, 8, 65.0))
 
     async def nosleep(_):
@@ -167,7 +170,7 @@ def test_rotation_leading_sector_and_steady_leaders_like_the_scanner():
     a = next(x for x in rot["sectors"] if x["key"] == "a")
     assert a["now"]["m3"] == 9.0 and len(a["outperform_years"]) == 9          # 2017-2025: Sahi keeps 10 years
     assert [c["symbol"] for c in a["consistent"]] == ["A1", "A2"] and a["consistent"][0]["hit_rate"] == 100
-    leading, order = ap.best_candidates(rot, set(), {"A1", "A2", "B1"})
+    leading, order = ap.best_candidates(rot, {"a"}, {"A1", "A2", "B1"})
     assert leading == "a" and order == [("a", ["A1", "A2"])]
 
 
@@ -261,3 +264,15 @@ def test_a_better_ranked_new_pick_replaces_the_worst_flat_one_when_the_margin_is
     g.snapshots["i-TOP"] = {"position": None, "ltp": 50000.0}
     asyncio.run(ap.apply(g, "o", {"picks": [pick("TOP"), pick("HELD"), pick("NEW")]}, st))
     assert g.removed == [] and g.added == []                                                # NEW ranks lower than every flat one: no swap
+
+
+def test_strength_against_nifty_needs_3_and_6_months_ahead_and_a_rising_line():
+    idx = pd.bdate_range("2025-01-01", periods=300)
+    nifty = pd.DataFrame({"close": [100.0 + i * 0.05 for i in range(300)]}, index=idx)
+    strong = pd.DataFrame({"close": [100.0 + i * 0.3 for i in range(300)]}, index=idx)
+    r = ap.rel_strength(strong, nifty)
+    assert r["ok"] and r["vs_nifty_3m"] > 0 and r["vs_nifty_6m"] > 0 and r["rising"]
+    fading = pd.DataFrame({"close": [100.0 + i * 0.5 if i < 260 else 230.0 - (i - 260) * 0.5 for i in range(300)]}, index=idx)
+    r = ap.rel_strength(fading, nifty)
+    assert r["vs_nifty_6m"] > 0 and not r["rising"] and not r["ok"]                     # ahead over 6 months, but the lead is shrinking
+    assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0, rs={"ok": False}))

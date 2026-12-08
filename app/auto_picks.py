@@ -3,7 +3,9 @@
 Every trading day after the close the server picks stock futures with the scanner's Top-Bottom rule (scanner repo,
 backend/strategies/top_bottom/setup.py, ported here) and keeps the owner's 'Auto stocks' in step with them:
 
-  * candidates = the 'Best' stocks (owner via the scanner, 8 Dec 2026: 'pick kare bus'): the LEADING sector's top-5 steady leaders from the
+  * candidates = the 'Best' stocks of the STRONG sectors only (owner, 8 Dec 2026: 'bus jo strong sector me aaraha hai ussi ka test ho'),
+              each one's top-5 steady leaders, strongest 3-month sector first; the stock must also be ahead of Nifty 50 over 3 and 6 months with
+              its lead still growing (rel_strength). Before that rule: the LEADING sector's top-5 steady leaders from the
               sector rotation, computed on this server (app/sector_rotation.py, no laptop, no Render); when none of them has a setup, each STRONG sector's top 5 (strongest 3-month sector first). F&O only.
   * a pick  = a candidate with weekly RSI(14) > 60 whose own Only-BUY backtest passes, whether its signal has come or not: the engine takes its
               NEXT BUY. BUY side only. 'near' marks the ones 0-3 % under the BUY point after 5+ sessions on the SELL side.
@@ -104,6 +106,7 @@ class Setup:
     weekly_rsi: float | None
     stop: float | None = None        # the first stop a BUY would get (latest confirmed Bottom)
     as_of: str = ""
+    rs: dict | None = None           # strength against Nifty 50 (rel_strength)
     bt: dict | None = None           # the stock's own Only-BUY backtest (owner, 8 Dec 2026: 'jo stock aye uska backtest bhi karna ... fir hi tool me dalna')
 
 
@@ -147,7 +150,7 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
     stop = float(bottoms[-1].price) if bottoms else None
     dist = (point - close) / point * 100 if point else None
     r = lambda x: None if x is None else round(x, 2)
-    return Setup(symbol, state, r(point), r(close), r(dist), days, r(wk), r(stop), dates[-1].date().isoformat(), backtest(symbol, df))
+    return Setup(symbol, state, r(point), r(close), r(dist), days, r(wk), r(stop), dates[-1].date().isoformat(), bt=backtest(symbol, df))
 
 
 LOSS_STREAK = 3                     # owner, 8 Dec 2026: 'lagatar 3 bar hit hojata hai stop loss ... toh fir dusra stock aajaye automatically'
@@ -188,6 +191,28 @@ def _is_open(t) -> bool:
     return t.exit_date is None or str(getattr(t, "exit_reason", "") or "") == "END_OF_BACKTEST"
 
 
+RS_DAYS = (91, 182)                 # 3 and 6 months (calendar days)
+RS_RISING_DAYS = 30                 # the stock / Nifty line is higher than a month ago
+
+
+def rel_strength(df: pd.DataFrame, nifty: pd.DataFrame) -> dict:
+    """Strength against Nifty 50 (owner, 8 Dec 2026: 'sirf wahi stock lein jo pichhle 3-6 mahine mein Nifty se aage chal rahe hon aur unki
+    badhat aur badh rahi ho'): the stock's 3- and 6-month return minus Nifty's, and whether the stock / Nifty line is above its level a month ago."""
+    from app.sector_rotation import ret_since
+    j = pd.concat([df["close"].rename("s"), nifty["close"].rename("n")], axis=1).dropna()
+    if len(j) < 30:
+        return {"ok": False}
+    ex = {}
+    for d in RS_DAYS:
+        a, b = ret_since(j[["s"]].rename(columns={"s": "close"}), d), ret_since(j[["n"]].rename(columns={"n": "close"}), d)
+        ex[d] = None if a is None or b is None else round(a - b, 1)
+    line = j["s"] / j["n"]
+    past = line[line.index <= line.index[-1] - pd.Timedelta(days=RS_RISING_DAYS)]
+    rising = bool(len(past)) and float(line.iloc[-1]) > float(past.iloc[-1])
+    ok = all(v is not None and v > 0 for v in ex.values()) and rising
+    return {"vs_nifty_3m": ex[RS_DAYS[0]], "vs_nifty_6m": ex[RS_DAYS[1]], "rising": rising, "ok": ok}
+
+
 def near(st: Setup) -> bool:
     """The scanner's BUY setup: in a SELL / flat for FRESH_SESSIONS+, the close 0-BAND_PCT % under the BUY point (shown, and added first)."""
     return (st.state in ("SELL", "FLAT") and st.distance_pct is not None and 0 <= st.distance_pct <= BAND_PCT and st.days >= FRESH_SESSIONS)
@@ -196,7 +221,8 @@ def near(st: Setup) -> bool:
 def qualifies(st: Setup) -> bool:
     """A Best stock is added whether or not its signal has come (owner, 8 Dec 2026: 'unhe bhi daldo signal aye ya na aye jab signal ayega tab
     automatically trigger hojayega'): its own backtest passes and its weekly RSI is above 60. The engine takes the next BUY."""
-    return st.bt is not None and bool(st.bt.get("ok")) and st.weekly_rsi is not None and st.weekly_rsi > RSI_BUY
+    return (st.bt is not None and bool(st.bt.get("ok")) and st.weekly_rsi is not None and st.weekly_rsi > RSI_BUY
+            and (st.rs is None or bool(st.rs.get("ok"))))
 
 
 # ---------------------------------------------------------------------------------------------------------------- universe
@@ -246,8 +272,9 @@ def best_candidates(rot: dict, strong: set[str], fo: set[str]) -> tuple[str | No
     secs.sort(key=lambda x: (x["now"]["m3"], x["now"].get("m6") or -1e9), reverse=True)
     leading = secs[0]["key"] if secs else None
     top = lambda x: [c["symbol"] for c in (x.get("consistent") or [])[:BEST_N] if c.get("symbol") in fo]
-    order = ([(secs[0]["key"], top(secs[0]))] if secs else []) + [(x["key"], top(x)) for x in secs[1:] if x["key"] in strong]
-    return leading, order
+    # only STRONG sectors are tested and picked (owner, 8 Dec 2026: 'bus jo strong sector me aaraha hai ussi ka test ho'); the leading one
+    # first when it is strong itself
+    return leading, [(x["key"], top(x)) for x in secs if x["key"] in strong]
 
 
 async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, rotation: dict | None = None) -> dict:
@@ -270,6 +297,11 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
         sectors.append(row)
     fo = set(fo_symbols())
     leading, order = best_candidates(rotation or {}, strong, fo)
+    try:
+        nifty = await _daily(provider, provider.resolve_index, "NIFTY", STOCK_DAYS, now)
+    except Exception:
+        nifty = None
+    await sleep(PACE)
     setups: dict[str, dict] = {}
     failed = []
     for _key, syms in order:
@@ -279,6 +311,8 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
             try:
                 df = await _daily(provider, provider.resolve_equity, sym, STOCK_DAYS, now)
                 st = buy_setup(sym, df)
+                if st is not None:
+                    st.rs = rel_strength(df, nifty) if nifty is not None and len(nifty) else {"ok": False, "why": "Nifty not read"}
             except Exception as exc:
                 failed.append({"symbol": sym, "why": str(exc)[:120]})
                 st = None
