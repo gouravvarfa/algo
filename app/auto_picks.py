@@ -263,6 +263,16 @@ def save_state(st: dict) -> None:
     tmp.replace(STATE_PATH)
 
 
+def report_token() -> str:
+    """The secret code in the Auto Stocks PDF link (owner, 8 Dec 2026: 'login wale ko hatao'): opens without a login, only for whoever has the link."""
+    import secrets
+    st = load_state()
+    if not st.get("report_token"):
+        st["report_token"] = secrets.token_urlsafe(24)
+        save_state(st)
+    return st["report_token"]
+
+
 def _log(st: dict, msg: str) -> None:
     st.setdefault("log", []).insert(0, {"at": dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M"), "msg": msg})
     st["log"] = st["log"][:200]

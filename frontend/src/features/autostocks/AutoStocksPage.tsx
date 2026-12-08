@@ -11,6 +11,7 @@ interface Item { id: string; symbol: string; contract: string; lots: number; lot
 export interface AutoData {
   enabled: boolean; ran_at: string | null; source: string | null; leading?: string | null; rotation_as_of?: string | null; sectors: Sector[]; strong: string[]; universe: number | null
   picks: Pick[]; near: Pick[]; failed: { symbol: string; why: string }[]; log: { at: string; msg: string }[]; items: Item[]; margin_used: number
+  report_link?: string
   caps: { capital: number; margin: number; risk: number; band_pct: number; rsi: number; fresh: number; run_after: string }
 }
 
@@ -40,7 +41,7 @@ export default function AutoStocksPage() {
               A stock no longer picked is removed only while flat; 3 losing BUYs in a row take it out for 60 days.</div>
           </div>
           <div className="row" style={{ gap: 8 }}>
-            <a className="btn" href="/api/auto-picks/report.pdf" target="_blank" rel="noreferrer">PDF report</a>
+            <a className="btn" href={d.report_link ?? '/api/auto-picks/report.pdf'} target="_blank" rel="noreferrer">PDF report</a>
             <button className={d.enabled ? 'btn' : 'btn primary'} onClick={() => sw.mutate(!d.enabled)} disabled={sw.isPending}>{d.enabled ? 'Switch OFF' : 'Switch ON'}</button>
           </div>
         </div>

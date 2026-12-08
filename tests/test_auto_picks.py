@@ -327,3 +327,20 @@ def test_old_stocks_stay_while_the_margin_has_room_and_only_10_session_old_flat_
     asyncio.run(ap.apply(g, "o", {"picks": [pick("BEST")]}, st))
     assert g.removed == ["OLDER"] and g.added == ["BEST"] and "i-NEWISH" in g.instruments    # full: the 20-day-old one without a BUY makes room
     assert ap.held_days(SimpleNamespace(added_at="2026-12-04T19:40"), dt.date(2026, 12, 18)) == 10       # Fri -> Fri two weeks on
+
+
+def test_the_pdf_link_opens_without_a_login_only_with_its_secret_code(tmp_path, monkeypatch):
+    from app import auth_api
+    monkeypatch.setattr(ap, "STATE_PATH", tmp_path / "state.json")
+    t = ap.report_token()
+    assert len(t) >= 30 and ap.report_token() == t                       # made once, then the same link every day
+    assert "/r/auto-stocks/x.pdf".startswith(auth_api.PUBLIC_PREFIXES) and not "/api/auto-picks/report.pdf".startswith(auth_api.PUBLIC_PREFIXES)
+    import asyncio as aio
+    import app.main as m
+    from fastapi import HTTPException
+    monkeypatch.setattr(ap, "owner_id", lambda: "o")
+    try:
+        aio.run(m.auto_picks_report_link("wrong-code"))
+        raise AssertionError("a wrong code must not open the PDF")
+    except HTTPException as e:
+        assert e.status_code == 404

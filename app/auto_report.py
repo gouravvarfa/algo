@@ -10,7 +10,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 _ss = getSampleStyleSheet()
 P = ParagraphStyle("p", parent=_ss["Normal"], fontSize=9.5, leading=13.5)
@@ -68,6 +68,15 @@ def _table(rows, widths, head_color, row_colors=None):
     return t
 
 
+CHART = "https://www.tradingview.com/chart/?symbol=NSE:{}"
+
+
+def _chart(sym: str, bold: bool = True) -> str:
+    """The stock's name as a link to its daily chart (owner, 8 Dec 2026: 'pdf se stock ke chart bhi open hojaye')."""
+    t = f"<b>{_esc(sym)}</b>" if bold else _esc(sym)
+    return f"<link href='{CHART.format(_esc(sym).replace('&amp;', '_'))}' color='#1d4ed8'><u>{t}</u></link>"
+
+
 def _f(v, suf=""):
     return "–" if v is None else f"{v}{suf}"
 
@@ -116,7 +125,7 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
             continue
         lead = " (leading)" if key == st.get("leading") else ""
         rows.append([f"<b>{NAMES.get(key, key)}</b>{lead}", _f((x.get('now') or {}).get('m3'), '%'),
-                     ", ".join(f"{c['symbol']} ({c.get('hits')}/{c.get('years')})" for c in x.get("consistent", [])[:5]) or "–"])
+                     ", ".join(f"{_chart(c['symbol'], False)} ({c.get('hits')}/{c.get('years')})" for c in x.get("consistent", [])[:5]) or "–"])
     if len(rows) > 1:
         s += [_table(rows, [40 * mm, 20 * mm, W - 60 * mm], "#7c3aed", ["#f5f0ff" if i % 2 else None for i in range(len(rows) - 1)]), Spacer(1, 6)]
 
@@ -124,7 +133,7 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
     rows = [["Stock", "Sector", "Close", "BUY point", "Wkly RSI", "vs Nifty 3m / 6m", "Backtest (closes)"]]
     for p in picks:
         bt, rs = p.get("bt") or {}, p.get("rs") or {}
-        rows.append([f"<b>{p['symbol']}</b>", ", ".join(NAMES.get(k, k) for k in p.get("sectors", [])), _f(p.get("close")),
+        rows.append([_chart(p["symbol"]), ", ".join(NAMES.get(k, k) for k in p.get("sectors", [])), _f(p.get("close")),
                      _f(p.get("point")) if p.get("point") is not None else "signal aa chuka", _f(round(p["weekly_rsi"], 1) if p.get("weekly_rsi") else None),
                      f"{_f(rs.get('vs_nifty_3m'), '%')} / {_f(rs.get('vs_nifty_6m'), '%')}",
                      f"{bt.get('trades')} trades · PF {bt.get('pf')} · DD {bt.get('max_dd_pct')}%"])
@@ -135,17 +144,18 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
     rows = [["Auto stock", "Contract", "Lot", "LTP", "Paper position", "Margin (est.)"]]
     for i in items:
         pos = i.get("position") or {}
-        rows.append([f"<b>{i['symbol']}</b>", _esc(i.get("contract") or ""), f"{i.get('lots')} × {i.get('lot_size')}", _f(i.get("ltp")),
+        rows.append([_chart(i["symbol"]), _esc(i.get("contract") or ""), f"{i.get('lots')} × {i.get('lot_size')}", _f(i.get("ltp")),
                      f"<font color='#047857'><b>BUY @ {pos.get('entry_price')}</b></font>" if pos else "agle BUY ka intezaar",
                      f"Rs {(i.get('margin') or 0) / 1e5:.2f} lakh"])
     s += [Paragraph(f"<b>Chal rahe Auto stocks ({len(items)})</b>", P), Spacer(1, 3)]
     s += [_table(rows, [26 * mm, 40 * mm, 20 * mm, 20 * mm, 38 * mm, W - 144 * mm], "#0e7490") if items else Paragraph("Abhi koi nahi.", P), Spacer(1, 4)]
 
-    log = (st.get("log") or [])[:8]
+    log = [l for l in st.get("log") or [] if any(w in l.get("msg", "") for w in (" added", " removed", " replaced", "scan done", "skipped", "failed"))][:8]
     if log:
         s += [Paragraph("<b>Haal ke badlav</b>", P)] + [Paragraph(f"<font color='#6b7280'>{_esc(l['at'])}</font>  {_esc(l['msg'])}", SMALL, bulletText="•") for l in log]
 
     # ---- how it works --------------------------------------------------------------------------------------------------------
+    s += [PageBreak()]
     s += _section("Stock kaise chune jaate hain", "#1e40af")
     ch = Table([[Paragraph(f"<b>{t}</b>", ParagraphStyle("ch", parent=SMALL, alignment=1, textColor=colors.white)) for t, _ in CHIPS]], colWidths=[W / 6] * 6)
     ch.setStyle(TableStyle([("BACKGROUND", (i, 0), (i, 0), colors.HexColor(c)) for i, (_, c) in enumerate(CHIPS)] +
@@ -178,7 +188,21 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
         "Kai din koi stock nahi aayega. Ye galti nahi.",
         "Ye pichhle data par bana system hai; aage ki kamai ki guarantee nahi."])
 
+    s.insert(1, Paragraph("<font color='#6b7280'>Stock ke naam par click karein: uska daily chart khulega (TradingView).</font>",
+                          ParagraphStyle("hint", parent=SMALL, alignment=1, spaceBefore=3)))
+
+    def frame(canvas, doc):
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#d1d5db"))
+        canvas.setLineWidth(0.5)
+        canvas.line(20 * mm, 12 * mm, A4[0] - 20 * mm, 12 * mm)
+        canvas.setFont("Helvetica", 7.5)
+        canvas.setFillColor(colors.HexColor("#6b7280"))
+        canvas.drawString(20 * mm, 8 * mm, f"Auto Stocks report  ·  {now} IST  ·  Paper only, not investment advice")
+        canvas.drawRightString(A4[0] - 20 * mm, 8 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
     buf = io.BytesIO()
-    SimpleDocTemplate(buf, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm, topMargin=14 * mm, bottomMargin=14 * mm,
-                      title="Auto Stocks report").build(s)
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm, topMargin=14 * mm, bottomMargin=18 * mm,
+                      title="Auto Stocks report", author="Algo app").build(s, onFirstPage=frame, onLaterPages=frame)
     return buf.getvalue()

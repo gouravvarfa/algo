@@ -460,7 +460,7 @@ async def auto_picks_view(request: Request):
             "leading": st.get("leading"), "rotation_as_of": st.get("rotation_as_of"),
             "strong": st.get("strong", []), "universe": st.get("universe"), "picks": st.get("picks", []), "near": st.get("near", []),
             "failed": st.get("failed", []), "log": st.get("log", [])[:60], "items": items, "margin_used": round(used),
-            "caps": _auto_caps()}
+            "caps": _auto_caps(), "report_link": f"/r/auto-stocks/{auto_picks.report_token()}.pdf"}
 
 
 def _auto_items(owner: str) -> list[dict]:
@@ -480,14 +480,29 @@ def _auto_caps() -> dict:
             "rsi": auto_picks.RSI_BUY, "fresh": auto_picks.FRESH_SESSIONS, "run_after": auto_picks.RUN_AFTER.strftime("%H:%M")}
 
 
+async def _auto_pdf(owner: str):
+    from fastapi.responses import Response
+    from app import auto_picks, auto_report
+    pdf = await asyncio.to_thread(auto_report.build, auto_picks.load_state(), _auto_items(owner), _auto_caps())
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="Auto_Stocks.pdf"', "Cache-Control": "no-store",
+                                                               "X-Robots-Tag": "noindex"})
+
+
 @app.get("/api/auto-picks/report.pdf")
 async def auto_picks_report(request: Request):
     """The one Auto Stocks PDF, built fresh from the latest scan on every open (owner, 8 Dec 2026: 'roj ussi link me update hua kare')."""
-    from fastapi.responses import Response
-    from app import auto_picks, auto_report
-    owner = _owner_only(request)
-    pdf = await asyncio.to_thread(auto_report.build, auto_picks.load_state(), _auto_items(owner), _auto_caps())
-    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="Auto_Stocks.pdf"', "Cache-Control": "no-store"})
+    return await _auto_pdf(_owner_only(request))
+
+
+@app.get("/r/auto-stocks/{token}.pdf")
+async def auto_picks_report_link(token: str):
+    """The same PDF without a login (owner, 8 Dec 2026: 'login wale ko hatao'): only with the secret code of the link; anything else is a 404."""
+    import hmac
+    from app import auto_picks
+    owner = auto_picks.owner_id()
+    if owner is None or not hmac.compare_digest(token.encode(), auto_picks.report_token().encode()):
+        raise HTTPException(404, "Not found")
+    return await _auto_pdf(owner)
 
 
 class AutoEnabled(BaseModel):
