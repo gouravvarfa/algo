@@ -86,7 +86,7 @@ def test_apply_adds_within_the_margin_cap_and_never_forces_an_open_buy_out(monke
     res = {"picks": [pick("A", 20000.0), pick("B", 70000.0), pick("C", 30000.0), pick("MINE", 100.0)]}
     st = {"log": []}
     asyncio.run(ap.apply(g, "o", res, st))
-    assert g.removed == ["OLD"]                      # flat and not picked: removed
+    assert g.removed == []                           # not picked any more, but the margin is not full: it stays, new ones are only added
     assert "i-OPEN" in g.instruments                 # open BUY: kept until its own stop
     assert g.added == ["A", "B"]
     assert any("C skipped: margin" in e["msg"] for e in st["log"])
@@ -291,3 +291,39 @@ def test_a_sector_with_only_three_outperform_years_since_2017_still_has_leaders(
     recent = {s: {"last": "2026-12-07", "m1": 1, "m3": 5, "m6": 5, "liq": 5e7} for s in years}
     psu = next(x for x in sr.rotation(secs, years, recent, 2026)["sectors"] if x["key"] == "psu")
     assert psu["outperform_years"] == [2021, 2022, 2025] and psu["consistent"][0]["symbol"] == "P1" and psu["consistent"][0]["years"] == 3
+
+
+def test_the_one_pdf_report_builds_from_a_scan_state():
+    from app import auto_report
+    st = {"enabled": True, "ran_at": "2026-12-08T19:40", "leading": "psu_bank", "strong": ["pharma", "psu_bank"],
+          "sectors": [{"key": "pharma", "index": "NIFTY PHARMA", "verdict": "STRONG"}],
+          "rotation": {"as_of": "2026-12-08", "sectors": [{"key": "pharma", "now": {"m3": 1.0}, "consistent": [{"symbol": "DIVISLAB", "hits": 5, "years": 5}]}]},
+          "picks": [{"symbol": "DIVISLAB", "sectors": ["pharma"], "close": 12875.0, "point": None, "weekly_rsi": 84.4,
+                     "rs": {"vs_nifty_3m": 29.2, "vs_nifty_6m": 85.3}, "bt": {"trades": 65, "pf": 2.46, "max_dd_pct": 14.9}}],
+          "log": [{"at": "2026-12-08 19:41", "msg": "DIVISLAB added, margin ~₹257,500"}]}
+    pdf = auto_report.build(st, [{"symbol": "DIVISLAB", "contract": "DIVISLAB29DEC26FUT", "lots": 1, "lot_size": 100, "ltp": 1.0, "position": None, "margin": 1}],
+                            {"margin": 2e6, "risk": 1e5, "rsi": 60, "run_after": "19:30"})
+    assert pdf[:5] == b"%PDF-" and len(pdf) > 3000
+    assert auto_report.build({}, [], {"margin": 2e6, "risk": 1e5, "rsi": 60, "run_after": "19:30"})[:5] == b"%PDF-"     # before the first scan
+
+
+def test_old_stocks_stay_while_the_margin_has_room_and_only_10_session_old_flat_ones_make_room(monkeypatch):
+    today = dt.datetime.now(ap.IST).date()
+    g = FakeGroup()
+    recent = (today - dt.timedelta(days=5)).isoformat() + "T19:40:00"
+    old = (today - dt.timedelta(days=20)).isoformat() + "T19:40:00"
+    for sym, added in (("NEWISH", recent), ("OLDER", old)):
+        g.instruments[f"i-{sym}"] = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner="o", auto=True, quantity=100, added_at=added)
+        g.snapshots[f"i-{sym}"] = {"position": None, "ltp": 50000.0}                     # 10 lakh each: the 20 lakh cap is full
+
+    async def contracts(sym):
+        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
+    from app.providers import angelone_scrip_master
+    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
+    pick = lambda s: {"symbol": s, "point": 51000.0, "close": 50000.0, "stop": 50995.0, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["it"]}
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", {"picks": []}, st))
+    assert g.removed == []                                                       # off the list but nothing needs the room: both stay
+    asyncio.run(ap.apply(g, "o", {"picks": [pick("BEST")]}, st))
+    assert g.removed == ["OLDER"] and g.added == ["BEST"] and "i-NEWISH" in g.instruments    # full: the 20-day-old one without a BUY makes room
+    assert ap.held_days(SimpleNamespace(added_at="2026-12-04T19:40"), dt.date(2026, 12, 18)) == 10       # Fri -> Fri two weeks on

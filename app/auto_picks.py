@@ -153,6 +153,24 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
     return Setup(symbol, state, r(point), r(close), r(dist), days, r(wk), r(stop), dates[-1].date().isoformat(), bt=backtest(symbol, df))
 
 
+HOLD_DAYS = 10                      # owner, 8 Dec 2026: 'tin din se 10 din kardo 10 din ke bad change ho wah stock agar koi buy system point nhi aaye':
+                                    # an Auto stock is neither removed nor replaced for 10 trading sessions after it was added (unless 3 losses take it out)
+
+
+def held_days(inst, today: dt.date) -> int:
+    """Trading sessions (Mon-Fri) since the stock was added, the day it was added not counted."""
+    try:
+        d = dt.date.fromisoformat(str(inst.added_at)[:10])
+    except (AttributeError, ValueError):
+        return HOLD_DAYS
+    n = 0
+    while d < today:
+        d += dt.timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return n
+
+
 LOSS_STREAK = 3                     # owner, 8 Dec 2026: 'lagatar 3 bar hit hojata hai stop loss ... toh fir dusra stock aajaye automatically'
 BENCH_DAYS = 60                     # a stock taken out that way is not picked again for this long
 BT_MIN_TRADES = 4
@@ -357,14 +375,8 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
     st["benched"] = benched
     for sym in [x for x in picked if x in benched]:
         picked.pop(sym)
-    for inst in auto_instruments(group, owner):                          # 1) drop the ones no longer picked, only while flat
-        if inst.symbol in picked:
-            continue
-        pos = (group.snapshots.get(inst.id) or {}).get("position")
-        if pos:
-            continue                                                    # an open BUY stays until its own stop closes it
-        group.remove(inst.id, owner=owner)
-        _log(st, f"{inst.symbol} removed: no longer picked and flat")
+    # 1) nothing is removed just for leaving the list (owner, 8 Dec 2026: 'jab tak 20 lakh tak kharidari nhi hui ... replace na kare bus naya add
+    #    hojaye'): a stock only makes room when the margin is full (step 2), or after 3 losses in a row (step 0)
     have = {i.symbol for i in group.instruments.values() if i.owner == owner}
     used = 0.0
     for inst in auto_instruments(group, owner):
@@ -384,17 +396,24 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
             continue
         margin = p["close"] * lot * MARGIN_RATE
         risk = (p["point"] - p["stop"]) * lot if p.get("stop") is not None and p["point"] > p["stop"] else None
-        rank = list(picked).index(sym)
-        while used + margin > MARGIN_CAP:                                # full: a better-ranked new pick replaces the worst-ranked FLAT Auto stock
-            flat = [i for i in auto_instruments(group, owner) if not (group.snapshots.get(i.id) or {}).get("position")
-                    and i.symbol in picked and list(picked).index(i.symbol) > rank]
-            if not flat:
-                break
-            worst = max(flat, key=lambda i: list(picked).index(i.symbol))
-            snap = group.snapshots.get(worst.id) or {}
-            used -= float(snap.get("ltp") or 0) * (worst.quantity or 0) * MARGIN_RATE
-            group.remove(worst.id, owner=owner)
-            _log(st, f"{worst.symbol} replaced by {sym}: no trigger yet and {sym} ranks higher in today's Best list")
+        order = list(picked)
+        rank = order.index(sym)
+        rank_of = lambda i: order.index(i.symbol) if i.symbol in picked else len(order)          # no longer picked = the lowest rank
+        if used + margin > MARGIN_CAP:               # full: the new pick replaces the worst-ranked Auto stocks that are FLAT (no BUY) and 10+ sessions old
+            m_of = lambda i: float((group.snapshots.get(i.id) or {}).get("ltp") or 0) * (i.quantity or 0) * MARGIN_RATE
+            flat = sorted([i for i in auto_instruments(group, owner) if not (group.snapshots.get(i.id) or {}).get("position")
+                           and rank_of(i) > rank and held_days(i, today) >= HOLD_DAYS], key=rank_of, reverse=True)
+            out, freed = [], 0.0
+            for i in flat:
+                if used - freed + margin <= MARGIN_CAP:
+                    break
+                out.append(i)
+                freed += m_of(i)
+            if out and used - freed + margin <= MARGIN_CAP:              # only when that really makes room: never removed for nothing
+                for worst in out:
+                    group.remove(worst.id, owner=owner)
+                    _log(st, f"{worst.symbol} replaced by {sym}: margin full, no BUY in {held_days(worst, today)} sessions, {sym} ranks higher")
+                used -= freed
         if used + margin > MARGIN_CAP:
             _log(st, f"{sym} skipped: margin ~₹{margin:,.0f} would pass the ₹{MARGIN_CAP:,.0f} cap (used ~₹{used:,.0f})")
             continue

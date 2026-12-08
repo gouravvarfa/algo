@@ -454,19 +454,40 @@ async def auto_picks_view(request: Request):
     from app import auto_picks
     owner = _owner_only(request)
     st = auto_picks.load_state()
-    items, used = [], 0.0
-    for inst in auto_picks.auto_instruments(engine, owner):
-        snap = engine.snapshots.get(inst.id) or {}
-        margin = float(snap.get("ltp") or 0) * (inst.quantity or 0) * auto_picks.MARGIN_RATE
-        used += margin
-        items.append({"id": inst.id, "symbol": inst.symbol, "contract": inst.trading_symbol, "lots": inst.lots, "lot_size": inst.lot_size,
-                      "added_at": inst.added_at, "ltp": snap.get("ltp"), "position": snap.get("position"), "margin": round(margin)})
+    items = _auto_items(owner)
+    used = sum(i["margin"] for i in items)
     return {"enabled": st.get("enabled", True), "ran_at": st.get("ran_at"), "source": st.get("source"), "sectors": st.get("sectors", []),
             "leading": st.get("leading"), "rotation_as_of": st.get("rotation_as_of"),
             "strong": st.get("strong", []), "universe": st.get("universe"), "picks": st.get("picks", []), "near": st.get("near", []),
             "failed": st.get("failed", []), "log": st.get("log", [])[:60], "items": items, "margin_used": round(used),
-            "caps": {"capital": auto_picks.CAPITAL, "margin": auto_picks.MARGIN_CAP, "risk": auto_picks.RISK_CAP, "band_pct": auto_picks.BAND_PCT,
-                     "rsi": auto_picks.RSI_BUY, "fresh": auto_picks.FRESH_SESSIONS, "run_after": auto_picks.RUN_AFTER.strftime("%H:%M")}}
+            "caps": _auto_caps()}
+
+
+def _auto_items(owner: str) -> list[dict]:
+    from app import auto_picks
+    items = []
+    for inst in auto_picks.auto_instruments(engine, owner):
+        snap = engine.snapshots.get(inst.id) or {}
+        margin = float(snap.get("ltp") or 0) * (inst.quantity or 0) * auto_picks.MARGIN_RATE
+        items.append({"id": inst.id, "symbol": inst.symbol, "contract": inst.trading_symbol, "lots": inst.lots, "lot_size": inst.lot_size,
+                      "added_at": inst.added_at, "ltp": snap.get("ltp"), "position": snap.get("position"), "margin": round(margin)})
+    return items
+
+
+def _auto_caps() -> dict:
+    from app import auto_picks
+    return {"capital": auto_picks.CAPITAL, "margin": auto_picks.MARGIN_CAP, "risk": auto_picks.RISK_CAP, "band_pct": auto_picks.BAND_PCT,
+            "rsi": auto_picks.RSI_BUY, "fresh": auto_picks.FRESH_SESSIONS, "run_after": auto_picks.RUN_AFTER.strftime("%H:%M")}
+
+
+@app.get("/api/auto-picks/report.pdf")
+async def auto_picks_report(request: Request):
+    """The one Auto Stocks PDF, built fresh from the latest scan on every open (owner, 8 Dec 2026: 'roj ussi link me update hua kare')."""
+    from fastapi.responses import Response
+    from app import auto_picks, auto_report
+    owner = _owner_only(request)
+    pdf = await asyncio.to_thread(auto_report.build, auto_picks.load_state(), _auto_items(owner), _auto_caps())
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="Auto_Stocks.pdf"', "Cache-Control": "no-store"})
 
 
 class AutoEnabled(BaseModel):

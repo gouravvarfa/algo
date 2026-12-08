@@ -40,6 +40,7 @@ export default function AutoStocksPage() {
               A stock no longer picked is removed only while flat; 3 losing BUYs in a row take it out for 60 days.</div>
           </div>
           <div className="row" style={{ gap: 8 }}>
+            <a className="btn" href="/api/auto-picks/report.pdf" target="_blank" rel="noreferrer">PDF report</a>
             <button className={d.enabled ? 'btn' : 'btn primary'} onClick={() => sw.mutate(!d.enabled)} disabled={sw.isPending}>{d.enabled ? 'Switch OFF' : 'Switch ON'}</button>
           </div>
         </div>
