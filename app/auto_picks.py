@@ -108,6 +108,8 @@ class Setup:
     as_of: str = ""
     rs: dict | None = None           # strength against Nifty 50 (rel_strength)
     bt: dict | None = None           # the stock's own Only-BUY backtest (owner, 8 Dec 2026: 'jo stock aye uska backtest bhi karna ... fir hi tool me dalna')
+    entry: float | None = None       # BUY state: the BUY's fill level
+    since: str | None = None         # BUY state: the day the BUY came
 
 
 def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
@@ -131,7 +133,8 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
         last.exit_date = None                                            # the engine closes an open trade at the last bar as END_OF_BACKTEST: it is open
     close, n = closes[-1], len(closes)
     if last is not None and last.exit_date is None and last.direction == "BUY":
-        return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat(), bt=backtest(symbol, df))
+        return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat(), bt=backtest(symbol, df),
+                     entry=round(float(last.entry_price), 2), since=last.entry_date.date().isoformat())
     if last is not None and last.exit_date is None:                      # in a SELL: the BUY point is its trailing stop
         point = float(last.active_stop)
         try:
@@ -332,8 +335,10 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
     await sleep(PACE)
     setups: dict[str, dict] = {}
     failed = []
-    for _key, syms in order:
-        for sym in syms:
+    secs_by_key = {x["key"]: x for x in (rotation or {}).get("sectors") or []}
+    best_secs = [(k, [c for c in (secs_by_key[k].get("consistent") or [])[:BEST_N]]) for k, _ in order]   # every Best row, cash stocks too (the PDF)
+    for _key, rows in best_secs:
+        for sym in [c["symbol"] for c in rows]:
             if sym in setups:
                 continue
             try:
@@ -358,7 +363,16 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
                 got.append(d | {"sectors": [key], "tier": "leading" if i == 0 else "strong", "near": near(Setup(**d))})
                 seen.add(sym)
         picks += got                                                    # the leading sector's Best first, then each strong sector's (by 3-month strength)
-    return {"ran_at": now.isoformat(timespec="minutes"), "sectors": sectors, "strong": sorted(strong), "leading": leading,
+    seen_best, best = set(), []
+    for key, rows in best_secs:
+        out = []
+        for c in rows:
+            d = setups.get(c["symbol"]) or {}
+            out.append({**{k: c.get(k) for k in ("symbol", "hits", "years", "avg_excess")}, "fno": c["symbol"] in fo, "dup": c["symbol"] in seen_best,
+                        **{k: d.get(k) for k in ("state", "point", "close", "distance_pct", "days", "weekly_rsi", "entry", "since", "as_of")}})
+            seen_best.add(c["symbol"])
+        best.append({"key": key, "now": secs_by_key[key].get("now"), "rows": out})
+    return {"ran_at": now.isoformat(timespec="minutes"), "sectors": sectors, "strong": sorted(strong), "leading": leading, "best": best,
             "universe": len(setups), "picks": picks, "near": [c for c in cand if c["distance_pct"] is not None and 0 <= c["distance_pct"] <= 5],
             "rotation_as_of": (rotation or {}).get("as_of"), "failed": failed}
 

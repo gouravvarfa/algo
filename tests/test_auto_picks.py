@@ -344,3 +344,17 @@ def test_the_pdf_link_opens_without_a_login_only_with_its_secret_code(tmp_path, 
         raise AssertionError("a wrong code must not open the PDF")
     except HTTPException as e:
         assert e.status_code == 404
+
+
+def test_the_best_pdf_says_what_is_missing_in_the_scanners_words():
+    from app import auto_report as r
+    row = lambda **k: {"symbol": "X", "fno": True, "state": "SELL", "point": 100.0, "close": 98.3, "distance_pct": 1.69, "days": 2, "weekly_rsi": 66.4, **k}
+    assert r.verdict(row()) == ("SELL side par 2 session, 5 chahiye (3 aur).", "wait")                 # UNIONBANK, 7 Dec
+    assert r.verdict(row(days=6))[1] == "ready"
+    assert "Weekly RSI 58.7, 60 ke upar chahiye" in r.verdict(row(weekly_rsi=58.7, days=6))[0]
+    assert "F&amp;O stock nahi" in r.verdict(row(fno=False, days=6))[0]
+    t, k = r.verdict({"symbol": "B", "state": "BUY", "since": "2026-12-04", "entry": 277.95})
+    assert k == "done" and t.startswith("Signal ho chuka: 4 Dec ko BUY")
+    best = [{"key": "psu_bank", "now": {"m3": 10.2, "m6": 11.4}, "rows": [{**row(), "hits": 3, "years": 5}]}]
+    pdf = r.build({"best": best, "leading": "psu_bank"}, [], {"margin": 2e6, "risk": 1e5, "rsi": 60, "run_after": "19:30"})
+    assert pdf[:5] == b"%PDF-"

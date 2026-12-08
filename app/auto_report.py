@@ -1,208 +1,209 @@
-"""The ONE Auto Stocks PDF (owner, 8 Dec 2026: 'pdf direct connect ... roj ussi link me update hua kare', 'bus ek hi pdf rahe').
-GET /api/auto-picks/report.pdf builds it fresh from the latest scan every time: how stocks are chosen, then today's sectors, Best stocks, picks and
-the running Auto stocks. Read only."""
+"""The ONE Auto Stocks PDF: 'Best stocks: Top Bottom BUY' (owner, 8 Dec 2026: 'pdf direct connect ... roj ussi link me update hua kare',
+'bus ek hi pdf rahe', and via the scanner: 'algo wale ko apna jo pdf banaya tha esa banana hai'). Same layout and Hinglish as the scanner's
+TopBottom_Best_Stocks PDF: header, a summary box (Ready / watchlist), 'Rule kya hai', one table per strong sector (leading first) with
+'Kya baaki hai' per stock, then the algo's own paper Auto stocks and a note. Built fresh from the latest scan on every open
+(GET /api/auto-picks/report.pdf, /r/auto-stocks/<code>.pdf). Read only."""
 from __future__ import annotations
 
 import datetime as dt
 import io
+import os
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-_ss = getSampleStyleSheet()
-P = ParagraphStyle("p", parent=_ss["Normal"], fontSize=9.5, leading=13.5)
-SMALL = ParagraphStyle("sm", parent=P, fontSize=8.3, leading=10.5)
-B = ParagraphStyle("b", parent=P, leftIndent=12, bulletIndent=2)
-W = 170 * mm
-PAL = [("#1e40af", "#eff4ff"), ("#7c3aed", "#f5f0ff"), ("#0e7490", "#ecfbfd"), ("#c2410c", "#fff4ec"),
-       ("#b91c1c", "#fff0f0"), ("#047857", "#ebfbf3"), ("#a16207", "#fffbea")]
-CHIPS = [("Strong sector", "#1e40af"), ("Steady leader", "#7c3aed"), ("F&amp;O", "#0e7490"), ("Nifty se aage", "#c2410c"),
-         ("Backtest pass", "#b91c1c"), ("Only BUY", "#047857")]
+_FONTS = [("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+          ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/seguisb.ttf")]
+UI, UISB, RUPEE = "Helvetica", "Helvetica-Bold", "Rs "
+for _r, _b in _FONTS:                                   # a font with the rupee sign when the machine has one (the server: DejaVu)
+    if os.path.exists(_r) and os.path.exists(_b):
+        try:
+            pdfmetrics.registerFont(TTFont("UI", _r))
+            pdfmetrics.registerFont(TTFont("UISB", _b))
+            UI, UISB, RUPEE = "UI", "UISB", "₹"
+        except Exception:
+            pass
+        break
+
+INK, MUTED, LINE = colors.HexColor("#1f2937"), colors.HexColor("#6b7280"), colors.HexColor("#e5e7eb")
+GREEN = colors.HexColor("#15803d")
+SOFT, GREENBG, AMBERBG = colors.HexColor("#f3f6fa"), colors.HexColor("#ecfdf3"), colors.HexColor("#fff8eb")
+CHART = "https://www.tradingview.com/chart/?symbol=NSE:{}"
 NAMES = {"psu_bank": "PSU Bank", "bank": "Banking", "fin_service": "Financial Services", "pvt_bank": "Private Bank", "pharma": "Pharma",
          "it": "IT", "auto": "Auto", "fmcg": "FMCG", "metal": "Metal", "energy": "Energy", "realty": "Realty", "media": "Media",
          "infra": "Infrastructure", "pse": "PSE", "cpse": "CPSE", "capital_markets": "Capital Market", "chemicals": "Chemicals",
          "consumer_durables": "Consumer Durables", "defence": "Defence", "oil_gas": "Oil & Gas", "healthcare": "Healthcare"}
 
 
+def _st(name, size=9.5, font=None, color=INK, lead=None, **kw):
+    return ParagraphStyle(name, fontName=font or UI, fontSize=size, leading=lead or size * 1.38, textColor=color, **kw)
+
+
+H1, SUB, H2 = _st("h1", 20, UISB), _st("sub", 9.5, color=MUTED), _st("h2", 13, UISB, spaceBefore=4)
+BODY, SMALL, CELL, CELLB, EYE = _st("b", 9.5), _st("s", 8.3, color=MUTED), _st("c", 8.6), _st("cb", 8.8, UISB), _st("eye", 8, UISB, GREEN)
+
+
 def _esc(x) -> str:
-    return str(x).replace("₹", "Rs ").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return str(x).replace("₹", RUPEE).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _bl(items):
-    return [Paragraph(t, B, bulletText="•") for t in items]
+def _b(t) -> str:
+    return f"<font name='{UISB}'>{t}</font>"
 
 
-def _section(text, color):
-    t = Table([[Paragraph(f"<b>{text}</b>", ParagraphStyle("s", parent=P, fontSize=12, textColor=colors.white))]], colWidths=[W])
-    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(color)), ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                           ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
-    return [Spacer(1, 8), t, Spacer(1, 5)]
+def rs(v) -> str:
+    return "—" if v is None else f"{RUPEE}{float(v):,.2f}"
 
 
-def _step(n, tag, title, body):
-    dark, light = PAL[(n - 1) % len(PAL)]
-    left = [Paragraph(f"<b>{n}</b>", ParagraphStyle("n", parent=P, fontSize=18, leading=20, alignment=1, textColor=colors.white)),
-            Paragraph(tag, ParagraphStyle("i", parent=P, fontSize=6.5, alignment=1, textColor=colors.white))]
-    head = Paragraph(f"<b>{title}</b>", ParagraphStyle("t", parent=P, fontSize=11, textColor=colors.HexColor(dark), spaceAfter=2))
-    t = Table([[left, [head] + _bl(body)]], colWidths=[18 * mm, W - 18 * mm])
-    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (0, 0), colors.HexColor(dark)), ("BACKGROUND", (1, 0), (1, 0), colors.HexColor(light)),
-                           ("VALIGN", (0, 0), (0, 0), "MIDDLE"), ("VALIGN", (1, 0), (1, 0), "TOP"),
-                           ("LINEBELOW", (0, 0), (-1, -1), 2, colors.HexColor(dark)), ("LEFTPADDING", (1, 0), (1, 0), 10),
-                           ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-    return KeepTogether([t, Spacer(1, 5)])
+def _d(s) -> str:
+    try:
+        return dt.date.fromisoformat(str(s)[:10]).strftime("%d %b").lstrip("0")
+    except ValueError:
+        return str(s)
 
 
-def _table(rows, widths, head_color, row_colors=None):
-    hdr = [Paragraph(f"<font color='white'><b>{c}</b></font>", SMALL) for c in rows[0]]
-    body = [[c if not isinstance(c, str) else Paragraph(c, SMALL) for c in r] for r in rows[1:]]
-    t = Table([hdr] + body, colWidths=widths, repeatRows=1)
-    style = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(head_color)), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d6d9e0")),
-             ("VALIGN", (0, 0), (-1, -1), "TOP")]
-    for i, c in enumerate(row_colors or [], start=1):
-        if c:
-            style.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor(c)))
-    t.setStyle(TableStyle(style))
+def _chart(sym: str) -> str:
+    """The stock's name opens its daily chart (owner, 8 Dec 2026: 'pdf se stock ke chart bhi open hojaye')."""
+    return f"<link href='{CHART.format(_esc(sym).replace('&amp;', '_'))}' color='#1f2937'>{_b(_esc(sym))}</link>"
+
+
+def verdict(r: dict) -> tuple[str, str]:
+    """(text, kind) kind: ready / wait / no / done (the scanner's words)."""
+    w = r.get("weekly_rsi")
+    if r.get("state") == "BUY":
+        return f"Signal ho chuka: {_d(r.get('since'))} ko BUY ({rs(r.get('entry'))} ke upar close). Naya setup nahi.", "done"
+    if r.get("point") is None:
+        return "BUY point nahi bana abhi.", "no"
+    dist, days, miss = r.get("distance_pct"), r.get("days") or 0, []
+    if dist is None or dist > 3 or dist < 0:
+        miss.append(f"Point se {dist:.2f}% door, 3% ke andar aana hai" if dist is not None and dist > 3 else "Close point ke upar ja chuka")
+    if days < 5:
+        miss.append(f"SELL side par {days} session, 5 chahiye ({5 - days} aur)")
+    if w is None or w <= 60:
+        miss.append(f"Weekly RSI {w or 0:.1f}, 60 ke upar chahiye")
+    if not r.get("fno"):
+        miss.append("F&amp;O stock nahi (algo isse nahi lega)")
+    if not miss:
+        return f"Ready: {rs(r.get('point'))} ke upar daily close par BUY.", "ready"
+    near = dist is not None and 0 <= dist <= 5 and r.get("fno") and w is not None and w > 60
+    return "; ".join(miss) + ".", "wait" if near else "no"
+
+
+def _table(rows: list[dict]):
+    head = ["Stock", "Close", "BUY point", "Distance", "Weekly RSI", "Kya baaki hai"]
+    data = [[Paragraph(h, _st("th", 7.8, UISB, MUTED)) for h in head]]
+    fills = []
+    for i, r in enumerate(rows, start=1):
+        text, kind = verdict(r)
+        name = _chart(r["symbol"]) + ("" if r.get("fno") else "  <font color='#6b7280' size='7'>(cash)</font>")
+        rec = f"<font color='#6b7280' size='7'>{r.get('hits')}/{r.get('years')} saal sector se aage</font>"
+        if r.get("dup"):
+            rec += "<font color='#6b7280' size='7'> · upar bhi hai</font>"
+        dist = "—" if r.get("distance_pct") is None else f"{r['distance_pct']:.2f}%"
+        w = r.get("weekly_rsi")
+        col = {"ready": "#15803d", "wait": "#b45309", "done": "#1d4ed8", "no": "#6b7280"}[kind]
+        data.append([Paragraph(f"{name}<br/>{rec}", CELLB), Paragraph(rs(r.get("close")), CELL), Paragraph(rs(r.get("point")), CELL),
+                     Paragraph(dist, CELL), Paragraph(f"<font color='{'#15803d' if w and w > 60 else '#6b7280'}'>{'—' if w is None else f'{w:.1f}'}</font>", CELL),
+                     Paragraph(f"<font color='{col}'>{text}</font>", CELL)])
+        if kind == "wait":
+            fills.append(("BACKGROUND", (0, i), (-1, i), AMBERBG))
+        if kind == "ready":
+            fills.append(("BACKGROUND", (0, i), (-1, i), GREENBG))
+    t = Table(data, colWidths=[33 * mm, 21 * mm, 21 * mm, 17 * mm, 17 * mm, 71 * mm], repeatRows=1)
+    t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 0), (-1, -1), 0.5, LINE), ("BACKGROUND", (0, 0), (-1, 0), SOFT),
+                           ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5), ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                           ("RIGHTPADDING", (0, 0), (-1, -1), 5)] + fills))
     return t
 
 
-CHART = "https://www.tradingview.com/chart/?symbol=NSE:{}"
-
-
-def _chart(sym: str, bold: bool = True) -> str:
-    """The stock's name as a link to its daily chart (owner, 8 Dec 2026: 'pdf se stock ke chart bhi open hojaye')."""
-    t = f"<b>{_esc(sym)}</b>" if bold else _esc(sym)
-    return f"<link href='{CHART.format(_esc(sym).replace('&amp;', '_'))}' color='#1d4ed8'><u>{t}</u></link>"
-
-
-def _f(v, suf=""):
-    return "–" if v is None else f"{v}{suf}"
+def _box(flow, bg=SOFT, border=LINE):
+    t = Table([[flow]], colWidths=[180 * mm])
+    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), bg), ("BOX", (0, 0), (-1, -1), 0.6, border), ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                           ("RIGHTPADDING", (0, 0), (-1, -1), 10), ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 9)]))
+    return t
 
 
 def build(st: dict, items: list[dict], caps: dict) -> bytes:
-    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %H:%M")
-    rot = {x["key"]: x for x in (st.get("rotation") or {}).get("sectors", [])}
-    strong = st.get("strong") or []
-    s = []
-    ban = Table([[Paragraph("Auto Stocks: stock kaise aate hain", ParagraphStyle("bt", parent=_ss["Title"], fontSize=20, textColor=colors.white, spaceAfter=2))],
-                 [Paragraph(f"Algo app  ·  Top-Bottom  ·  sirf BUY  ·  Paper  ·  report {now} IST  ·  data {st.get('rotation_as_of') or (st.get('rotation') or {}).get('as_of') or '–'}",
-                            ParagraphStyle("bs", parent=P, fontSize=9, alignment=1, textColor=colors.HexColor("#dbe7ff")))]], colWidths=[W])
-    ban.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#0f2a5c")), ("TOPPADDING", (0, 0), (-1, -1), 9),
-                             ("BOTTOMPADDING", (0, 1), (-1, 1), 11), ("LINEBELOW", (0, 1), (-1, 1), 4, colors.HexColor("#f59e0b"))]))
-    s += [ban, Spacer(1, 6)]
+    best = st.get("best") or []
+    sec_rsi = {x["key"]: x for x in st.get("sectors") or []}
+    leading = st.get("leading")
+    as_of_raw = (st.get("rotation") or {}).get("as_of") or st.get("rotation_as_of")
+    as_of = dt.date.fromisoformat(as_of_raw).strftime("%d %b %Y").lstrip("0") if as_of_raw else "—"
+    scan_at = (st.get("ran_at") or "abhi nahi").replace("T", " ")
+    story = [Paragraph("TOP BOTTOM · BEST STOCKS", EYE), Paragraph("Best stocks: Top Bottom BUY", H1),
+             Paragraph(f"Data: {as_of} ka daily close · Algo scan: {_esc(scan_at)} IST · Leading sector: {_esc(NAMES.get(leading, leading or '—'))}", SUB),
+             Spacer(1, 8)]
 
-    # ---- today (live) ---------------------------------------------------------------------------------------------------------
-    s += _section("Aaj ka haal", "#047857")
-    used = sum(i.get("margin") or 0 for i in items)
-    kpi = [("Status", "ON" if st.get("enabled", True) else "OFF"), ("Last scan", (st.get("ran_at") or "abhi nahi").replace("T", " ")),
-           ("Leading sector", NAMES.get(st.get("leading"), st.get("leading") or "–")), ("Picks", str(len(st.get("picks") or []))),
-           ("Auto stocks", str(len(items))), ("Margin (est.)", f"Rs {used / 1e5:.1f} / {caps['margin'] / 1e5:.0f} lakh")]
-    k = Table([[Paragraph(f"<font size=7 color='#555555'>{a}</font><br/><b>{_esc(b)}</b>", ParagraphStyle("k", parent=P, alignment=1)) for a, b in kpi]],
-              colWidths=[W / 6] * 6)
-    k.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#ecfdf5")), ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#047857")),
-                           ("LINEAFTER", (0, 0), (-2, 0), 0.5, colors.HexColor("#a7f3d0")), ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-    s += [k, Spacer(1, 6)]
+    rows_all = [r for s in best for r in s["rows"] if not r.get("dup")]
+    ready = [r for r in rows_all if verdict(r)[1] == "ready"]
+    wait = sorted([r for r in rows_all if verdict(r)[1] == "wait"], key=lambda r: r["distance_pct"])
+    if ready:
+        summary = "Ready stocks: " + ", ".join(f"{_chart(r['symbol'])} ({r['distance_pct']:.2f}%)" for r in ready) + "."
+    elif best:
+        summary = (f"{_b('Aaj koi best stock BUY rule poora nahi kar raha.')} Strong sectors ke top 5 steady leaders me se koi stock abhi "
+                   "4 sharte ek saath pass nahi karta.")
+    else:
+        summary = (f"{_b('Best stocks ki list agle scan mein banegi.')} Har trading din {caps.get('run_after', '19:30')} IST ke baad yeh list "
+                   "apne aap update hoti hai.")
+    lines = [Paragraph(summary, BODY)]
+    if wait:
+        lines += [Spacer(1, 4), Paragraph(f"{_b('Sabse paas (watchlist):')} " + "; ".join(
+            f"{_chart(r['symbol'])} {r['distance_pct']:.2f}% neeche, BUY point {rs(r['point'])}" + (f", {5 - (r.get('days') or 0)} session aur" if (r.get('days') or 0) < 5 else "")
+            for r in wait) + ".", BODY)]
+    story += [_box(lines, GREENBG if ready else AMBERBG, colors.HexColor("#b7e4c7") if ready else colors.HexColor("#f5d9a8")), Spacer(1, 10)]
 
-    sec = st.get("sectors") or []
-    if sec:
-        vc = {"STRONG": "#047857", "WEAK": "#b91c1c", "MIXED": "#6b7280", "N/A": "#9ca3af"}
-        cells = [Paragraph(f"<font color='white'><b>{_esc(x['index'])}</b><br/>{x['verdict']}</font>", ParagraphStyle("v", parent=SMALL, alignment=1)) for x in sec]
-        per = 5
-        grid = [cells[i:i + per] + [""] * (per - len(cells[i:i + per])) for i in range(0, len(cells), per)]
-        g = Table(grid, colWidths=[W / per] * per)
-        style = [("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4), ("GRID", (0, 0), (-1, -1), 2, colors.white)]
-        for n, x in enumerate(sec):
-            style.append(("BACKGROUND", (n % per, n // per), (n % per, n // per), colors.HexColor(vc.get(x["verdict"], "#9ca3af"))))
-        g.setStyle(TableStyle(style))
-        s += [Paragraph("<b>Sectors</b> (index RSI daily / weekly / monthly: teeno 60+ = STRONG)", P), Spacer(1, 3), g, Spacer(1, 6)]
+    story += [Paragraph("Rule kya hai", H2), Spacer(1, 2)]
+    for t in [f"{_b('1. Kaunse stocks:')} sirf strong sectors (index RSI daily, weekly, monthly teeno 60 ke upar), leading sector (3 mahine ka sabse zyada "
+              "return) pehle. Har sector ke top 5 steady leaders: jis saal sector market se aage raha, us saal yeh stock sector se bhi aage raha, sabse zyada baar.",
+              f"{_b('2. BUY setup:')} system SELL par hai, price BUY point (latest Top) se 0-3% neeche, SELL side par kam se kam 5 session, weekly RSI 60 ke upar.",
+              f"{_b('3. Entry:')} BUY point ke upar daily close par. Sirf BUY, sirf F&amp;O stocks.",
+              f"{_b('4. Algo ki extra jaanch:')} Nifty se 3 aur 6 mahine aage, aur stock ka apna 4 saal ka Only-BUY backtest pass. Pass hone par stock "
+              f"Paper mein 1 lot jud jaata hai (signal se pehle bhi), kul margin {RUPEE}{caps['margin'] / 1e5:.0f} lakh tak."]:
+        story += [Paragraph(t, BODY), Spacer(1, 2)]
+    story.append(Spacer(1, 8))
 
-    rows = [["Strong sector", "3 mahine", "Top 5 steady leaders"]]
-    for key in strong:
-        x = rot.get(key)
-        if x is None:
-            continue
-        lead = " (leading)" if key == st.get("leading") else ""
-        rows.append([f"<b>{NAMES.get(key, key)}</b>{lead}", _f((x.get('now') or {}).get('m3'), '%'),
-                     ", ".join(f"{_chart(c['symbol'], False)} ({c.get('hits')}/{c.get('years')})" for c in x.get("consistent", [])[:5]) or "–"])
-    if len(rows) > 1:
-        s += [_table(rows, [40 * mm, 20 * mm, W - 60 * mm], "#7c3aed", ["#f5f0ff" if i % 2 else None for i in range(len(rows) - 1)]), Spacer(1, 6)]
+    for n, s in enumerate(best):
+        now_, rsi = s.get("now") or {}, sec_rsi.get(s["key"]) or {}
+        tag = "Leading sector" if s["key"] == leading else ("Strong sector" if n else "Strong sector (sabse aage)")
+        meta = f"3 mahine {now_.get('m3', 0):+.1f}% · 6 mahine {(now_.get('m6') or 0):+.1f}%"
+        if rsi.get("d") is not None:
+            meta += f" · Index RSI D {rsi['d']:.0f} / W {rsi['w']:.0f} / M {rsi['m']:.0f}"
+        story.append(KeepTogether([Paragraph(f"{_esc(NAMES.get(s['key'], s['key']))} <font size='9' color='#6b7280'>· {tag}</font>", H2),
+                                   Paragraph(meta, SMALL), Spacer(1, 4), _table(s["rows"]), Spacer(1, 10)]))
 
-    picks = st.get("picks") or []
-    rows = [["Stock", "Sector", "Close", "BUY point", "Wkly RSI", "vs Nifty 3m / 6m", "Backtest (closes)"]]
-    for p in picks:
-        bt, rs = p.get("bt") or {}, p.get("rs") or {}
-        rows.append([_chart(p["symbol"]), ", ".join(NAMES.get(k, k) for k in p.get("sectors", [])), _f(p.get("close")),
-                     _f(p.get("point")) if p.get("point") is not None else "signal aa chuka", _f(round(p["weekly_rsi"], 1) if p.get("weekly_rsi") else None),
-                     f"{_f(rs.get('vs_nifty_3m'), '%')} / {_f(rs.get('vs_nifty_6m'), '%')}",
-                     f"{bt.get('trades')} trades · PF {bt.get('pf')} · DD {bt.get('max_dd_pct')}%"])
-    s += [Paragraph(f"<b>Aaj ke picks ({len(picks)})</b>", P), Spacer(1, 3)]
-    s += [_table(rows, [28 * mm, 22 * mm, 17 * mm, 20 * mm, 14 * mm, 26 * mm, W - 127 * mm], "#b91c1c", ["#dcfce7"] * len(picks))
-          if picks else Paragraph("Aaj koi stock har shart par khara nahi utra. Ye aam baat hai: kamzor stock lene se khaali rehna behtar hai.", P), Spacer(1, 6)]
-
-    rows = [["Auto stock", "Contract", "Lot", "LTP", "Paper position", "Margin (est.)"]]
+    # the algo's own paper Auto stocks
+    data = [[Paragraph(h, _st("th2", 7.8, UISB, MUTED)) for h in ["Stock", "Contract", "Lot", "LTP", "Paper position", "Margin (andaaza)"]]]
     for i in items:
         pos = i.get("position") or {}
-        rows.append([_chart(i["symbol"]), _esc(i.get("contract") or ""), f"{i.get('lots')} × {i.get('lot_size')}", _f(i.get("ltp")),
-                     f"<font color='#047857'><b>BUY @ {pos.get('entry_price')}</b></font>" if pos else "agle BUY ka intezaar",
-                     f"Rs {(i.get('margin') or 0) / 1e5:.2f} lakh"])
-    s += [Paragraph(f"<b>Chal rahe Auto stocks ({len(items)})</b>", P), Spacer(1, 3)]
-    s += [_table(rows, [26 * mm, 40 * mm, 20 * mm, 20 * mm, 38 * mm, W - 144 * mm], "#0e7490") if items else Paragraph("Abhi koi nahi.", P), Spacer(1, 4)]
+        data.append([Paragraph(_chart(i["symbol"]), CELLB), Paragraph(_esc(i.get("contract") or ""), CELL), Paragraph(f"{i.get('lots')} × {i.get('lot_size')}", CELL),
+                     Paragraph(rs(i.get("ltp")), CELL),
+                     Paragraph(f"<font color='#15803d'>BUY @ {rs(pos.get('entry_price'))}</font>" if pos else "<font color='#1d4ed8'>agle BUY ka intezaar</font>", CELL),
+                     Paragraph(f"{RUPEE}{(i.get('margin') or 0) / 1e5:.2f} lakh", CELL)])
+    if len(data) > 1:
+        t = Table(data, colWidths=[30 * mm, 44 * mm, 20 * mm, 24 * mm, 36 * mm, 26 * mm])
+        t.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.5, LINE), ("BACKGROUND", (0, 0), (-1, 0), SOFT), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                               ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        used = sum(i.get("margin") or 0 for i in items)
+        story.append(KeepTogether([Paragraph("Algo mein chal rahe Auto stocks (Paper)", H2),
+                                   Paragraph(f"Sirf BUY, 1 lot, Real order nahi. Margin {RUPEE}{used / 1e5:.2f} / {caps['margin'] / 1e5:.0f} lakh.", SMALL),
+                                   Spacer(1, 4), t, Spacer(1, 10)]))
 
-    log = [l for l in st.get("log") or [] if any(w in l.get("msg", "") for w in (" added", " removed", " replaced", "scan done", "skipped", "failed"))][:8]
-    if log:
-        s += [Paragraph("<b>Haal ke badlav</b>", P)] + [Paragraph(f"<font color='#6b7280'>{_esc(l['at'])}</font>  {_esc(l['msg'])}", SMALL, bulletText="•") for l in log]
+    story += [Paragraph("Note", H2), Paragraph(
+        f"Close, BUY point aur weekly RSI {as_of} ke daily close se hain (algo ka hi Top Bottom engine, Sahi data). Aaj ka live price shaamil nahi. "
+        "Stock ke naam par click karein: chart khulega. Sirf signals aur paper trading hai, Real order nahi. Yeh investment advice nahi hai.", SMALL)]
 
-    # ---- how it works --------------------------------------------------------------------------------------------------------
-    s += [PageBreak()]
-    s += _section("Stock kaise chune jaate hain", "#1e40af")
-    ch = Table([[Paragraph(f"<b>{t}</b>", ParagraphStyle("ch", parent=SMALL, alignment=1, textColor=colors.white)) for t, _ in CHIPS]], colWidths=[W / 6] * 6)
-    ch.setStyle(TableStyle([("BACKGROUND", (i, 0), (i, 0), colors.HexColor(c)) for i, (_, c) in enumerate(CHIPS)] +
-                           [("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LINEAFTER", (0, 0), (-2, 0), 2, colors.white)]))
-    s += [ch, Spacer(1, 6)]
-    s.append(_step(1, "SECTOR", "Sector ki taakat", ["18 sectors ke index ka RSI(14): daily, weekly, monthly.",
-                                                    "<b>STRONG</b> = teeno 60 se upar. Aage sirf STRONG sectors ke stock dekhe jaate hain."]))
-    s.append(_step(2, "LEADERS", "Leading sector aur steady leaders", [
-        "Pichhle 3 mahine ki kamai se sector ki ranking; sabse upar = leading sector.",
-        "Jin saalon mein sector market se aage raha, unme jo stock apne sector se baar-baar aage raha, wo <b>steady leader</b> (2017 se).",
-        "Roz ka kaarobaar kam se kam Rs 2 crore. Har strong sector ke <b>top 5</b>, strongest sector pehle."]))
-    s.append(_step(3, "F&amp;O", "Sirf F&amp;O stock", ["Jinka future nahi chalta wo apne aap hat jaate hain; jodte waqt chalu contract na mile to bhi."]))
-    s.append(_step(4, "TAAKAT", "Stock ki apni taakat", [f"<b>Weekly RSI {caps['rsi']:.0f} se upar.</b>",
-                                                         "<b>Nifty se aage:</b> 3 aur 6 mahine dono mein Nifty 50 se zyada kamai, aur badhat badh rahi ho."]))
-    s.append(_step(5, "BACKTEST", "Apna backtest (Only BUY, ~4 saal)", [
-        "Wahi Top-Bottom engine, sirf BUY trades, har trade <b>din ke close</b> ke daam par.",
-        "Pass: 4+ trades, kul kamai plus, profit factor 1.3+, sabse buri girawat 25% ya kam."]))
-    s.append(_step(6, "PAPER", "Paper mein jodna", [
-        "1 lot stock future, <b>Only BUY</b>, sirf Paper; Real order system ko khabar nahi jaati.",
-        "Signal aaye ya na aaye, stock jud jaata hai; BUY tab jab din ka close BUY point ke upar jaaye (saare Top-Bottom rules lagte hain).",
-        f"Kul margin Rs {caps['margin'] / 1e5:.0f} lakh tak, har stock ka risk Rs {caps['risk'] / 1e5:.0f} lakh tak."]))
-    s.append(_step(7, "ROZ", "Roz ki dekh-bhaal", [
-        f"Har trading din {caps['run_after']} IST ke baad apne aap.",
-        "Jab tak Rs 20 lakh ka margin poora nahi lagta, purana stock nahi hat'ta; naya Best stock bas saath mein jud jaata hai.",
-        "Margin bhara ho to naya Best stock us stock ki jagah leta hai jisme BUY nahi aaya, jo kam se kam 10 trading din purana hai aur rank mein neeche hai.",
-        "Khula BUY kabhi nahi hat'ta; apne stop tak chalta hai.",
-        "Lagatar 3 BUY stop loss par ghaate mein: stock bahar, 60 din tak wapas nahi."]))
-    s += _section("Dhyan rakhne wali baatein", "#c2410c") + _bl([
-        "Sab kuch abhi <b>sirf Paper</b> hai. Real tabhi jab aap kahenge.",
-        "Kai din koi stock nahi aayega. Ye galti nahi.",
-        "Ye pichhle data par bana system hai; aage ki kamai ki guarantee nahi."])
-
-    s.insert(1, Paragraph("<font color='#6b7280'>Stock ke naam par click karein: uska daily chart khulega (TradingView).</font>",
-                          ParagraphStyle("hint", parent=SMALL, alignment=1, spaceBefore=3)))
-
-    def frame(canvas, doc):
-        canvas.saveState()
-        canvas.setStrokeColor(colors.HexColor("#d1d5db"))
-        canvas.setLineWidth(0.5)
-        canvas.line(20 * mm, 12 * mm, A4[0] - 20 * mm, 12 * mm)
-        canvas.setFont("Helvetica", 7.5)
-        canvas.setFillColor(colors.HexColor("#6b7280"))
-        canvas.drawString(20 * mm, 8 * mm, f"Auto Stocks report  ·  {now} IST  ·  Paper only, not investment advice")
-        canvas.drawRightString(A4[0] - 20 * mm, 8 * mm, f"Page {doc.page}")
-        canvas.restoreState()
+    def footer(c, d):
+        c.setFont(UI, 7.5)
+        c.setFillColor(MUTED)
+        c.drawString(15 * mm, 10 * mm, "Algo app · Top Bottom best stocks")
+        c.drawRightString(195 * mm, 10 * mm, f"Page {d.page}")
 
     buf = io.BytesIO()
-    SimpleDocTemplate(buf, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm, topMargin=14 * mm, bottomMargin=18 * mm,
-                      title="Auto Stocks report", author="Algo app").build(s, onFirstPage=frame, onLaterPages=frame)
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=14 * mm, bottomMargin=16 * mm,
+                      title="Top Bottom Best Stocks", author="Algo app").build(story, onFirstPage=footer, onLaterPages=footer)
     return buf.getvalue()
