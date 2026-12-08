@@ -195,3 +195,26 @@ def test_a_stocks_own_only_buy_backtest_decides_if_it_may_be_added(monkeypatch):
     assert not ap.backtest("X", df)["ok"]        # lost money overall
     trades[:] = [T("BUY", 100, 101.1), T("BUY", 100, 99), T("BUY", 100, 101.1), T("BUY", 100, 99)]
     assert not ap.backtest("X", df)["ok"]        # a small profit, but profit factor 1.1 is under 1.2
+
+
+def test_three_losing_buys_in_a_row_take_a_stock_out_and_another_pick_comes_in(monkeypatch):
+    g = FakeGroup()
+    L = lambda d, st: {"live": True, "status": st, "exit_date": d}
+    g.instruments["i-BAD"] = SimpleNamespace(id="i-BAD", symbol="BAD", owner="o", auto=True, quantity=100)
+    g.instruments["i-OK"] = SimpleNamespace(id="i-OK", symbol="OK", owner="o", auto=True, quantity=100)
+    g.snapshots = {"i-BAD": {"position": None, "ltp": 100.0, "trades": [L("2026-11-01", "WIN"), L("2026-11-10", "LOSS"), L("2026-11-20", "LOSS"), L("2026-12-01", "LOSS")]},
+                   "i-OK": {"position": None, "ltp": 100.0, "trades": [L("2026-11-10", "LOSS"), L("2026-11-20", "LOSS"), L("2026-12-01", "WIN"),
+                                                                       {"live": False, "status": "LOSS", "exit_date": "2026-12-02"}]}}
+
+    async def contracts(sym):
+        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
+    from app.providers import angelone_scrip_master
+    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
+    pick = lambda s: {"symbol": s, "point": 102.0, "close": 100.0, "stop": 99.0, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["it"]}
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", {"picks": [pick("BAD"), pick("OK"), pick("NEW")]}, st))
+    assert "BAD" in g.removed and "i-OK" in g.instruments and g.added == ["NEW"]          # BAD out (and not re-added), NEW takes its place
+    assert "BAD" in st["benched"]
+    g.added.clear()
+    asyncio.run(ap.apply(g, "o", {"picks": [pick("BAD")]}, st))
+    assert g.added == []                                                                   # benched: not picked again for 60 days

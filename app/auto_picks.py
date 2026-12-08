@@ -145,6 +145,8 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
     return Setup(symbol, state, r(point), r(close), r(dist), days, r(wk), r(stop), dates[-1].date().isoformat(), backtest(symbol, df))
 
 
+LOSS_STREAK = 3                     # owner, 8 Dec 2026: 'lagatar 3 bar hit hojata hai stop loss ... toh fir dusra stock aajaye automatically'
+BENCH_DAYS = 60                     # a stock taken out that way is not picked again for this long
 BT_MIN_TRADES = 4
 BT_MIN_PF = 1.2
 
@@ -291,6 +293,21 @@ def auto_instruments(group, owner: str) -> list:
 async def apply(group, owner: str, result: dict, st: dict) -> None:
     """Keep the owner's Auto stocks in step with today's picks (paper only)."""
     picked = {p["symbol"]: p for p in result["picks"]}
+    today = dt.datetime.now(IST).date()
+    benched = {k: v for k, v in (st.get("benched") or {}).items() if v >= today.isoformat()}
+    for inst in auto_instruments(group, owner):                          # 0) 3 losing BUYs in a row since it was added: out, another pick takes its place
+        snap = group.snapshots.get(inst.id) or {}
+        if snap.get("position"):
+            continue
+        done = [t for t in snap.get("trades") or [] if t.get("live") and t.get("status") in ("WIN", "LOSS", "BREAKEVEN")]
+        done.sort(key=lambda t: str(t.get("exit_date") or ""))
+        if len(done) >= LOSS_STREAK and all(t["status"] == "LOSS" for t in done[-LOSS_STREAK:]):
+            group.remove(inst.id, owner=owner)
+            benched[inst.symbol] = (today + dt.timedelta(days=BENCH_DAYS)).isoformat()
+            _log(st, f"{inst.symbol} removed: its last {LOSS_STREAK} BUYs all hit the stop at a loss; not picked again until {benched[inst.symbol]}")
+    st["benched"] = benched
+    for sym in [x for x in picked if x in benched]:
+        picked.pop(sym)
     for inst in auto_instruments(group, owner):                          # 1) drop the ones no longer picked, only while flat
         if inst.symbol in picked:
             continue
