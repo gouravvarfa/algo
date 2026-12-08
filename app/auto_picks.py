@@ -409,8 +409,10 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         if not getattr(inst, "auto", False):                            # the owner already had this symbol by hand: leave theirs alone
             continue
         used += margin
-        _log(st, f"{sym} added (paper, Only BUY): point {p['point']}, close {p['close']}, {p['distance_pct']}% below, weekly RSI {p['weekly_rsi']}, "
-                 f"sector {', '.join(p['sectors'])}, margin ~₹{margin:,.0f}")
+        where = (f"BUY point {p['point']}, {p['distance_pct']}% below" if p.get("point") is not None else "its BUY signal already came, waits for the next")
+        bt = p.get("bt") or {}
+        _log(st, f"{sym} added (paper, Only BUY): close {p['close']}, {where}, weekly RSI {round(p['weekly_rsi'] or 0, 1)}, sector {', '.join(p['sectors'])}, "
+                 f"backtest {bt.get('trades')} trades PF {bt.get('pf')} DD {bt.get('max_dd_pct')}%, margin ~₹{margin:,.0f}")
 
 
 def owner_id() -> str | None:

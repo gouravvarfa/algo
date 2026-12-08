@@ -276,3 +276,18 @@ def test_strength_against_nifty_needs_3_and_6_months_ahead_and_a_rising_line():
     r = ap.rel_strength(fading, nifty)
     assert r["vs_nifty_6m"] > 0 and not r["rising"] and not r["ok"]                     # ahead over 6 months, but the lead is shrinking
     assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0, rs={"ok": False}))
+
+
+def test_a_sector_with_only_three_outperform_years_since_2017_still_has_leaders():
+    from app import sector_rotation as sr
+    secs = {"psu": ["P1", "P2", "P3"], "rest": ["R1", "R2", "R3"]}
+    years = {s: {} for v in secs.values() for s in v}
+    for y in range(2017, 2026):
+        win = y in (2021, 2022, 2025)                                                  # psu beat the market only 3 times (PSU Bank, 8 Dec 2026)
+        for s in secs["psu"]:
+            years[s][str(y)] = (40.0 if win else -20.0) + (5 if s == "P1" else 0)
+        for s in secs["rest"]:
+            years[s][str(y)] = 10.0
+    recent = {s: {"last": "2026-12-07", "m1": 1, "m3": 5, "m6": 5, "liq": 5e7} for s in years}
+    psu = next(x for x in sr.rotation(secs, years, recent, 2026)["sectors"] if x["key"] == "psu")
+    assert psu["outperform_years"] == [2021, 2022, 2025] and psu["consistent"][0]["symbol"] == "P1" and psu["consistent"][0]["years"] == 3

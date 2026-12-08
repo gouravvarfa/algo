@@ -32,6 +32,7 @@ FIRST_YEAR = 2017                   # Sahi keeps 10 years of daily candles (chec
 MIN_DAYS_YEAR = 150
 MIN_STOCKS = 3
 MIN_YEARS = 4
+MIN_YEARS_FLOOR = 2
 LIQ_RUPEES = 2e7
 FRESH_DAYS = 10
 TOP_N = 15
@@ -100,13 +101,15 @@ def rotation(secs: dict[str, list[str]], years: dict[str, dict[str, float]], rec
         now = {k: (round(v, 1) if v is not None else None) for k, v in now.items()}
         sec_year = {y: _median([years.get(s, {}).get(y) for s in mem]) for y in yrs}
         outp = [y for y in yrs if sec_year[y] is not None and market[y] is not None and sec_year[y] > market[y]]
+        # the scanner needs 4 outperform years out of 2010+; with 2017+ (Sahi keeps 10 years) a sector may have fewer: then all of them, at least 2
+        need = max(MIN_YEARS_FLOOR, min(MIN_YEARS, len(outp)))
         cons = []
         for s in mem:
             r = recent.get(s) or {}
             if s not in fresh or (r.get("liq") or 0) < LIQ_RUPEES:
                 continue
             ex = [years[s][y] - sec_year[y] for y in outp if y in years.get(s, {})]
-            if len(ex) < MIN_YEARS:
+            if len(ex) < need:
                 continue
             hits = sum(1 for x in ex if x > 0)
             cons.append({"symbol": s, "hits": hits, "years": len(ex), "hit_rate": round(hits / len(ex) * 100), "avg_excess": round(sum(ex) / len(ex), 1)})
