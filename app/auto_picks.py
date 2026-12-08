@@ -112,9 +112,12 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
+SCAN_V = 3                          # raise when the scan's rules change: the evening job then runs once more the same day
+NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
+
+
 def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
     """The scanner's BUY setup on finished daily candles (df: the stock's daily OHLC, oldest first, no unfinished today)."""
-    from app.paper_trading.engine import breakeven_pct_for
     from app.strategy.top_bottom.backtest import run_top_bottom_backtest
     from app.strategy.top_bottom.swing_detection import detect_confirmed_swings
     if len(df) < 30:
@@ -123,8 +126,9 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
     s = df.iloc[-SETUP_BARS:]
     dates = [t.to_pydatetime() for t in s.index]
     closes = [float(x) for x in s["close"]]
-    _sig, trades = run_top_bottom_backtest(symbol, symbol, "", "STOCK", 1, dates, closes, [float(x) for x in s["open"]], None,
-                                           [float(x) for x in s["high"]], [float(x) for x in s["low"]], breakeven_pct_for(symbol))
+    # the scanner's state (top_bottom_state): closes only, always reversing, no breakeven, so a trailing-stop move never resets the
+    # session count and the BUY point is the SELL's trailing stop (the scanner, 8 Dec 2026: "only a reversal resets it")
+    _sig, trades = run_top_bottom_backtest(symbol, symbol, "", "STOCK", 1, dates, closes, closes, None, None, None, NO_BREAKEVEN)
     swings = detect_confirmed_swings(dates, closes, 1, 1)
     tops = [w for w in swings if w.kind == "TOP"]
     bottoms = [w for w in swings if w.kind == "BOTTOM"]
@@ -289,10 +293,30 @@ async def _daily(provider, token_of, name: str, days: int, now: dt.datetime) -> 
     if m is None:
         raise LookupError(f"{name}: not found")
     df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, now - dt.timedelta(days=days), now)
+    if len(df):
+        df = df[df.index.dayofweek < 5]          # a weekend special session (muhurat, Sun 8 Nov 2026 in Sahi's data) is not a session: it shifted every count
     return drop_incomplete_trailing_daily_bar(df, now) if len(df) else df
 
 
 BEST_N = 5
+ROTATION_URL = "https://a-group-scanner.vercel.app/eod/rotation.json"
+
+
+async def scanner_rotation(now: dt.datetime) -> dict | None:
+    """The scanner's rotation.json when it is fresh (steady leaders judged from 2010, 4+ outperform years; the scanner, 8 Dec 2026: 'steady leaders
+    must match the scanner'); None when it cannot be read or is older than the last trading day, then the algo computes its own (2017+), so a
+    PC or Render that is off never stops the list (owner: 'laptop wala system nhi chahiye')."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            r = await cl.get(ROTATION_URL)
+            r.raise_for_status()
+            rot = r.json()
+        if not isinstance(rot.get("sectors"), list) or str(rot.get("as_of") or "") < _last_trading_day(now).isoformat():
+            return None
+        return rot
+    except Exception:
+        return None
 BG_PACE = 1.0                       # seconds between two candle requests of the evening run: slow on purpose, the live app keeps the bandwidth
 
 
@@ -487,7 +511,11 @@ async def run_once(group, force: bool = False) -> dict:
             _log(st, f"Best stocks: reading {st.get('rotation_stocks', 'about 660')} stocks in the background on "
                      f"{'Sahi' if eng is group.sahi else 'Angel One'} (slow on purpose, the app is not loaded)")
             save_state(st)
-            rot = await sector_rotation.build(eng.provider, now, pace=BG_PACE)
+            rot = await scanner_rotation(now)
+            if rot is not None:
+                _log(st, f"steady leaders from the scanner's rotation.json ({rot.get('as_of')}, from 2010)")
+            else:                                                       # the scanner's file is old or not there: our own (from 2017), no laptop needed
+                rot = await sector_rotation.build(eng.provider, now, pace=BG_PACE)
             st["rotation_stocks"] = rot.get("read")
             st["rotation"] = {"as_of": rot["as_of"], "sectors": [{"key": x["key"], "now": x["now"], "consistent": x["consistent"][:BEST_N]}
                                                                for x in rot["sectors"]]}
@@ -505,6 +533,7 @@ async def run_once(group, force: bool = False) -> dict:
         if st.get("enabled", True):
             await apply(group, owner, result, st)
         st["last_day"] = dt.datetime.now(IST).date().isoformat()
+        st["scan_v"] = SCAN_V
         save_state(st)
         return st
 
@@ -515,7 +544,7 @@ async def loop(group) -> None:
         try:
             now = dt.datetime.now(IST)
             st = load_state()
-            due = st.get("last_day") != now.date().isoformat() or "best" not in st     # also once when a newer scan's fields are missing (the PDF)
+            due = st.get("last_day") != now.date().isoformat() or st.get("scan_v") != SCAN_V   # also once after a deploy that changed the scan
             if now.weekday() < 5 and now.time() >= RUN_AFTER and due and _trading_day(now.date()):
                 await run_once(group)
         except Exception:

@@ -96,7 +96,7 @@ def verdict(r: dict) -> tuple[str, str]:
 
 
 def _table(rows: list[dict]):
-    head = ["STOCK", "CLOSE", "BUY POINT", "DISTANCE", "WEEKLY RSI", "KYA BAAKI HAI", "ALGO JAANCH"]
+    head = ["STOCK", "CLOSE", "BUY POINT", "DIST.", "W-RSI", "KYA BAAKI HAI", "ALGO JAANCH"]
     data = [[Paragraph(h, _st("th", 7, UISB, MUTED)) for h in head]]
     fills = []
     for i, r in enumerate(rows, start=1):
@@ -122,7 +122,7 @@ def _table(rows: list[dict]):
             fills.append(("BACKGROUND", (0, i), (-1, i), AMBERBG))
         if kind == "ready":
             fills.append(("BACKGROUND", (0, i), (-1, i), GREENBG))
-    t = Table(data, colWidths=[31 * mm, 19 * mm, 19 * mm, 15 * mm, 14 * mm, 52 * mm, 30 * mm], repeatRows=1)
+    t = Table(data, colWidths=[31 * mm, 22 * mm, 21 * mm, 13 * mm, 12 * mm, 51 * mm, 30 * mm], repeatRows=1)
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 1), (-1, -1), 0.5, LINE), ("LINEBELOW", (0, 0), (-1, 0), 1.2, INK),
                            ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5), ("LEFTPADDING", (0, 0), (-1, -1), 4),
                            ("RIGHTPADDING", (0, 0), (-1, -1), 4)] + fills))
@@ -207,7 +207,7 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
                                       "4 saal ka Only-BUY backtest (close ke daam par).", SMALL), Spacer(1, 6)]
 
     # ---- sectors -------------------------------------------------------------------------------------------------------------
-    story += [PageBreak(), _eyebrow("Sectors"), Paragraph("Sector by sector", _st("h1c", 22, UISB, INK, 27)),
+    story += [Spacer(1, 10), _eyebrow("Sectors"), Paragraph("Sector by sector", _st("h1c", 22, UISB, INK, 27)),
               Paragraph("Har sector ke top 5 steady leaders, leading sector pehle. Stock ke naam par click: chart.", SUB), Spacer(1, 8)]
     for n, s in enumerate(best):
         now_, rsi = s.get("now") or {}, sec_rsi.get(s["key"]) or {}
