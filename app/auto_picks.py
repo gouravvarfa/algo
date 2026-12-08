@@ -124,6 +124,8 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
     tops = [w for w in swings if w.kind == "TOP"]
     bottoms = [w for w in swings if w.kind == "BOTTOM"]
     last = trades[-1] if trades else None
+    if last is not None and _is_open(last):
+        last.exit_date = None                                            # the engine closes an open trade at the last bar as END_OF_BACKTEST: it is open
     close, n = closes[-1], len(closes)
     if last is not None and last.exit_date is None and last.direction == "BUY":
         return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat())
@@ -135,10 +137,13 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
             entry_idx = max(i for i, d in enumerate(dates) if d <= last.entry_date)
         days, state = n - 1 - entry_idx, "SELL"
     else:                                                                # flat: the latest confirmed Top
+        exit_idx = -1 if last is None else max(i for i, d in enumerate(dates) if d <= last.exit_date)
+        if last is not None and str(last.exit_reason or "").startswith("BREAKEVEN"):
+            tops = [w for w in tops if w.confirmed_index > exit_idx]     # after a breakeven exit only a Top confirmed AFTER it opens a BUY (block_after)
         if not tops:
             return None
         point, state = float(tops[-1].price), "FLAT"
-        days = n - 1 if last is None else n - 1 - max(i for i, d in enumerate(dates) if d <= (last.exit_date or dates[0]))
+        days = n - 1 - max(exit_idx, 0)
     stop = float(bottoms[-1].price) if bottoms else None
     dist = (point - close) / point * 100 if point else None
     r = lambda x: None if x is None else round(x, 2)
@@ -148,19 +153,24 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
 LOSS_STREAK = 3                     # owner, 8 Dec 2026: 'lagatar 3 bar hit hojata hai stop loss ... toh fir dusra stock aajaye automatically'
 BENCH_DAYS = 60                     # a stock taken out that way is not picked again for this long
 BT_MIN_TRADES = 4
-BT_MIN_PF = 1.2
+BT_MIN_PF = 1.3
+BT_MAX_DD = 25.0                    # % (summed trade %): a stock whose Only-BUY run fell deeper than this is not added
 
 
 def backtest(symbol: str, df: pd.DataFrame) -> dict:
-    """The same Top-Bottom engine, 'Only BUY', on all the daily history read (~4 years): closed BUY trades, win %, total % (sum of trade %),
-    profit factor, worst drawdown of the summed %. Passes with >= BT_MIN_TRADES trades, a positive total and profit factor >= BT_MIN_PF."""
+    """The same Top-Bottom engine, 'Only BUY', on all the daily history read (~4 years): closed BUY trades valued at CLOSES (conservative), win %,
+    total % (sum of trade %), profit factor, worst drawdown of the summed %. Passes with >= BT_MIN_TRADES trades, a positive total, profit factor
+    >= BT_MIN_PF and a drawdown no deeper than BT_MAX_DD."""
     from app.paper_trading.engine import breakeven_pct_for, only_buy
     from app.strategy.top_bottom.backtest import run_top_bottom_backtest
     _sig, trades = run_top_bottom_backtest(symbol, symbol, "", "STOCK", 1, [t.to_pydatetime() for t in df.index], [float(x) for x in df["close"]],
                                            [float(x) for x in df["open"]], None, [float(x) for x in df["high"]], [float(x) for x in df["low"]],
                                            breakeven_pct_for(symbol))
-    done = [t for t in only_buy(trades) if t.exit_date is not None and t.pnl_pct is not None]
-    pcts = [float(t.pnl_pct) for t in done]
+    closes = df["close"]
+    at = lambda d: float(closes.loc[closes.index <= d].iloc[-1])
+    # Conservative fills: the CLOSE of the entry day and of the exit day, not the level. The engine fills at the level (a resting stop), which a
+    # gap or a fast day does not give; a stock must still pass when every fill is a close.
+    pcts = [(at(t.exit_date) - at(t.entry_date)) / at(t.entry_date) * 100 for t in only_buy(trades) if not _is_open(t)]
     gain, loss = sum(x for x in pcts if x > 0), -sum(x for x in pcts if x < 0)
     eq = peak = dd = 0.0
     for x in pcts:
@@ -169,9 +179,13 @@ def backtest(symbol: str, df: pd.DataFrame) -> dict:
         dd = max(dd, peak - eq)
     pf = round(gain / loss, 2) if loss > 0 else (99.0 if gain > 0 else 0.0)
     total = round(sum(pcts), 1)
-    ok = len(pcts) >= BT_MIN_TRADES and total > 0 and pf >= BT_MIN_PF
+    ok = len(pcts) >= BT_MIN_TRADES and total > 0 and pf >= BT_MIN_PF and dd <= BT_MAX_DD
     return {"trades": len(pcts), "wins": sum(1 for x in pcts if x > 0), "win_pct": round(100 * sum(1 for x in pcts if x > 0) / len(pcts)) if pcts else 0,
-            "total_pct": total, "pf": pf, "max_dd_pct": round(dd, 1), "from": df.index[0].date().isoformat() if len(df) else None, "ok": ok}
+            "total_pct": total, "pf": pf, "max_dd_pct": round(dd, 1), "fills": "closes", "from": df.index[0].date().isoformat() if len(df) else None, "ok": ok}
+
+
+def _is_open(t) -> bool:
+    return t.exit_date is None or str(getattr(t, "exit_reason", "") or "") == "END_OF_BACKTEST"
 
 
 def qualifies(st: Setup) -> bool:

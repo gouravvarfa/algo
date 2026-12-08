@@ -46,11 +46,14 @@ def test_the_buy_setup_is_the_sells_trailing_stop_and_a_pick_needs_near_fresh_an
 
 
 def test_buy_setup_on_real_shaped_closes():
-    # up, a Top at 120, down into a SELL, then back up close under the SELL's stop
-    closes = [80 + i * 2 for i in range(10)] + [100, 105, 110, 115, 120, 118, 112, 106, 100, 95, 90, 92, 88, 86, 84, 87, 85, 83, 86, 89, 92, 95, 97]
-    st = ap.buy_setup("TEST", frame([float(x) for x in closes]))
-    assert st is not None and st.state in ("SELL", "FLAT") and st.point is not None and st.close == 97.0
-    assert st.distance_pct == round((st.point - 97.0) / st.point * 100, 2)
+    # a rise, a fall into a SELL, a bounce that stays under the SELL's stop: SELL, BUY point above the close
+    up = [80 + i * 2 for i in range(10)] + [100, 105, 110, 115, 120, 118, 112, 106, 100, 95, 90, 92, 88, 86, 84, 87, 85, 83, 86, 84]
+    st = ap.buy_setup("TEST", frame([float(x) for x in up]))
+    assert st is not None and st.state == "SELL" and st.point is not None and st.point > st.close == 84.0 and st.days > 0
+    assert st.distance_pct == round((st.point - 84.0) / st.point * 100, 2)
+    # the last close goes through the point: the engine's END_OF_BACKTEST trade is an OPEN BUY, never a flat setup
+    st2 = ap.buy_setup("TEST", frame([float(x) for x in up + [st.point + 5]]))
+    assert st2.state == "BUY" and st2.point is None and not ap.qualifies(st2)
 
 
 class FakeGroup:
@@ -181,20 +184,28 @@ def test_year_returns_need_150_days_and_skip_the_current_year():
 
 
 def test_a_stocks_own_only_buy_backtest_decides_if_it_may_be_added(monkeypatch):
+    """Valued at the CLOSES of the entry and exit days (conservative), SELL trades not counted, an open trade not counted."""
     from app.strategy.top_bottom import backtest as bt_mod
-    T = lambda d, e, x: SimpleNamespace(direction=d, exit_date=dt.datetime(2026, 1, 1), pnl_pct=(x - e) / e * 100 * (1 if d == "BUY" else -1))
+    closes = [100.0] * 60
+    df = frame(closes)
+    day = lambda i: df.index[i].to_pydatetime()
+    T = lambda d, i, j, why="STOP": SimpleNamespace(direction=d, entry_date=day(i), exit_date=day(j), exit_reason=why)
     trades = []
     monkeypatch.setattr(bt_mod, "run_top_bottom_backtest", lambda *a, **k: ([], trades))
-    df = frame([100.0] * 40)
-    trades[:] = [T("BUY", 100, 110), T("SELL", 110, 100), T("BUY", 100, 97), T("BUY", 100, 108), T("BUY", 100, 99)]
-    r = ap.backtest("X", df)                     # SELL trades are not counted: Only BUY
-    assert (r["trades"], r["wins"], r["total_pct"], r["pf"], r["max_dd_pct"]) == (4, 2, 14.0, 4.5, 3.0) and r["ok"]
-    trades[:] = [T("BUY", 100, 110), T("BUY", 100, 108)]
-    assert not ap.backtest("X", df)["ok"]        # too few trades
-    trades[:] = [T("BUY", 100, 101), T("BUY", 100, 98), T("BUY", 100, 101), T("BUY", 100, 98)]
-    assert not ap.backtest("X", df)["ok"]        # lost money overall
-    trades[:] = [T("BUY", 100, 101.1), T("BUY", 100, 99), T("BUY", 100, 101.1), T("BUY", 100, 99)]
-    assert not ap.backtest("X", df)["ok"]        # a small profit, but profit factor 1.1 is under 1.2
+
+    def run(pairs):
+        for k, v in pairs.items():
+            closes[k] = v
+        return ap.backtest("X", frame(closes))
+    trades[:] = [T("BUY", 1, 2), T("SELL", 3, 4), T("BUY", 5, 6), T("BUY", 7, 8), T("BUY", 9, 10), T("BUY", 11, 59, "END_OF_BACKTEST")]
+    r = run({2: 110, 6: 97, 8: 108, 10: 99, 59: 50})
+    assert (r["trades"], r["wins"], r["total_pct"], r["pf"], r["max_dd_pct"]) == (4, 2, 14.0, 4.5, 3.0) and r["ok"] and r["fills"] == "closes"
+    trades[:] = [T("BUY", 1, 2), T("BUY", 7, 8)]
+    assert not ap.backtest("X", frame(closes))["ok"]                       # too few trades
+    trades[:] = [T("BUY", 1, 2), T("BUY", 5, 6), T("BUY", 7, 8), T("BUY", 9, 10)]
+    assert not run({2: 101, 6: 98, 8: 101, 10: 98})["ok"]                 # lost money overall
+    assert not run({2: 101.2, 6: 99, 8: 101.2, 10: 99})["ok"]             # profit factor 1.2 is under 1.3
+    assert not run({2: 160, 6: 70, 8: 101, 10: 100})["ok"]                # a 30 % drawdown is deeper than 25 %
 
 
 def test_three_losing_buys_in_a_row_take_a_stock_out_and_another_pick_comes_in(monkeypatch):
@@ -218,3 +229,17 @@ def test_three_losing_buys_in_a_row_take_a_stock_out_and_another_pick_comes_in(m
     g.added.clear()
     asyncio.run(ap.apply(g, "o", {"picks": [pick("BAD")]}, st))
     assert g.added == []                                                                   # benched: not picked again for 60 days
+
+
+def test_after_a_breakeven_exit_only_a_newer_top_is_a_buy_point(monkeypatch):
+    from app.strategy.top_bottom import backtest as bt_mod, swing_detection as sd
+    df = frame([100.0] * 40)
+    d = lambda i: df.index[i].to_pydatetime()
+    tr = [SimpleNamespace(direction="SELL", entry_date=d(20), exit_date=d(30), exit_reason="BREAKEVEN_EXIT_AFTER_2_PERCENT_PROFIT", active_stop=110.0)]
+    monkeypatch.setattr(bt_mod, "run_top_bottom_backtest", lambda *a, **k: ([], tr))
+    tops = [SimpleNamespace(kind="TOP", price=110.0, confirmed_index=15)]
+    monkeypatch.setattr(sd, "detect_confirmed_swings", lambda *a, **k: tops)
+    assert ap.buy_setup("X", df) is None                                       # the only Top is from before the exit: no BUY point
+    tops.append(SimpleNamespace(kind="TOP", price=104.0, confirmed_index=35))
+    st = ap.buy_setup("X", df)
+    assert st.state == "FLAT" and st.point == 104.0 and st.days == 9
