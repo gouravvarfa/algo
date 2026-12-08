@@ -112,7 +112,7 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
-SCAN_V = 3                          # raise when the scan's rules change: the evening job then runs once more the same day
+SCAN_V = 4                          # raise when the scan's rules change: the evening job then runs once more the same day
 NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
 
 
@@ -300,19 +300,21 @@ async def _daily(provider, token_of, name: str, days: int, now: dt.datetime) -> 
 
 BEST_N = 5
 ROTATION_URL = "https://a-group-scanner.vercel.app/eod/rotation.json"
+ROTATION_MAX_AGE_DAYS = 7           # the scanner writes it on the owner's PC at ~18:45: a few days old is still the same leaders
 
 
 async def scanner_rotation(now: dt.datetime) -> dict | None:
     """The scanner's rotation.json when it is fresh (steady leaders judged from 2010, 4+ outperform years; the scanner, 8 Dec 2026: 'steady leaders
     must match the scanner'); None when it cannot be read or is older than the last trading day, then the algo computes its own (2017+), so a
-    PC or Render that is off never stops the list (owner: 'laptop wala system nhi chahiye')."""
+    PC or Render that is off for over a week never stops the list (owner: 'laptop wala system nhi chahiye')."""
     import httpx
     try:
         async with httpx.AsyncClient(timeout=20) as cl:
             r = await cl.get(ROTATION_URL)
             r.raise_for_status()
             rot = r.json()
-        if not isinstance(rot.get("sectors"), list) or str(rot.get("as_of") or "") < _last_trading_day(now).isoformat():
+        oldest = (_last_trading_day(now) - dt.timedelta(days=ROTATION_MAX_AGE_DAYS)).isoformat()
+        if not isinstance(rot.get("sectors"), list) or str(rot.get("as_of") or "") < oldest:   # yearly leaders barely move day to day
             return None
         return rot
     except Exception:
