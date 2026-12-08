@@ -34,14 +34,12 @@ def test_a_sector_is_strong_only_when_daily_weekly_and_monthly_rsi_are_all_above
     assert ap.sector_verdict(frame([100.0] * 10))["verdict"] == "N/A"
 
 
-def test_the_buy_setup_is_the_sells_trailing_stop_and_a_pick_needs_near_fresh_and_rsi():
-    st = S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0)
-    assert ap.qualifies(st)
-    assert not ap.qualifies(S("X", "SELL", 100.0, 96.0, 4.0, 6, 65.0))      # beyond 3 %
-    assert not ap.qualifies(S("X", "SELL", 100.0, 101.0, -1.0, 6, 65.0))    # already through: the engine takes it, not a NEAR pick
-    assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 4, 65.0))      # not fresh
+def test_a_best_stock_is_added_signal_or_not_when_its_backtest_passes_and_rsi_is_above_60():
+    assert ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0)) and ap.near(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0))
+    assert ap.qualifies(S("X", "SELL", 100.0, 90.0, 10.0, 6, 65.0)) and not ap.near(S("X", "SELL", 100.0, 90.0, 10.0, 6, 65.0))   # far: added, not near
+    assert ap.qualifies(S("X", "BUY", None, 98.0, None, 0, 70.0))            # signal already came (DIVISLAB, 8 Dec): added, the engine takes the NEXT BUY
+    assert not ap.near(S("X", "SELL", 100.0, 98.0, 2.0, 4, 65.0))           # not fresh
     assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 60.0))      # RSI must be ABOVE 60
-    assert not ap.qualifies(S("X", "BUY", None, 98.0, None, 0, 70.0))
     assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0, bt={"ok": False}))   # its own backtest failed: never added
 
 
@@ -148,10 +146,9 @@ def test_scan_takes_the_leading_sector_when_it_has_a_setup_else_the_strong_secto
     async def nosleep(_):
         return None
     r = asyncio.run(ap.scan(P(), now=dt.datetime(2026, 12, 8, 19), sleep=nosleep, rotation=rot))
-    assert r["leading"] == "psu_bank" and [p["symbol"] for p in r["picks"]] == ["CIPLA"] and r["picks"][0]["tier"] == "strong"
-    good["PNB"] = True
-    r = asyncio.run(ap.scan(P(), now=dt.datetime(2026, 12, 8, 19), sleep=nosleep, rotation=rot))
-    assert [p["symbol"] for p in r["picks"]] == ["PNB"] and r["picks"][0]["tier"] == "leading"      # leading sector wins: strong ones not added
+    assert r["leading"] == "psu_bank" and [p["symbol"] for p in r["picks"]] == ["SBIN", "PNB", "CIPLA"]     # leading sector first, then strong
+    assert [p["tier"] for p in r["picks"]] == ["leading", "leading", "strong"] and [p["near"] for p in r["picks"]] == [False, False, True]
+
 
 
 def test_rotation_leading_sector_and_steady_leaders_like_the_scanner():
@@ -243,3 +240,24 @@ def test_after_a_breakeven_exit_only_a_newer_top_is_a_buy_point(monkeypatch):
     tops.append(SimpleNamespace(kind="TOP", price=104.0, confirmed_index=35))
     st = ap.buy_setup("X", df)
     assert st.state == "FLAT" and st.point == 104.0 and st.days == 9
+
+
+def test_a_better_ranked_new_pick_replaces_the_worst_flat_one_when_the_margin_is_full(monkeypatch):
+    g = FakeGroup()
+    for sym, pos in (("LOW", None), ("HELD", {"direction": "BUY"})):
+        g.instruments[f"i-{sym}"] = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner="o", auto=True, quantity=100)
+        g.snapshots[f"i-{sym}"] = {"position": pos, "ltp": 50000.0}                     # 10 lakh margin each: the 20 lakh cap is full
+
+    async def contracts(sym):
+        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
+    from app.providers import angelone_scrip_master
+    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
+    pick = lambda s, c=50000.0: {"symbol": s, "point": c * 1.02, "close": c, "stop": c * 1.02 - 5, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["it"]}
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", {"picks": [pick("TOP"), pick("HELD"), pick("LOW")]}, st))
+    assert g.removed == ["LOW"] and g.added == ["TOP"] and "i-HELD" in g.instruments          # the open BUY is never replaced
+    assert any("LOW replaced by TOP" in e["msg"] for e in st["log"])
+    g.removed.clear(); g.added.clear()
+    g.snapshots["i-TOP"] = {"position": None, "ltp": 50000.0}
+    asyncio.run(ap.apply(g, "o", {"picks": [pick("TOP"), pick("HELD"), pick("NEW")]}, st))
+    assert g.removed == [] and g.added == []                                                # NEW ranks lower than every flat one: no swap

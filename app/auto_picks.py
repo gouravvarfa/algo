@@ -5,8 +5,8 @@ backend/strategies/top_bottom/setup.py, ported here) and keeps the owner's 'Auto
 
   * candidates = the 'Best' stocks (owner via the scanner, 8 Dec 2026: 'pick kare bus'): the LEADING sector's top-5 steady leaders from the
               sector rotation, computed on this server (app/sector_rotation.py, no laptop, no Render); when none of them has a setup, each STRONG sector's top 5 (strongest 3-month sector first). F&O only.
-  * a pick  = a candidate whose Top-Bottom system is in a SELL (or flat) for >= 5 sessions, last finished close 0-3 % BELOW its BUY point
-              (the SELL's trailing stop / the latest confirmed Top), weekly RSI(14) > 60. BUY side only. On the list BEFORE the signal.
+  * a pick  = a candidate with weekly RSI(14) > 60 whose own Only-BUY backtest passes, whether its signal has come or not: the engine takes its
+              NEXT BUY. BUY side only. 'near' marks the ones 0-3 % under the BUY point after 5+ sessions on the SELL side.
   * sector  = STRONG when its index has daily, weekly and monthly RSI(14) all > 60 (weekly / monthly include the current period).
   * a new pick is added as a 1D stock future, 1 lot, 'Only BUY', PAPER ONLY (Instrument.auto: the real executor never hears of it), while the
     estimated margin of all Auto stocks stays within MARGIN_CAP (owner: 'meri 50 lakh ki capital hai' / '30 lakh unused rahegi' -> 20 lakh) and
@@ -128,7 +128,7 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
         last.exit_date = None                                            # the engine closes an open trade at the last bar as END_OF_BACKTEST: it is open
     close, n = closes[-1], len(closes)
     if last is not None and last.exit_date is None and last.direction == "BUY":
-        return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat())
+        return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat(), bt=backtest(symbol, df))
     if last is not None and last.exit_date is None:                      # in a SELL: the BUY point is its trailing stop
         point = float(last.active_stop)
         try:
@@ -188,10 +188,15 @@ def _is_open(t) -> bool:
     return t.exit_date is None or str(getattr(t, "exit_reason", "") or "") == "END_OF_BACKTEST"
 
 
+def near(st: Setup) -> bool:
+    """The scanner's BUY setup: in a SELL / flat for FRESH_SESSIONS+, the close 0-BAND_PCT % under the BUY point (shown, and added first)."""
+    return (st.state in ("SELL", "FLAT") and st.distance_pct is not None and 0 <= st.distance_pct <= BAND_PCT and st.days >= FRESH_SESSIONS)
+
+
 def qualifies(st: Setup) -> bool:
-    return (st.bt is not None and st.bt.get("ok")
-            and st.state in ("SELL", "FLAT") and st.distance_pct is not None and 0 <= st.distance_pct <= BAND_PCT
-            and st.days >= FRESH_SESSIONS and st.weekly_rsi is not None and st.weekly_rsi > RSI_BUY)
+    """A Best stock is added whether or not its signal has come (owner, 8 Dec 2026: 'unhe bhi daldo signal aye ya na aye jab signal ayega tab
+    automatically trigger hojayega'): its own backtest passes and its weekly RSI is above 60. The engine takes the next BUY."""
+    return st.bt is not None and bool(st.bt.get("ok")) and st.weekly_rsi is not None and st.weekly_rsi > RSI_BUY
 
 
 # ---------------------------------------------------------------------------------------------------------------- universe
@@ -288,13 +293,9 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
                 continue
             cand.append(d | {"sectors": [key]})
             if sym not in seen and qualifies(Setup(**d)):
-                got.append(d | {"sectors": [key], "tier": "leading" if i == 0 else "strong"})
+                got.append(d | {"sectors": [key], "tier": "leading" if i == 0 else "strong", "near": near(Setup(**d))})
                 seen.add(sym)
-        if i == 0 and got:                                              # the leading sector has a BUY setup: that is the list
-            picks = got
-            break
-        if i > 0:
-            picks += got
+        picks += got                                                    # the leading sector's Best first, then each strong sector's (by 3-month strength)
     return {"ran_at": now.isoformat(timespec="minutes"), "sectors": sectors, "strong": sorted(strong), "leading": leading,
             "universe": len(setups), "picks": picks, "near": [c for c in cand if c["distance_pct"] is not None and 0 <= c["distance_pct"] <= 5],
             "rotation_as_of": (rotation or {}).get("as_of"), "failed": failed}
@@ -349,6 +350,17 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
             continue
         margin = p["close"] * lot * MARGIN_RATE
         risk = (p["point"] - p["stop"]) * lot if p.get("stop") is not None and p["point"] > p["stop"] else None
+        rank = list(picked).index(sym)
+        while used + margin > MARGIN_CAP:                                # full: a better-ranked new pick replaces the worst-ranked FLAT Auto stock
+            flat = [i for i in auto_instruments(group, owner) if not (group.snapshots.get(i.id) or {}).get("position")
+                    and i.symbol in picked and list(picked).index(i.symbol) > rank]
+            if not flat:
+                break
+            worst = max(flat, key=lambda i: list(picked).index(i.symbol))
+            snap = group.snapshots.get(worst.id) or {}
+            used -= float(snap.get("ltp") or 0) * (worst.quantity or 0) * MARGIN_RATE
+            group.remove(worst.id, owner=owner)
+            _log(st, f"{worst.symbol} replaced by {sym}: no trigger yet and {sym} ranks higher in today's Best list")
         if used + margin > MARGIN_CAP:
             _log(st, f"{sym} skipped: margin ~₹{margin:,.0f} would pass the ₹{MARGIN_CAP:,.0f} cap (used ~₹{used:,.0f})")
             continue

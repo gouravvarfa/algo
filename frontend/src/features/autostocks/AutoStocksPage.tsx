@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { get, put } from '../../lib/api'
 
 interface Sector { key: string; index: string; d?: number | null; w?: number | null; m?: number | null; verdict: string }
-interface Pick { symbol: string; state: string; point: number; close: number; distance_pct: number; days: number; weekly_rsi: number; stop: number | null; as_of: string; sectors: string[]; tier?: string
+interface Pick { symbol: string; state: string; point: number; close: number; distance_pct: number; days: number; weekly_rsi: number; stop: number | null; as_of: string; sectors: string[]; tier?: string; near?: boolean
   bt?: { trades: number; wins: number; win_pct: number; total_pct: number; pf: number; max_dd_pct: number; from: string | null; ok: boolean } | null }
 interface Item { id: string; symbol: string; contract: string; lots: number; lot_size: number; added_at: string; ltp: number | null; margin: number
   position: { direction: string; entry_price: number; stop?: number } | null }
@@ -33,10 +33,10 @@ export default function AutoStocksPage() {
         <div className="row" style={{ alignItems: 'center', gap: 24, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
             <h2 style={{ margin: 0 }}>Auto Stocks · PAPER · Only BUY</h2>
-            <div className="sub">Every trading day after {d.caps.run_after} the server takes the Best stocks: the leading sector's top 5 steady leaders (scanner),
-              or, when none of them is ready, each strong sector's top 5. A stock is picked when it is {d.caps.band_pct}% or less below its Top-Bottom BUY point,
-              {d.caps.fresh}+ sessions on the SELL side, weekly RSI above {d.caps.rsi}, and its own Only-BUY backtest over ~4 years passes (4+ trades, profit, profit factor 1.2+). They are added here before the signal; the BUY is
-              taken only when a daily close goes above the point. A stock no longer picked is removed only while flat; an open BUY runs to its own stop.</div>
+            <div className="sub">Every trading day after {d.caps.run_after} the server takes the Best stocks: the leading sector's top 5 steady leaders, then each
+              strong sector's top 5. A Best stock with weekly RSI above {d.caps.rsi} whose own Only-BUY backtest passes (4+ trades, profit, profit factor 1.3+,
+              drawdown 25 % or less, valued at closes) is added whether or not its signal has come; the BUY is taken on its next daily close above the point.
+              A stock no longer picked is removed only while flat; 3 losing BUYs in a row take it out for 60 days.</div>
           </div>
           <div className="row" style={{ gap: 8 }}>
             <button className={d.enabled ? 'btn' : 'btn primary'} onClick={() => sw.mutate(!d.enabled)} disabled={sw.isPending}>{d.enabled ? 'Switch OFF' : 'Switch ON'}</button>
@@ -92,7 +92,7 @@ function PickTable({ rows }: { rows: Pick[] }) {
   return (
     <table className="table"><thead><tr><th>Stock</th><th>Sector</th><th>BUY point</th><th>Close</th><th>Below point</th><th>Weekly RSI</th><th>Sessions on SELL</th><th>First stop</th><th>Backtest (Only BUY)</th></tr></thead>
       <tbody>{rows.map((p) => (
-        <tr key={p.symbol}><td><b>{p.symbol}</b></td><td>{p.sectors.join(', ')}{p.tier ? ` · ${p.tier}` : ''}</td><td>{p.point}</td><td>{p.close}</td><td>{p.distance_pct}%</td>
+        <tr key={p.symbol}><td><b>{p.symbol}</b>{p.near ? ' · near' : ''}</td><td>{p.sectors.join(', ')}{p.tier ? ` · ${p.tier}` : ''}</td><td>{p.point}</td><td>{p.close}</td><td>{p.distance_pct}%</td>
           <td>{p.weekly_rsi}</td><td>{p.days}</td><td>{p.stop ?? '–'}</td>
           <td style={{ color: p.bt ? (p.bt.ok ? 'var(--success)' : 'var(--danger)') : undefined }}>{p.bt ? `${p.bt.ok ? 'PASS' : 'FAIL'} · ${p.bt.trades} trades · win ${p.bt.win_pct}% · ${p.bt.total_pct}% · PF ${p.bt.pf} · DD ${p.bt.max_dd_pct}%` : '–'}</td></tr>))}</tbody></table>
   )
