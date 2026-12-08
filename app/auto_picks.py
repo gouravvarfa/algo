@@ -369,7 +369,8 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
         for c in rows:
             d = setups.get(c["symbol"]) or {}
             out.append({**{k: c.get(k) for k in ("symbol", "hits", "years", "avg_excess")}, "fno": c["symbol"] in fo, "dup": c["symbol"] in seen_best,
-                        **{k: d.get(k) for k in ("state", "point", "close", "distance_pct", "days", "weekly_rsi", "entry", "since", "as_of")}})
+                        **{k: d.get(k) for k in ("state", "point", "close", "distance_pct", "days", "weekly_rsi", "entry", "since", "as_of")},
+                        "rs": d.get("rs"), "bt": {k: (d.get("bt") or {}).get(k) for k in ("ok", "trades", "pf", "max_dd_pct")} if d.get("bt") else None})
             seen_best.add(c["symbol"])
         best.append({"key": key, "now": secs_by_key[key].get("now"), "rows": out})
     return {"ran_at": now.isoformat(timespec="minutes"), "sectors": sectors, "strong": sorted(strong), "leading": leading, "best": best,
@@ -514,7 +515,8 @@ async def loop(group) -> None:
         try:
             now = dt.datetime.now(IST)
             st = load_state()
-            if now.weekday() < 5 and now.time() >= RUN_AFTER and st.get("last_day") != now.date().isoformat() and _trading_day(now.date()):
+            due = st.get("last_day") != now.date().isoformat() or "best" not in st     # also once when a newer scan's fields are missing (the PDF)
+            if now.weekday() < 5 and now.time() >= RUN_AFTER and due and _trading_day(now.date()):
                 await run_once(group)
         except Exception:
             log.exception("auto picks run failed")
