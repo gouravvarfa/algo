@@ -316,3 +316,15 @@ def dev_auto_stocks(_=Depends(require("system.read"))):
             "leading": st.get("leading"), "strong": st.get("strong", []), "sectors": st.get("sectors", []),
             "rotation": (st.get("rotation") or {}).get("sectors", []), "picks": st.get("picks", []), "failed": st.get("failed", []),
             "items": items, "log": st.get("log", [])[:100]}
+
+
+@router.post("/api/dev/auto-stocks/run")
+async def dev_auto_stocks_run(actor=Depends(require("system.manage")), c=Depends(db)):
+    """Run the Auto stocks scan now, in the background (owner, 8 Dec 2026: 'run scan now bhi backend me aaye'). Audited."""
+    import asyncio
+    from app import auto_picks
+    if auto_picks._running.locked():
+        return {"started": False, "why": "already running"}
+    _audit(c, actor, "auto_stocks.run")
+    asyncio.create_task(auto_picks.run_once(context.engine, force=True))
+    return {"started": True}

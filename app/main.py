@@ -485,17 +485,6 @@ async def auto_picks_enabled(body: AutoEnabled, request: Request):
     return {"enabled": body.enabled}
 
 
-@app.post("/api/auto-picks/run")
-async def auto_picks_run(request: Request):
-    """Run the scan now (a few minutes: ~200 candle requests). In market hours it reads finished closes only."""
-    from app import auto_picks
-    _owner_only(request)
-    if auto_picks._running.locked():
-        return {"started": False, "why": "already running"}
-    asyncio.create_task(auto_picks.run_once(engine, force=True))
-    return {"started": True}
-
-
 @app.delete("/api/instruments/{instrument_id}")
 async def remove_instrument(instrument_id: str, request: Request):
     if not engine.remove(instrument_id, owner=_owner(request)):

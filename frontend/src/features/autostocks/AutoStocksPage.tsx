@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { get, post, put } from '../../lib/api'
+import { get, put } from '../../lib/api'
 
 interface Sector { key: string; index: string; d?: number | null; w?: number | null; m?: number | null; verdict: string }
 interface Pick { symbol: string; state: string; point: number; close: number; distance_pct: number; days: number; weekly_rsi: number; stop: number | null; as_of: string; sectors: string[]; tier?: string
@@ -21,7 +21,6 @@ const tone = (v: string) => (v === 'STRONG' ? 'var(--success)' : v === 'WEAK' ? 
 export default function AutoStocksPage() {
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['auto-picks'], queryFn: () => get<AutoData>('/api/auto-picks'), refetchInterval: 30_000, retry: false })
-  const run = useMutation({ mutationFn: () => post('/api/auto-picks/run'), onSuccess: () => setTimeout(() => qc.invalidateQueries({ queryKey: ['auto-picks'] }), 3000) })
   const sw = useMutation({ mutationFn: (enabled: boolean) => put('/api/auto-picks/enabled', { enabled }), onSuccess: () => qc.invalidateQueries({ queryKey: ['auto-picks'] }) })
   const d = q.data
   if (q.isError) return <div className="page"><div className="card"><h2>Auto Stocks</h2><p className="sub">Only the owner can see this page.</p></div></div>
@@ -41,7 +40,6 @@ export default function AutoStocksPage() {
           </div>
           <div className="row" style={{ gap: 8 }}>
             <button className={d.enabled ? 'btn' : 'btn primary'} onClick={() => sw.mutate(!d.enabled)} disabled={sw.isPending}>{d.enabled ? 'Switch OFF' : 'Switch ON'}</button>
-            <button className="btn" onClick={() => run.mutate()} disabled={run.isPending}>Run scan now</button>
           </div>
         </div>
         <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap' }}>

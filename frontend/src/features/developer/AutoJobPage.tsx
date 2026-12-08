@@ -1,5 +1,5 @@
-import { useQuery } from '@tanstack/react-query'
-import { get } from '../../lib/api'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { get, post } from '../../lib/api'
 
 interface Rot { key: string; now: { m1: number | null; m3: number | null; m6: number | null }; consistent: { symbol: string; hit_rate: number; hits: number; years: number; avg_excess: number }[] }
 interface Data {
@@ -14,6 +14,8 @@ interface Data {
 /** Developer view of the Auto stocks evening job: is it running, how far, what it read, what it decided, and every error. Read only. */
 export default function AutoJobPage() {
   const q = useQuery({ queryKey: ['dev', 'auto-stocks'], queryFn: () => get<Data>('/api/dev/auto-stocks'), refetchInterval: 10_000 })
+  const qc = useQueryClient()
+  const run = useMutation({ mutationFn: () => post<{ started: boolean; why?: string }>('/api/dev/auto-stocks/run'), onSuccess: () => qc.invalidateQueries({ queryKey: ['dev', 'auto-stocks'] }) })
   const d = q.data
   if (q.isError) return <div className="card"><h2>Auto stocks job</h2><p className="sub">Could not load.</p></div>
   if (!d) return <div className="skeleton" style={{ height: 140 }} />
@@ -21,7 +23,11 @@ export default function AutoJobPage() {
   return (
     <>
       <div className="card">
-        <h2>Auto stocks job</h2>
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <h2>Auto stocks job</h2>
+          <button className="btn primary" onClick={() => run.mutate()} disabled={run.isPending || d.running}>{d.running ? 'Running…' : 'Run scan now'}</button>
+        </div>
+        {run.data && !run.data.started && <p className="sub">Not started: {run.data.why}</p>}
         <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
           <div><div className="sub">Switch</div><b>{d.enabled ? 'ON' : 'OFF'}</b></div>
           <div><div className="sub">Now</div><b>{d.running ? `running · ${p.done}/${p.total} stocks` : 'idle'}</b></div>
