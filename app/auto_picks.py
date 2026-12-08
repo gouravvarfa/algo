@@ -40,7 +40,7 @@ RSI_BUY = 60.0
 SETUP_BARS = 250                    # the scanner runs the setup on the last 250 finished daily closes
 STOCK_DAYS = 1500                   # calendar days of daily history for the weekly RSI (the scanner's MONTHLY_RSI_LOOKBACK_DAYS)
 INDEX_DAYS = 1900                   # sector index history (the scanner's INDEX_HISTORY_DAYS)
-RUN_AFTER = dt.time(19, 30)         # IST: the daily candles are final and the evening is quiet (MCX runs on Angel One, this reads Sahi)
+RUN_AFTER = dt.time(16, 0)          # IST (owner, 8 Dec 2026: "4 baje ke bad hi update ho"): the NSE daily candle is final by then; MCX runs on Angel One, this reads Sahi
 PACE = 0.35                         # seconds between two candle requests
 
 STATE_PATH = Path("data/auto_picks/state.json")

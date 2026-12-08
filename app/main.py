@@ -73,7 +73,7 @@ async def lifespan(_: FastAPI):
     from app.ops import market_calendar
     asyncio.create_task(market_calendar.loop())             # NSE trading holidays into the market calendar (at start, then every 12 h)
     from app import auto_picks
-    asyncio.create_task(auto_picks.loop(engine))            # Auto stocks: the scanner rule once a trading day after 19:30 IST (paper only)
+    asyncio.create_task(auto_picks.loop(engine))            # Auto stocks: the scanner rule once a trading day after 16:00 IST (paper only)
     yield
     await angel.real.stop()
     await engine.stop_sahi()
