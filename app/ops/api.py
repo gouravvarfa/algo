@@ -294,3 +294,25 @@ async def dev_angel_probe(actor=Depends(require("system.manage")), c=Depends(db)
         out = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}", "ms": round((time.perf_counter() - t0) * 1000, 1)}
     _audit(c, actor, "dev.angel_probe", detail={"ok": out["ok"]})
     return out
+
+
+@router.get("/api/dev/auto-stocks")
+def dev_auto_stocks(_=Depends(require("system.read"))):
+    """The Auto stocks evening job (owner, 8 Dec 2026: 'developer pannel bhi sahi banana'): progress, last run, sectors, leading sector, picks, the
+    Auto strategies with their paper state, errors and the log. Read only."""
+    from app import auto_picks, sector_rotation
+    st = auto_picks.load_state()
+    g = context.engine
+    items = []
+    if g is not None:
+        for inst in [i for i in g.instruments.values() if getattr(i, "auto", False)]:
+            snap = g.snapshots.get(inst.id) or {}
+            items.append({"id": inst.id, "symbol": inst.symbol, "contract": inst.trading_symbol, "owner": inst.owner, "ltp": snap.get("ltp"),
+                          "position": (snap.get("position") or {}).get("direction"), "error": g.errors.get(inst.id), "updated_at": snap.get("updated_at")})
+    years = sector_rotation.load_years().get("symbols", {})
+    return {"enabled": st.get("enabled", True), "running": auto_picks._running.locked(), "progress": dict(sector_rotation.PROGRESS),
+            "run_after": auto_picks.RUN_AFTER.strftime("%H:%M"), "last_day": st.get("last_day"), "ran_at": st.get("ran_at"), "source": st.get("source"),
+            "history_stocks": len(years), "rotation_stocks": st.get("rotation_stocks"), "rotation_as_of": (st.get("rotation") or {}).get("as_of"),
+            "leading": st.get("leading"), "strong": st.get("strong", []), "sectors": st.get("sectors", []),
+            "rotation": (st.get("rotation") or {}).get("sectors", []), "picks": st.get("picks", []), "failed": st.get("failed", []),
+            "items": items, "log": st.get("log", [])[:100]}

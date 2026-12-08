@@ -20,6 +20,7 @@ interface Item { to: string; label: string; icon: IconName; tone?: string }
 const MAIN: Item[] = [
   { to: '/top-bottom', label: 'Top Bottom', icon: 'chart', tone: 'blue' },
   { to: '/real-trades', label: 'Real Trades', icon: 'money', tone: 'green' },
+  { to: '/auto-stocks', label: 'Auto Stocks', icon: 'stack', tone: 'emerald' },
   { to: '/positions', label: 'Positions', icon: 'stack', tone: 'purple' },
   { to: '/simulator', label: 'Options Simulator', icon: 'sim', tone: 'sky' },
   { to: '/options-journal', label: 'Options Journal', icon: 'chain', tone: 'orange' },
@@ -76,7 +77,7 @@ export function Sidebar() {
         <BrandMark size={36} />
         <span>Algo Trading<small>Research · Strategy</small><em className="brandline" /></span>
       </NavLink>
-      {MAIN.map((i) => <NavItem key={i.to} item={i} />)}
+      {MAIN.filter((i) => i.to !== '/auto-stocks' || me?.user.owner).map((i) => <NavItem key={i.to} item={i} />)}
       <div className="idxcards">
         <IndexCard name="NIFTY" label="NIFTY 50" />
         <IndexCard name="BANKNIFTY" label="BANKNIFTY" />

@@ -17,6 +17,7 @@ const OptionChainPage = lazy(() => import('../features/options/OptionChainPage')
 const SettingsPage = lazy(() => import('../features/settings/SettingsPage'))
 const PositionsPage = lazy(() => import('../features/positions/PositionsPage'))
 const RealTradesPage = lazy(() => import('../features/realtrades/RealTradesPage'))
+const AutoStocksPage = lazy(() => import('../features/autostocks/AutoStocksPage'))
 const UsersPage = lazy(() => import('../features/admin/UsersPage'))
 const ViewAsPage = lazy(() => import('../features/admin/ViewAsPage'))
 const AuditPage = lazy(() => import('../features/admin/AuditPage'))
@@ -30,6 +31,7 @@ const AnnouncementsPage = lazy(() => import('../features/admin/AnnouncementsPage
 const CalendarPage = lazy(() => import('../features/admin/CalendarPage'))
 const AngelHealthPage = lazy(() => import('../features/developer/AngelHealthPage'))
 const SahiPage = lazy(() => import('../features/developer/SahiPage'))
+const AutoJobPage = lazy(() => import('../features/developer/AutoJobPage'))
 const BrokerAdminPage = lazy(() => import('../features/admin/BrokerAdminPage'))
 const AdminOverview = lazy(() => import('../features/admin/OverviewPage'))
 const SessionsPage = lazy(() => import('../features/developer/MorePages').then((m) => ({ default: m.SessionsPage })))
@@ -75,6 +77,7 @@ export function App() {
         <Route path="/settings" element={<Guard><SettingsPage /></Guard>} />
         <Route path="/positions" element={<Guard><PositionsPage /></Guard>} />
         <Route path="/real-trades" element={<Guard><RealTradesPage /></Guard>} />
+        <Route path="/auto-stocks" element={<Guard><AutoStocksPage /></Guard>} />
         <Route path="/account" element={<Guard><AccountPage /></Guard>} />
         <Route path="*" element={<Navigate to="/top-bottom" replace />} />
       </Route>
@@ -97,6 +100,7 @@ export function App() {
         <Route path="stream" element={<StreamPage />} />
         <Route path="angel" element={<AngelHealthPage />} />
         <Route path="sahi" element={<SahiPage />} />
+        <Route path="auto-stocks" element={<AutoJobPage />} />
         <Route path="flags" element={<FlagsPage />} />
         <Route path="sessions" element={<SessionsPage />} />
         <Route path="logins" element={<LoginAttemptsPage />} />

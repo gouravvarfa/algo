@@ -238,8 +238,8 @@ class EngineGroup:
             return self.sahi
         return self.angel
 
-    async def add(self, symbol: str, instrument_type: str, timeframe: str, size: int, lookback_days, owner: str | None = None):
-        return await self.target_for(owner, symbol).add(symbol, instrument_type, timeframe, size, lookback_days, owner=owner)
+    async def add(self, symbol: str, instrument_type: str, timeframe: str, size: int, lookback_days, owner: str | None = None, **kw):
+        return await self.target_for(owner, symbol).add(symbol, instrument_type, timeframe, size, lookback_days, owner=owner, **kw)
 
     def journal(self, limit: int = 300, owner=ALL) -> list[dict]:
         parts = [e.journal(limit, owner=owner) for e in self.engines()]
@@ -371,14 +371,11 @@ async def move_strategies(g: EngineGroup, user_id: str, to: str) -> dict:
         size = inst.lots if inst.instrument_type == "FUTURE" and inst.lots else inst.quantity
         try:
             new = await dst.add(inst.symbol, inst.instrument_type, inst.timeframe, size, _lookback_days(inst), owner=user_id,
-                                added_at=inst.added_at, from_date=inst.from_date)        # the same strategy, not a new one that starts flat
+                                added_at=inst.added_at, from_date=inst.from_date,        # the same strategy, not a new one that starts flat
+                                long_only=bool(getattr(inst, "long_only", False)), auto=bool(getattr(inst, "auto", False)))   # 'Only BUY' and Auto move with it
         except (PaperError, Exception) as exc:
             kept.append({"symbol": inst.symbol, "why": str(exc)[:160]})
             continue
-        if getattr(inst, "long_only", False):
-            new.long_only = True                                                         # 'Only BUY' moves with the strategy
-            dst._save()
-            await dst.refresh_one(new)
         src.remove(inst.id, owner=user_id)
         moved.append({"symbol": inst.symbol, "from": inst.id, "to": new.id})
     return {"moved": moved, "kept": kept}

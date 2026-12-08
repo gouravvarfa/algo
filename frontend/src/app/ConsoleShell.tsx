@@ -27,6 +27,7 @@ const ITEMS: Record<ConsoleKind, Item[]> = {
     { to: '/dev/stream', label: 'Live stream', icon: 'chain' },
     { to: '/dev/angel', label: 'Angel One API', icon: 'health' },
     { to: '/dev/sahi', label: 'Sahi market data', icon: 'chain' },
+    { to: '/dev/auto-stocks', label: 'Auto stocks job', icon: 'stack' },
     { to: '/dev/flags', label: 'Switches', icon: 'flag' },
     { to: '/dev/sessions', label: 'Sessions', icon: 'user' },
     { to: '/dev/logins', label: 'Login attempts', icon: 'audit' },

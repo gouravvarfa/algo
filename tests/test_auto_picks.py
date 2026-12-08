@@ -1,0 +1,197 @@
+"""Auto stocks (owner, 8 Dec 2026): the scanner's Top-Bottom BUY setup, the strong-sector rule, and keeping the owner's paper Auto stocks in step."""
+import asyncio
+import datetime as dt
+from types import SimpleNamespace
+
+import pandas as pd
+
+from app import auto_picks as ap
+
+
+def S(*a, **k):
+    """A setup whose own backtest passed (unless the test says otherwise)."""
+    k.setdefault("bt", {"ok": True})
+    return ap.Setup(*a, **k)
+
+
+def frame(closes, start="2026-01-01"):
+    idx = pd.bdate_range(start, periods=len(closes))
+    return pd.DataFrame({"open": closes, "high": closes, "low": closes, "close": closes, "volume": 0.0}, index=idx)
+
+
+def test_wilder_rsi_seeds_with_a_simple_mean_and_is_100_without_a_loss():
+    assert ap.rsi_wilder([1.0] * 10) is None
+    assert ap.rsi_wilder([float(i) for i in range(20)]) == 100.0
+    up_down = [10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10]
+    assert abs(ap.rsi_wilder([float(x) for x in up_down]) - 50.0) < 1e-9
+
+
+def test_a_sector_is_strong_only_when_daily_weekly_and_monthly_rsi_are_all_above_60():
+    rising = frame([100 + i * 0.5 + (1.5 if i % 2 else 0) for i in range(600)], "2024-01-01")
+    assert ap.sector_verdict(rising)["verdict"] == "STRONG"
+    falling = frame([400 - i * 0.5 - (1.5 if i % 2 else 0) for i in range(600)], "2024-01-01")
+    assert ap.sector_verdict(falling)["verdict"] == "WEAK"
+    assert ap.sector_verdict(frame([100.0] * 10))["verdict"] == "N/A"
+
+
+def test_the_buy_setup_is_the_sells_trailing_stop_and_a_pick_needs_near_fresh_and_rsi():
+    st = S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0)
+    assert ap.qualifies(st)
+    assert not ap.qualifies(S("X", "SELL", 100.0, 96.0, 4.0, 6, 65.0))      # beyond 3 %
+    assert not ap.qualifies(S("X", "SELL", 100.0, 101.0, -1.0, 6, 65.0))    # already through: the engine takes it, not a NEAR pick
+    assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 4, 65.0))      # not fresh
+    assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 60.0))      # RSI must be ABOVE 60
+    assert not ap.qualifies(S("X", "BUY", None, 98.0, None, 0, 70.0))
+    assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0, bt={"ok": False}))   # its own backtest failed: never added
+
+
+def test_buy_setup_on_real_shaped_closes():
+    # up, a Top at 120, down into a SELL, then back up close under the SELL's stop
+    closes = [80 + i * 2 for i in range(10)] + [100, 105, 110, 115, 120, 118, 112, 106, 100, 95, 90, 92, 88, 86, 84, 87, 85, 83, 86, 89, 92, 95, 97]
+    st = ap.buy_setup("TEST", frame([float(x) for x in closes]))
+    assert st is not None and st.state in ("SELL", "FLAT") and st.point is not None and st.close == 97.0
+    assert st.distance_pct == round((st.point - 97.0) / st.point * 100, 2)
+
+
+class FakeGroup:
+    def __init__(self):
+        self.instruments, self.snapshots, self.removed, self.added = {}, {}, [], []
+
+    def remove(self, iid, owner=None):
+        self.removed.append(self.instruments.pop(iid).symbol)
+        return True
+
+    async def add(self, sym, typ, tf, size, lb, owner=None, long_only=False, auto=False):
+        assert typ == "FUTURE" and tf == "1D" and size == 1 and long_only and auto
+        inst = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner=owner, auto=True, quantity=100, lots=1)
+        self.instruments[inst.id] = inst
+        self.added.append(sym)
+        return inst
+
+
+def test_apply_adds_within_the_margin_cap_and_never_forces_an_open_buy_out(monkeypatch):
+    g = FakeGroup()
+    g.instruments["i-OLD"] = SimpleNamespace(id="i-OLD", symbol="OLD", owner="o", auto=True, quantity=100)
+    g.instruments["i-OPEN"] = SimpleNamespace(id="i-OPEN", symbol="OPEN", owner="o", auto=True, quantity=100)
+    g.instruments["i-MINE"] = SimpleNamespace(id="i-MINE", symbol="MINE", owner="o", auto=False, quantity=100)
+    g.snapshots = {"i-OPEN": {"position": {"direction": "BUY"}, "ltp": 1000.0}, "i-OLD": {"position": None, "ltp": 10.0}}
+
+    async def contracts(sym):
+        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
+    from app.providers import angelone_scrip_master
+    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
+    pick = lambda s, close: {"symbol": s, "point": close * 1.02, "close": close, "stop": close * 1.02 - 5, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["pharma"]}
+    # OPEN uses ~20k margin; A (~400k) and B (~1.4M) fit under 20 lakh, C (~600k) does not; MINE is the owner's own and stays theirs
+    res = {"picks": [pick("A", 20000.0), pick("B", 70000.0), pick("C", 30000.0), pick("MINE", 100.0)]}
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", res, st))
+    assert g.removed == ["OLD"]                      # flat and not picked: removed
+    assert "i-OPEN" in g.instruments                 # open BUY: kept until its own stop
+    assert g.added == ["A", "B"]
+    assert any("C skipped: margin" in e["msg"] for e in st["log"])
+    assert g.instruments["i-MINE"].auto is False
+
+
+def test_the_risk_cap_skips_a_far_stop(monkeypatch):
+    g = FakeGroup()
+
+    async def contracts(sym):
+        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=1000)]
+    from app.providers import angelone_scrip_master
+    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", {"picks": [{"symbol": "FAR", "point": 1000.0, "close": 980.0, "stop": 800.0, "distance_pct": 2.0, "weekly_rsi": 70, "sectors": ["it"]}]}, st))
+    assert g.added == [] and "risk" in st["log"][0]["msg"]
+
+
+def test_an_auto_stock_is_never_told_to_the_real_executor():
+    from app.paper_trading.engine import Instrument
+    i = Instrument(id="x", symbol="DLF", instrument_type="FUTURE", timeframe="1D", quantity=1, token="1", trading_symbol="DLF", exch_seg="NFO",
+                   from_date="2026-01-01", added_at="2026-01-01", auto=True)
+    assert i.auto and Instrument(**{**i.model_dump(), "auto": False}).auto is False
+    src = open("app/paper_trading/engine.py", encoding="utf-8").read()
+    assert src.count('if not getattr(inst, "auto", False)') == 2
+
+
+def test_best_candidates_leading_sector_first_then_strong_sectors_by_three_month_strength():
+    rot = {"sectors": [
+        {"key": "pharma", "now": {"m3": 1.1, "m6": 2}, "consistent": [{"symbol": s} for s in ["VIYASH", "SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA", "LUPIN"]]},
+        {"key": "psu_bank", "now": {"m3": 10.2, "m6": 11}, "consistent": [{"symbol": s} for s in ["INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN", "PNB"]]},
+        {"key": "bank", "now": {"m3": 1.8, "m6": 5}, "consistent": [{"symbol": "FEDERALBNK"}]},
+        {"key": "it", "now": {"m3": None}, "consistent": [{"symbol": "INFY"}]}]}
+    fo = {"SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA", "LUPIN", "INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN", "PNB", "FEDERALBNK", "INFY"}
+    leading, order = ap.best_candidates(rot, {"pharma", "bank"}, fo)
+    assert leading == "psu_bank"
+    assert order == [("psu_bank", ["INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN"]),          # top 5 only: PNB (6th) is not Best
+                     ("bank", ["FEDERALBNK"]), ("pharma", ["SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA"])]   # non-F&O VIYASH dropped; LUPIN is 6th
+
+
+def test_scan_takes_the_leading_sector_when_it_has_a_setup_else_the_strong_sectors(monkeypatch):
+    rot = {"as_of": "2026-12-07", "sectors": [{"key": "psu_bank", "now": {"m3": 9}, "consistent": [{"symbol": "SBIN"}, {"symbol": "PNB"}]},
+                                              {"key": "pharma", "now": {"m3": 2}, "consistent": [{"symbol": "CIPLA"}]}]}
+    monkeypatch.setattr(ap, "fo_symbols", lambda: ["SBIN", "PNB", "CIPLA"])
+    good = {"SBIN": False, "PNB": False, "CIPLA": True}
+
+    class P:
+        async def resolve_index(self, nm):
+            return SimpleNamespace(exch_seg="NSE", token=nm)
+        resolve_equity = resolve_index
+
+        async def get_daily_ohlc_range(self, ex, tok, a, b):
+            return frame([100.0] * 40)
+    monkeypatch.setattr(ap, "sector_verdict", lambda df: {"verdict": "STRONG", "d": 70, "w": 70, "m": 70})
+    monkeypatch.setattr(ap, "buy_setup", lambda sym, df: S(sym, "SELL", 100.0, 98.0 if good[sym] else 90.0, 2.0 if good[sym] else 10.0, 8, 65.0))
+
+    async def nosleep(_):
+        return None
+    r = asyncio.run(ap.scan(P(), now=dt.datetime(2026, 12, 8, 19), sleep=nosleep, rotation=rot))
+    assert r["leading"] == "psu_bank" and [p["symbol"] for p in r["picks"]] == ["CIPLA"] and r["picks"][0]["tier"] == "strong"
+    good["PNB"] = True
+    r = asyncio.run(ap.scan(P(), now=dt.datetime(2026, 12, 8, 19), sleep=nosleep, rotation=rot))
+    assert [p["symbol"] for p in r["picks"]] == ["PNB"] and r["picks"][0]["tier"] == "leading"      # leading sector wins: strong ones not added
+
+
+def test_rotation_leading_sector_and_steady_leaders_like_the_scanner():
+    from app import sector_rotation as sr
+    secs = {"a": ["A1", "A2", "A3"], "b": ["B1", "B2", "B3"]}
+    years, recent = {}, {}
+    for y in range(2015, 2026):
+        for s in ["A1", "A2", "A3"]:
+            years.setdefault(s, {})[str(y)] = 30.0 + (5 if s == "A1" else 0)      # sector a beats the market every year; A1 beats its sector
+        for s in ["B1", "B2", "B3"]:
+            years.setdefault(s, {})[str(y)] = 0.0
+    for s in secs["a"] + secs["b"]:
+        recent[s] = {"last": "2026-12-08", "m1": 1.0, "m3": 9.0 if s.startswith("A") else 2.0, "m6": 5.0, "liq": 5e7}
+    recent["A3"]["liq"] = 1e6                                                     # illiquid: never a leader
+    rot = sr.rotation(secs, years, recent, 2026)
+    a = next(x for x in rot["sectors"] if x["key"] == "a")
+    assert a["now"]["m3"] == 9.0 and len(a["outperform_years"]) == 9          # 2017-2025: Sahi keeps 10 years
+    assert [c["symbol"] for c in a["consistent"]] == ["A1", "A2"] and a["consistent"][0]["hit_rate"] == 100
+    leading, order = ap.best_candidates(rot, set(), {"A1", "A2", "B1"})
+    assert leading == "a" and order == [("a", ["A1", "A2"])]
+
+
+def test_year_returns_need_150_days_and_skip_the_current_year():
+    from app import sector_rotation as sr
+    idx = pd.bdate_range("2024-01-01", "2026-03-01")
+    df = pd.DataFrame({"close": [100.0 + i for i in range(len(idx))], "volume": 1.0}, index=idx)
+    yr = sr.year_returns(df, 2026)
+    assert set(yr) == {"2024", "2025"} and yr["2025"] > 0
+    assert sr.year_returns(df[df.index >= "2025-10-01"], 2026) == {}
+
+
+def test_a_stocks_own_only_buy_backtest_decides_if_it_may_be_added(monkeypatch):
+    from app.strategy.top_bottom import backtest as bt_mod
+    T = lambda d, e, x: SimpleNamespace(direction=d, exit_date=dt.datetime(2026, 1, 1), pnl_pct=(x - e) / e * 100 * (1 if d == "BUY" else -1))
+    trades = []
+    monkeypatch.setattr(bt_mod, "run_top_bottom_backtest", lambda *a, **k: ([], trades))
+    df = frame([100.0] * 40)
+    trades[:] = [T("BUY", 100, 110), T("SELL", 110, 100), T("BUY", 100, 97), T("BUY", 100, 108), T("BUY", 100, 99)]
+    r = ap.backtest("X", df)                     # SELL trades are not counted: Only BUY
+    assert (r["trades"], r["wins"], r["total_pct"], r["pf"], r["max_dd_pct"]) == (4, 2, 14.0, 4.5, 3.0) and r["ok"]
+    trades[:] = [T("BUY", 100, 110), T("BUY", 100, 108)]
+    assert not ap.backtest("X", df)["ok"]        # too few trades
+    trades[:] = [T("BUY", 100, 101), T("BUY", 100, 98), T("BUY", 100, 101), T("BUY", 100, 98)]
+    assert not ap.backtest("X", df)["ok"]        # lost money overall
+    trades[:] = [T("BUY", 100, 101.1), T("BUY", 100, 99), T("BUY", 100, 101.1), T("BUY", 100, 99)]
+    assert not ap.backtest("X", df)["ok"]        # a small profit, but profit factor 1.1 is under 1.2

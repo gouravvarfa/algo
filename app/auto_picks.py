@@ -1,0 +1,415 @@
+"""Auto stocks (owner, 8 Dec 2026: 'abb manually nhi automatically lega algo stocks bhi' ... 'uske liye abhi alag sa section banana').
+
+Every trading day after the close the server picks stock futures with the scanner's Top-Bottom rule (scanner repo,
+backend/strategies/top_bottom/setup.py, ported here) and keeps the owner's 'Auto stocks' in step with them:
+
+  * candidates = the 'Best' stocks (owner via the scanner, 8 Dec 2026: 'pick kare bus'): the LEADING sector's top-5 steady leaders from the
+              sector rotation, computed on this server (app/sector_rotation.py, no laptop, no Render); when none of them has a setup, each STRONG sector's top 5 (strongest 3-month sector first). F&O only.
+  * a pick  = a candidate whose Top-Bottom system is in a SELL (or flat) for >= 5 sessions, last finished close 0-3 % BELOW its BUY point
+              (the SELL's trailing stop / the latest confirmed Top), weekly RSI(14) > 60. BUY side only. On the list BEFORE the signal.
+  * sector  = STRONG when its index has daily, weekly and monthly RSI(14) all > 60 (weekly / monthly include the current period).
+  * a new pick is added as a 1D stock future, 1 lot, 'Only BUY', PAPER ONLY (Instrument.auto: the real executor never hears of it), while the
+    estimated margin of all Auto stocks stays within MARGIN_CAP (owner: 'meri 50 lakh ki capital hai' / '30 lakh unused rahegi' -> 20 lakh) and
+    the risk to the first stop stays within RISK_CAP (2 % of 50 lakh).
+  * a stock no longer picked is removed only while it is FLAT; an open BUY stays until its own trailing stop closes it (never forced out).
+
+The engine's own rules decide the trade (it takes the BUY when a daily close goes through the point); this module only chooses the list.
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import pandas as pd
+
+log = logging.getLogger(__name__)
+
+CAPITAL = 5_000_000
+MARGIN_CAP = 2_000_000              # the other 30 lakh stays unused (owner, 8 Dec 2026)
+RISK_CAP = CAPITAL * 0.02           # 2 % of capital to the first stop (owner's standing rule)
+MARGIN_RATE = 0.20                  # estimated margin of a stock future: 20 % of the contract value (SPAN + exposure, typical NSE stock future)
+BAND_PCT = 3.0
+FRESH_SESSIONS = 5
+RSI_BUY = 60.0
+SETUP_BARS = 250                    # the scanner runs the setup on the last 250 finished daily closes
+STOCK_DAYS = 1500                   # calendar days of daily history for the weekly RSI (the scanner's MONTHLY_RSI_LOOKBACK_DAYS)
+INDEX_DAYS = 1900                   # sector index history (the scanner's INDEX_HISTORY_DAYS)
+RUN_AFTER = dt.time(19, 30)         # IST: the daily candles are final and the evening is quiet (MCX runs on Angel One, this reads Sahi)
+PACE = 0.35                         # seconds between two candle requests
+
+STATE_PATH = Path("data/auto_picks/state.json")
+FO_PATH = Path(__file__).parent / "providers" / "fo_stocks.json"
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+# sector key -> index names to try (Sahi's / Angel One's name of the index). Sectors without an index are never STRONG (as in the scanner).
+SECTOR_INDEX = {
+    "pharma": ["NIFTY PHARMA"], "psu_bank": ["NIFTY PSU BANK", "PSU BANK"], "bank": ["NIFTY BANK", "BANKNIFTY"],
+    "fin_service": ["NIFTY FIN SERVICE", "FINNIFTY"], "realty": ["NIFTY REALTY"], "infra": ["NIFTY INFRASTRUCTURE", "NIFTY INFRA"],
+    "media": ["NIFTY MEDIA"], "it": ["NIFTY IT"], "auto": ["NIFTY AUTO"], "fmcg": ["NIFTY FMCG"], "metal": ["NIFTY METAL"],
+    "energy": ["NIFTY ENERGY"], "pvt_bank": ["NIFTY PVT BANK", "NIFTY PRIVATE BANK"], "pse": ["NIFTY PSE"], "cpse": ["NIFTY CPSE"],
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------- indicators (scanner's exact maths)
+def rsi_wilder(closes: list[float], period: int = 14) -> float | None:
+    """Wilder RSI: first average = SIMPLE mean of the first `period` changes, then avg = (prev * 13 + x) / 14. 100 when no loss."""
+    if len(closes) < period + 1:
+        return None
+    d = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    g = sum(max(x, 0.0) for x in d[:period]) / period
+    l = sum(max(-x, 0.0) for x in d[:period]) / period
+    for x in d[period:]:
+        g = (g * (period - 1) + max(x, 0.0)) / period
+        l = (l * (period - 1) + max(-x, 0.0)) / period
+    if l == 0:
+        return 100.0
+    return 100.0 - 100.0 / (1.0 + g / l)
+
+
+def period_closes(df: pd.DataFrame, rule: str) -> list[float]:
+    """Weekly ('W-FRI') or monthly ('ME') closes, the CURRENT unfinished period included (its last daily close)."""
+    if not len(df):
+        return []
+    return [float(x) for x in df["close"].resample(rule).last().dropna()]
+
+
+def sector_verdict(df: pd.DataFrame) -> dict:
+    closes = [float(x) for x in df["close"]]
+    d, w, m = rsi_wilder(closes), rsi_wilder(period_closes(df, "W-FRI")), rsi_wilder(period_closes(df, "ME"))
+    if None in (d, w, m):
+        v = "N/A"
+    elif d > 60 and w > 60 and m > 60:
+        v = "STRONG"
+    elif d < 40 and w < 40 and m < 40:
+        v = "WEAK"
+    else:
+        v = "MIXED"
+    r = lambda x: None if x is None else round(x, 1)
+    return {"d": r(d), "w": r(w), "m": r(m), "verdict": v}
+
+
+# ---------------------------------------------------------------------------------------------------------------- the setup
+@dataclass
+class Setup:
+    symbol: str
+    state: str                       # SELL | FLAT | BUY
+    point: float | None              # the BUY point
+    close: float
+    distance_pct: float | None       # (point - close) / point * 100
+    days: int                        # sessions on the other side
+    weekly_rsi: float | None
+    stop: float | None = None        # the first stop a BUY would get (latest confirmed Bottom)
+    as_of: str = ""
+    bt: dict | None = None           # the stock's own Only-BUY backtest (owner, 8 Dec 2026: 'jo stock aye uska backtest bhi karna ... fir hi tool me dalna')
+
+
+def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
+    """The scanner's BUY setup on finished daily candles (df: the stock's daily OHLC, oldest first, no unfinished today)."""
+    from app.paper_trading.engine import breakeven_pct_for
+    from app.strategy.top_bottom.backtest import run_top_bottom_backtest
+    from app.strategy.top_bottom.swing_detection import detect_confirmed_swings
+    if len(df) < 30:
+        return None
+    wk = rsi_wilder(period_closes(df, "W-FRI"))
+    s = df.iloc[-SETUP_BARS:]
+    dates = [t.to_pydatetime() for t in s.index]
+    closes = [float(x) for x in s["close"]]
+    _sig, trades = run_top_bottom_backtest(symbol, symbol, "", "STOCK", 1, dates, closes, [float(x) for x in s["open"]], None,
+                                           [float(x) for x in s["high"]], [float(x) for x in s["low"]], breakeven_pct_for(symbol))
+    swings = detect_confirmed_swings(dates, closes, 1, 1)
+    tops = [w for w in swings if w.kind == "TOP"]
+    bottoms = [w for w in swings if w.kind == "BOTTOM"]
+    last = trades[-1] if trades else None
+    close, n = closes[-1], len(closes)
+    if last is not None and last.exit_date is None and last.direction == "BUY":
+        return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat())
+    if last is not None and last.exit_date is None:                      # in a SELL: the BUY point is its trailing stop
+        point = float(last.active_stop)
+        try:
+            entry_idx = dates.index(last.entry_date)
+        except ValueError:
+            entry_idx = max(i for i, d in enumerate(dates) if d <= last.entry_date)
+        days, state = n - 1 - entry_idx, "SELL"
+    else:                                                                # flat: the latest confirmed Top
+        if not tops:
+            return None
+        point, state = float(tops[-1].price), "FLAT"
+        days = n - 1 if last is None else n - 1 - max(i for i, d in enumerate(dates) if d <= (last.exit_date or dates[0]))
+    stop = float(bottoms[-1].price) if bottoms else None
+    dist = (point - close) / point * 100 if point else None
+    r = lambda x: None if x is None else round(x, 2)
+    return Setup(symbol, state, r(point), r(close), r(dist), days, r(wk), r(stop), dates[-1].date().isoformat(), backtest(symbol, df))
+
+
+BT_MIN_TRADES = 4
+BT_MIN_PF = 1.2
+
+
+def backtest(symbol: str, df: pd.DataFrame) -> dict:
+    """The same Top-Bottom engine, 'Only BUY', on all the daily history read (~4 years): closed BUY trades, win %, total % (sum of trade %),
+    profit factor, worst drawdown of the summed %. Passes with >= BT_MIN_TRADES trades, a positive total and profit factor >= BT_MIN_PF."""
+    from app.paper_trading.engine import breakeven_pct_for, only_buy
+    from app.strategy.top_bottom.backtest import run_top_bottom_backtest
+    _sig, trades = run_top_bottom_backtest(symbol, symbol, "", "STOCK", 1, [t.to_pydatetime() for t in df.index], [float(x) for x in df["close"]],
+                                           [float(x) for x in df["open"]], None, [float(x) for x in df["high"]], [float(x) for x in df["low"]],
+                                           breakeven_pct_for(symbol))
+    done = [t for t in only_buy(trades) if t.exit_date is not None and t.pnl_pct is not None]
+    pcts = [float(t.pnl_pct) for t in done]
+    gain, loss = sum(x for x in pcts if x > 0), -sum(x for x in pcts if x < 0)
+    eq = peak = dd = 0.0
+    for x in pcts:
+        eq += x
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+    pf = round(gain / loss, 2) if loss > 0 else (99.0 if gain > 0 else 0.0)
+    total = round(sum(pcts), 1)
+    ok = len(pcts) >= BT_MIN_TRADES and total > 0 and pf >= BT_MIN_PF
+    return {"trades": len(pcts), "wins": sum(1 for x in pcts if x > 0), "win_pct": round(100 * sum(1 for x in pcts if x > 0) / len(pcts)) if pcts else 0,
+            "total_pct": total, "pf": pf, "max_dd_pct": round(dd, 1), "from": df.index[0].date().isoformat() if len(df) else None, "ok": ok}
+
+
+def qualifies(st: Setup) -> bool:
+    return (st.bt is not None and st.bt.get("ok")
+            and st.state in ("SELL", "FLAT") and st.distance_pct is not None and 0 <= st.distance_pct <= BAND_PCT
+            and st.days >= FRESH_SESSIONS and st.weekly_rsi is not None and st.weekly_rsi > RSI_BUY)
+
+
+# ---------------------------------------------------------------------------------------------------------------- universe
+def fo_symbols() -> list[str]:
+    return list(json.loads(FO_PATH.read_text(encoding="utf-8"))["symbols"])
+
+
+# ---------------------------------------------------------------------------------------------------------------- state
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"enabled": True, "log": []}
+
+
+def save_state(st: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=1, default=str), encoding="utf-8")
+    tmp.replace(STATE_PATH)
+
+
+def _log(st: dict, msg: str) -> None:
+    st.setdefault("log", []).insert(0, {"at": dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M"), "msg": msg})
+    st["log"] = st["log"][:200]
+    log.info("AUTO %s", msg)
+
+
+# ---------------------------------------------------------------------------------------------------------------- one run
+async def _daily(provider, token_of, name: str, days: int, now: dt.datetime) -> pd.DataFrame:
+    from app.indicators.confirmed_bars import drop_incomplete_trailing_daily_bar
+    m = await token_of(name)
+    if m is None:
+        raise LookupError(f"{name}: not found")
+    df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, now - dt.timedelta(days=days), now)
+    return drop_incomplete_trailing_daily_bar(df, now) if len(df) else df
+
+
+BEST_N = 5
+BG_PACE = 1.0                       # seconds between two candle requests of the evening run: slow on purpose, the live app keeps the bandwidth
+
+
+def best_candidates(rot: dict, strong: set[str], fo: set[str]) -> tuple[str | None, list[tuple[str, list[str]]]]:
+    """'Best' stocks (owner via the scanner, 8 Dec 2026): the LEADING sector's top-5 steady leaders first, then each STRONG sector's top 5 (by 3-month
+    strength), as [(sector key, [F&O symbols])] in that order. Leading = the highest 3-month median return (ties: 6-month)."""
+    secs = [x for x in rot.get("sectors") or [] if (x.get("now") or {}).get("m3") is not None]
+    secs.sort(key=lambda x: (x["now"]["m3"], x["now"].get("m6") or -1e9), reverse=True)
+    leading = secs[0]["key"] if secs else None
+    top = lambda x: [c["symbol"] for c in (x.get("consistent") or [])[:BEST_N] if c.get("symbol") in fo]
+    order = ([(secs[0]["key"], top(secs[0]))] if secs else []) + [(x["key"], top(x)) for x in secs[1:] if x["key"] in strong]
+    return leading, order
+
+
+async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, rotation: dict | None = None) -> dict:
+    """Sector verdicts, the Best candidates and their setups. Reads candles only (no order, no change)."""
+    now = now or dt.datetime.now(IST).replace(tzinfo=None)
+    sectors, strong = [], set()
+    for key, names in SECTOR_INDEX.items():
+        row = {"key": key, "index": names[0], "verdict": "N/A"}
+        for nm in names:
+            try:
+                df = await _daily(provider, provider.resolve_index, nm, INDEX_DAYS, now)
+                row.update(index=nm, **sector_verdict(df))
+                break
+            except Exception:              # name unknown to this source: try the next name
+                pass
+            finally:
+                await sleep(PACE)
+        if row["verdict"] == "STRONG":
+            strong.add(key)
+        sectors.append(row)
+    fo = set(fo_symbols())
+    leading, order = best_candidates(rotation or {}, strong, fo)
+    setups: dict[str, dict] = {}
+    failed = []
+    for _key, syms in order:
+        for sym in syms:
+            if sym in setups:
+                continue
+            try:
+                df = await _daily(provider, provider.resolve_equity, sym, STOCK_DAYS, now)
+                st = buy_setup(sym, df)
+            except Exception as exc:
+                failed.append({"symbol": sym, "why": str(exc)[:120]})
+                st = None
+            await sleep(PACE)
+            setups[sym] = asdict(st) if st is not None else None
+    picks, seen, cand = [], set(), []
+    for i, (key, syms) in enumerate(order):
+        got = []
+        for sym in syms:
+            d = setups.get(sym)
+            if d is None:
+                continue
+            cand.append(d | {"sectors": [key]})
+            if sym not in seen and qualifies(Setup(**d)):
+                got.append(d | {"sectors": [key], "tier": "leading" if i == 0 else "strong"})
+                seen.add(sym)
+        if i == 0 and got:                                              # the leading sector has a BUY setup: that is the list
+            picks = got
+            break
+        if i > 0:
+            picks += got
+    return {"ran_at": now.isoformat(timespec="minutes"), "sectors": sectors, "strong": sorted(strong), "leading": leading,
+            "universe": len(setups), "picks": picks, "near": [c for c in cand if c["distance_pct"] is not None and 0 <= c["distance_pct"] <= 5],
+            "rotation_as_of": (rotation or {}).get("as_of"), "failed": failed}
+
+
+def auto_instruments(group, owner: str) -> list:
+    return [i for i in group.instruments.values() if i.owner == owner and getattr(i, "auto", False)]
+
+
+async def apply(group, owner: str, result: dict, st: dict) -> None:
+    """Keep the owner's Auto stocks in step with today's picks (paper only)."""
+    picked = {p["symbol"]: p for p in result["picks"]}
+    for inst in auto_instruments(group, owner):                          # 1) drop the ones no longer picked, only while flat
+        if inst.symbol in picked:
+            continue
+        pos = (group.snapshots.get(inst.id) or {}).get("position")
+        if pos:
+            continue                                                    # an open BUY stays until its own stop closes it
+        group.remove(inst.id, owner=owner)
+        _log(st, f"{inst.symbol} removed: no longer picked and flat")
+    have = {i.symbol for i in group.instruments.values() if i.owner == owner}
+    used = 0.0
+    for inst in auto_instruments(group, owner):
+        snap = group.snapshots.get(inst.id) or {}
+        used += float(snap.get("ltp") or 0) * (inst.quantity or 0) * MARGIN_RATE
+    for sym, p in picked.items():                                       # 2) add the new ones, nearest first, within the caps
+        if sym in have:
+            continue
+        try:
+            from app.providers import angelone_scrip_master as asm
+            contracts = await asm.get_future_contracts(sym)
+            lot = min((c for c in contracts if c.underlying == sym), key=lambda c: c.expiry).lot_size if contracts else None
+        except Exception:
+            lot = None
+        if not lot:
+            _log(st, f"{sym} skipped: no futures contract found")
+            continue
+        margin = p["close"] * lot * MARGIN_RATE
+        risk = (p["point"] - p["stop"]) * lot if p.get("stop") is not None and p["point"] > p["stop"] else None
+        if used + margin > MARGIN_CAP:
+            _log(st, f"{sym} skipped: margin ~₹{margin:,.0f} would pass the ₹{MARGIN_CAP:,.0f} cap (used ~₹{used:,.0f})")
+            continue
+        if risk is not None and risk > RISK_CAP:
+            _log(st, f"{sym} skipped: risk to the first stop ~₹{risk:,.0f} is above ₹{RISK_CAP:,.0f}")
+            continue
+        try:
+            inst = await group.add(sym, "FUTURE", "1D", 1, None, owner=owner, long_only=True, auto=True)
+        except Exception as exc:
+            _log(st, f"{sym} not added: {str(exc)[:120]}")
+            continue
+        if not getattr(inst, "auto", False):                            # the owner already had this symbol by hand: leave theirs alone
+            continue
+        used += margin
+        _log(st, f"{sym} added (paper, Only BUY): point {p['point']}, close {p['close']}, {p['distance_pct']}% below, weekly RSI {p['weekly_rsi']}, "
+                 f"sector {', '.join(p['sectors'])}, margin ~₹{margin:,.0f}")
+
+
+def owner_id() -> str | None:
+    from app.paper_trading.engine import LEGACY_OWNER_PATH
+    try:
+        return LEGACY_OWNER_PATH.read_text().strip() or None
+    except OSError:
+        return None
+
+
+_running = asyncio.Lock()
+
+
+async def run_once(group, force: bool = False) -> dict:
+    async with _running:
+        st = load_state()
+        if not st.get("enabled", True) and not force:
+            return st
+        owner = owner_id()
+        if owner is None:
+            _log(st, "no owner account yet: nothing done")
+            save_state(st)
+            return st
+        eng = group.sahi or group.angel
+        try:
+            from app import sector_rotation
+            now = dt.datetime.now(IST).replace(tzinfo=None)
+            _log(st, f"Best stocks: reading {st.get('rotation_stocks', 'about 660')} stocks in the background on "
+                     f"{'Sahi' if eng is group.sahi else 'Angel One'} (slow on purpose, the app is not loaded)")
+            save_state(st)
+            rot = await sector_rotation.build(eng.provider, now, pace=BG_PACE)
+            st["rotation_stocks"] = rot.get("read")
+            st["rotation"] = {"as_of": rot["as_of"], "sectors": [{"key": x["key"], "now": x["now"], "consistent": x["consistent"][:BEST_N]}
+                                                               for x in rot["sectors"]]}
+            result = await scan(eng.provider, rotation=rot, sleep=asyncio.sleep)
+        except Exception as exc:
+            from app import sector_rotation
+            sector_rotation.PROGRESS["running"] = False
+            _log(st, f"scan failed: {str(exc)[:160]}")
+            save_state(st)
+            return st
+        st.update(result)
+        st["source"] = "Sahi" if eng is group.sahi else "Angel One"
+        _log(st, f"scan done on {st['source']}: leading {result['leading']}, strong {', '.join(result['strong']) or 'none'}; "
+                 f"{len(result['picks'])} pick(s) of {result['universe']} Best stocks (rotation {result['rotation_as_of']})")
+        if st.get("enabled", True):
+            await apply(group, owner, result, st)
+        st["last_day"] = dt.datetime.now(IST).date().isoformat()
+        save_state(st)
+        return st
+
+
+async def loop(group) -> None:
+    """Once a trading day (Mon-Fri, not an NSE holiday) after RUN_AFTER IST."""
+    while True:
+        try:
+            now = dt.datetime.now(IST)
+            st = load_state()
+            if now.weekday() < 5 and now.time() >= RUN_AFTER and st.get("last_day") != now.date().isoformat() and _trading_day(now.date()):
+                await run_once(group)
+        except Exception:
+            log.exception("auto picks run failed")
+        await asyncio.sleep(300)
+
+
+def _last_trading_day(now: dt.datetime) -> dt.date:
+    """The latest day whose close is final at `now` (today after 15:30, else the day before), skipping weekends and holidays."""
+    d = now.date() if now.time() >= dt.time(15, 30) else now.date() - dt.timedelta(days=1)
+    while d.weekday() >= 5 or not _trading_day(d):
+        d -= dt.timedelta(days=1)
+    return d
+
+
+def _trading_day(d: dt.date) -> bool:
+    try:
+        from app.ops import market_calendar
+        return not market_calendar.closes_day(market_calendar.entry(d))
+    except Exception:
+        return True

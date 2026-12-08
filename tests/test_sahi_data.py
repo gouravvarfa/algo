@@ -279,7 +279,7 @@ class FakeEngine:
         self.name, self.instruments, self.snapshots, self.errors, self.faults, self.feed = name, {}, {}, {}, {}, FakeFeed()
         self.added, self.removed = [], []
 
-    async def add(self, symbol, instrument_type, timeframe, size, lookback_days, owner=None, added_at=None, from_date=None):
+    async def add(self, symbol, instrument_type, timeframe, size, lookback_days, owner=None, added_at=None, from_date=None, long_only=False, auto=False):
         if symbol == "BAD":
             raise RuntimeError("not on Sahi")
         i = FakeInst(f"{self.name}-{symbol}", owner, symbol, instrument_type, size)

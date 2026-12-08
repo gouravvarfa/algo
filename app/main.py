@@ -72,6 +72,8 @@ async def lifespan(_: FastAPI):
     asyncio.create_task(_selftest_loop())                  # known-answer checks every 10 minutes (developer panel)
     from app.ops import market_calendar
     asyncio.create_task(market_calendar.loop())             # NSE trading holidays into the market calendar (at start, then every 12 h)
+    from app import auto_picks
+    asyncio.create_task(auto_picks.loop(engine))            # Auto stocks: the scanner rule once a trading day after 19:30 IST (paper only)
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -437,6 +439,61 @@ async def set_direction(instrument_id: str, body: DirectionBody, request: Reques
     e._save()
     await engine.refresh_one(inst)
     return {"long_only": inst.long_only}
+
+
+def _owner_only(request: Request) -> str:
+    u = getattr(request.state, "user", None)
+    if u is None or not authz.is_owner(u):
+        raise HTTPException(403, "Only the owner can see Auto stocks.")
+    return u["id"]
+
+
+@app.get("/api/auto-picks")
+async def auto_picks_view(request: Request):
+    """Auto stocks (owner, 8 Dec 2026): today's scanner-rule result and the owner's Auto stocks with their paper position."""
+    from app import auto_picks
+    owner = _owner_only(request)
+    st = auto_picks.load_state()
+    items, used = [], 0.0
+    for inst in auto_picks.auto_instruments(engine, owner):
+        snap = engine.snapshots.get(inst.id) or {}
+        margin = float(snap.get("ltp") or 0) * (inst.quantity or 0) * auto_picks.MARGIN_RATE
+        used += margin
+        items.append({"id": inst.id, "symbol": inst.symbol, "contract": inst.trading_symbol, "lots": inst.lots, "lot_size": inst.lot_size,
+                      "added_at": inst.added_at, "ltp": snap.get("ltp"), "position": snap.get("position"), "margin": round(margin)})
+    return {"enabled": st.get("enabled", True), "ran_at": st.get("ran_at"), "source": st.get("source"), "sectors": st.get("sectors", []),
+            "leading": st.get("leading"), "rotation_as_of": st.get("rotation_as_of"),
+            "strong": st.get("strong", []), "universe": st.get("universe"), "picks": st.get("picks", []), "near": st.get("near", []),
+            "failed": st.get("failed", []), "log": st.get("log", [])[:60], "items": items, "margin_used": round(used),
+            "caps": {"capital": auto_picks.CAPITAL, "margin": auto_picks.MARGIN_CAP, "risk": auto_picks.RISK_CAP, "band_pct": auto_picks.BAND_PCT,
+                     "rsi": auto_picks.RSI_BUY, "fresh": auto_picks.FRESH_SESSIONS, "run_after": auto_picks.RUN_AFTER.strftime("%H:%M")}}
+
+
+class AutoEnabled(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/auto-picks/enabled")
+async def auto_picks_enabled(body: AutoEnabled, request: Request):
+    """Off: no stock is added or removed (open ones run on as they are)."""
+    from app import auto_picks
+    _owner_only(request)
+    st = auto_picks.load_state()
+    st["enabled"] = body.enabled
+    auto_picks._log(st, "switched " + ("ON" if body.enabled else "OFF"))
+    auto_picks.save_state(st)
+    return {"enabled": body.enabled}
+
+
+@app.post("/api/auto-picks/run")
+async def auto_picks_run(request: Request):
+    """Run the scan now (a few minutes: ~200 candle requests). In market hours it reads finished closes only."""
+    from app import auto_picks
+    _owner_only(request)
+    if auto_picks._running.locked():
+        return {"started": False, "why": "already running"}
+    asyncio.create_task(auto_picks.run_once(engine, force=True))
+    return {"started": True}
 
 
 @app.delete("/api/instruments/{instrument_id}")

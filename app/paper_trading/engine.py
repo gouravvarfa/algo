@@ -137,6 +137,7 @@ class Instrument(BaseModel):
     owner: str | None = None  # platform user id; None = the single-user / open-mode watchlist
     session: str = "NSE"  # the trading day the strategy's first-candle / gap rules use: NSE, or MCX for gold and silver
     long_only: bool = False  # 'Only BUY' (owner, 7 Dec 2026): a SELL signal only closes the BUY, no short is taken; off = BUY and SELL as before
+    auto: bool = False  # an Auto stock (owner, 8 Dec 2026): added and removed by app/auto_picks.py from the scanner rule; PAPER ONLY, never real
     point_value: float | None = None  # rupees per lot for a price move of 1.00 when the lot size alone does not say (MCX gold / silver); None = quantity x points
 
     @property
@@ -509,7 +510,7 @@ class PaperEngine:
 
     # ---- watchlist -------------------------------------------------------
     async def add(self, symbol: str, instrument_type: str, timeframe: str, size: int, lookback_days: int | None, owner: str | None = None,
-                  added_at: str | None = None, from_date: str | None = None) -> Instrument:
+                  added_at: str | None = None, from_date: str | None = None, long_only: bool = False, auto: bool = False) -> Instrument:
         """`added_at` / `from_date` (optional): kept from the same strategy moved here from the other market-data engine, so it is not a NEW
         strategy that starts flat (5 Dec 2026: the first switch to Sahi showed every position flat)."""
         symbol = symbol.strip().upper()
@@ -548,8 +549,8 @@ class PaperEngine:
         inst = Instrument(
             id=uuid.uuid4().hex[:10], symbol=symbol, instrument_type=instrument_type, timeframe=timeframe,
             from_date=from_date or (now - dt.timedelta(days=lookback)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
-            added_at=added_at or now.isoformat(), owner=owner, **fields,
-        )
+            added_at=added_at or now.isoformat(), owner=owner, long_only=long_only, auto=auto, **fields,
+        )   # both flags set BEFORE the first evaluation: an Auto stock is never once seen as a real-eligible strategy
         self.instruments[inst.id] = inst
         self._save()
         self.feed.subscribe(inst.exch_seg, inst.token)
@@ -1166,7 +1167,8 @@ class PaperEngine:
         JOURNAL_SEEN.write_text(json.dumps(seen))
         self._shadow_call(dryrun.record, events, snap)                  # the orders a real account would send (written only, never sent)
         self._shadow_step("handle", events, snap, now_ist())            # the simulated account follows the signals with its own fills
-        self._real_step("handle", events, snap, now_ist())              # accounts that switched real orders on for this instrument
+        if not getattr(inst, "auto", False):                            # an Auto stock (scanner pick) is paper only: never told to the real executor
+            self._real_step("handle", events, snap, now_ist())              # accounts that switched real orders on for this instrument
 
     @staticmethod
     def _shadow_call(fn, *args) -> None:
@@ -1225,7 +1227,8 @@ class PaperEngine:
                 ops_incidents.record("engine", f"{inst.symbol} recovered", severity="info", user_id=owner, auto_action="fault cleared")
             self._journal(inst, self.snapshots[inst.id])
             self._shadow_step("sync", inst.id, owner, inst.symbol, self.snapshots[inst.id], now_ist())
-            self._real_step("sync", inst.id, owner, inst.symbol, self.snapshots[inst.id], now_ist())
+            if not getattr(inst, "auto", False):                        # Auto stocks are paper only (owner, 8 Dec 2026)
+                self._real_step("sync", inst.id, owner, inst.symbol, self.snapshots[inst.id], now_ist())
         except Exception as exc:  # one bad instrument (or user) must never stop the others: isolate it, record it, go on
             log.exception("refresh failed for %s", inst.symbol)
             msg = str(exc) or exc.__class__.__name__
