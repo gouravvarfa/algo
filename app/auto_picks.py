@@ -428,19 +428,7 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
             benched[inst.symbol] = (today + dt.timedelta(days=BENCH_DAYS)).isoformat()
             _log(st, f"{inst.symbol} removed: its last {LOSS_STREAK} BUYs all hit the stop at a loss; not picked again until {benched[inst.symbol]}")
     st["benched"] = benched
-    moved = set()
-    for inst in [i for i in group.instruments.values() if getattr(i, "auto", False) and i.owner != owner]:   # auto stocks under another account
-        if not (group.snapshots.get(inst.id) or {}).get("position"):                                         # (the old owner file): flat ones go
-            group.remove(inst.id, owner=inst.owner)
-            moved.add(inst.symbol)
-            _log(st, f"{inst.symbol} (auto, other account) removed: Auto Stocks belong to the owner's own account")
-    for inst in [i for i in group.instruments.values() if i.owner == owner and not getattr(i, "auto", False) and getattr(i, "long_only", False)
-                 and i.timeframe == "1D" and i.symbol in set(picked) | moved]:
-        inst.auto = True                                   # the owner's own Only-BUY copy of a pick IS the auto stock (DIVISLAB, LAURUSLABS on Sahi)
-        e = group.engine_of(inst.id)
-        if e is not None:
-            e._save()
-        _log(st, f"{inst.symbol} taken into Auto Stocks: the owner's Only-BUY {inst.symbol} already runs it")
+    adopt(group, owner, st, set(picked))
     for sym in [x for x in picked if x in benched]:
         picked.pop(sym)
     # 1) nothing is removed just for leaving the list (owner, 8 Dec 2026: 'jab tak 20 lakh tak kharidari nhi hui ... replace na kare bus naya add
@@ -501,6 +489,28 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         bt = p.get("bt") or {}
         _log(st, f"{sym} added (paper, Only BUY): close {p['close']}, {where}, weekly RSI {round(p['weekly_rsi'] or 0, 1)}, sector {', '.join(p['sectors'])}, "
                  f"backtest {bt.get('trades')} trades PF {bt.get('pf')} DD {bt.get('max_dd_pct')}%, margin ~₹{margin:,.0f}")
+
+
+def adopt(group, owner: str, st: dict, picked: set) -> bool:
+    """Auto stocks under another account (the old legacy_owner.txt) move to the owner's own Only-BUY copy; runs in apply and when the page opens
+    (9 Dec 2026), so no scan is needed. True when something changed."""
+    picked = set(picked) | {p.get("symbol") for p in st.get("picks") or []}
+    changed = False
+    moved = set()
+    for inst in [i for i in group.instruments.values() if getattr(i, "auto", False) and i.owner != owner]:   # auto stocks under another account
+        if not (group.snapshots.get(inst.id) or {}).get("position"):                                         # (the old owner file): flat ones go
+            group.remove(inst.id, owner=inst.owner)
+            moved.add(inst.symbol)
+            changed = True
+            _log(st, f"{inst.symbol} (auto, other account) removed: Auto Stocks belong to the owner's own account")
+    for inst in [i for i in group.instruments.values() if i.owner == owner and not getattr(i, "auto", False) and getattr(i, "long_only", False)
+                 and i.timeframe == "1D" and i.symbol in picked | moved]:
+        inst.auto, changed = True, True                    # the owner's own Only-BUY copy of a pick IS the auto stock (DIVISLAB, LAURUSLABS on Sahi)
+        e = group.engine_of(inst.id)
+        if e is not None:
+            e._save()
+        _log(st, f"{inst.symbol} taken into Auto Stocks: the owner's Only-BUY {inst.symbol} already runs it")
+    return changed
 
 
 def bank_pnl(st: dict, inst, snap: dict) -> None:

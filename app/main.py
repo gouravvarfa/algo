@@ -454,6 +454,8 @@ async def auto_picks_view(request: Request):
     from app import auto_picks
     owner = _owner_only(request)
     st = auto_picks.load_state()
+    if auto_picks.adopt(engine, owner, st, set()):       # auto stocks left under the old owner file's account: moved now, no scan needed
+        auto_picks.save_state(st)
     items = _auto_items(owner)
     used = sum(i["margin"] for i in items)
     return {"enabled": st.get("enabled", True), "ran_at": st.get("ran_at"), "source": st.get("source"), "sectors": st.get("sectors", []),
