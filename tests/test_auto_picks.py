@@ -358,3 +358,12 @@ def test_the_best_pdf_says_what_is_missing_in_the_scanners_words():
     best = [{"key": "psu_bank", "now": {"m3": 10.2, "m6": 11.4}, "rows": [{**row(), "hits": 3, "years": 5}]}]
     pdf = r.build({"best": best, "leading": "psu_bank"}, [], {"margin": 2e6, "risk": 1e5, "rsi": 60, "run_after": "19:30"})
     assert pdf[:5] == b"%PDF-"
+
+
+def test_auto_stocks_pnl_is_its_own_and_keeps_removed_stocks():
+    st = {}
+    class I: symbol, added_at = "OLD", "2026-12-01"
+    ap.bank_pnl(st, I, {"stats": {"live_trades": 3, "live_wins": 0, "live_realized": -900.0}})
+    items = [{"realized": 1500.0, "unrealized": 400.0, "trades": 2, "wins": 1}, {"realized": 0.0, "unrealized": -100.0, "trades": 0, "wins": 0}]
+    s = ap.pnl_summary(st, items)
+    assert s["realized"] == 600.0 and s["open"] == 300.0 and s["total"] == 900.0 and s["trades"] == 5 and s["wins"] == 1 and s["win_pct"] == 20.0

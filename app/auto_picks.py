@@ -423,6 +423,7 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         done = [t for t in snap.get("trades") or [] if t.get("live") and t.get("status") in ("WIN", "LOSS", "BREAKEVEN")]
         done.sort(key=lambda t: str(t.get("exit_date") or ""))
         if len(done) >= LOSS_STREAK and all(t["status"] == "LOSS" for t in done[-LOSS_STREAK:]):
+            bank_pnl(st, inst, snap)
             group.remove(inst.id, owner=owner)
             benched[inst.symbol] = (today + dt.timedelta(days=BENCH_DAYS)).isoformat()
             _log(st, f"{inst.symbol} removed: its last {LOSS_STREAK} BUYs all hit the stop at a loss; not picked again until {benched[inst.symbol]}")
@@ -465,6 +466,7 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
                 freed += m_of(i)
             if out and used - freed + margin <= MARGIN_CAP:              # only when that really makes room: never removed for nothing
                 for worst in out:
+                    bank_pnl(st, worst, group.snapshots.get(worst.id) or {})
                     group.remove(worst.id, owner=owner)
                     _log(st, f"{worst.symbol} replaced by {sym}: margin full, no BUY in {held_days(worst, today)} sessions, {sym} ranks higher")
                 used -= freed
@@ -486,6 +488,26 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         bt = p.get("bt") or {}
         _log(st, f"{sym} added (paper, Only BUY): close {p['close']}, {where}, weekly RSI {round(p['weekly_rsi'] or 0, 1)}, sector {', '.join(p['sectors'])}, "
                  f"backtest {bt.get('trades')} trades PF {bt.get('pf')} DD {bt.get('max_dd_pct')}%, margin ~₹{margin:,.0f}")
+
+
+def bank_pnl(st: dict, inst, snap: dict) -> None:
+    """A stock leaving Auto Stocks keeps its paper P&L in the Auto Stocks total (owner, 9 Dec 2026: 'p and l alag se maintain hoga ... total sab
+    stock ke milakar'): its realized P&L since it was added goes to st['closed']."""
+    stats = snap.get("stats") or {}
+    st.setdefault("closed", []).append({"symbol": inst.symbol, "added_at": str(getattr(inst, "added_at", "") or "")[:10],
+                                        "removed_at": dt.datetime.now(IST).date().isoformat(), "trades": stats.get("live_trades") or 0,
+                                        "wins": stats.get("live_wins") or 0, "pnl": round(float(stats.get("live_realized") or 0), 2)})
+
+
+def pnl_summary(st: dict, items: list[dict]) -> dict:
+    """The Auto Stocks P&L, apart from every other strategy: running stocks' realized + open P&L since they were added, plus stocks already removed."""
+    closed = st.get("closed") or []
+    realized = sum(i.get("realized") or 0 for i in items) + sum(c["pnl"] for c in closed)
+    open_ = sum(i.get("unrealized") or 0 for i in items)
+    trades = sum(i.get("trades") or 0 for i in items) + sum(c["trades"] for c in closed)
+    wins = sum(i.get("wins") or 0 for i in items) + sum(c["wins"] for c in closed)
+    return {"total": round(realized + open_, 2), "realized": round(realized, 2), "open": round(open_, 2), "trades": trades, "wins": wins,
+            "win_pct": round(wins / trades * 100, 1) if trades else None, "closed": closed[-50:]}
 
 
 def owner_id() -> str | None:

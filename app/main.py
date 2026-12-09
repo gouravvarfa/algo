@@ -460,6 +460,7 @@ async def auto_picks_view(request: Request):
             "leading": st.get("leading"), "rotation_as_of": st.get("rotation_as_of"),
             "strong": st.get("strong", []), "universe": st.get("universe"), "picks": st.get("picks", []), "near": st.get("near", []),
             "failed": st.get("failed", []), "log": st.get("log", [])[:60], "items": items, "margin_used": round(used),
+            "pnl": auto_picks.pnl_summary(st, items),
             "caps": _auto_caps(), "report_link": f"/r/auto-stocks/{auto_picks.report_token()}.pdf"}
 
 
@@ -470,7 +471,9 @@ def _auto_items(owner: str) -> list[dict]:
         snap = engine.snapshots.get(inst.id) or {}
         margin = float(snap.get("ltp") or 0) * (inst.quantity or 0) * auto_picks.MARGIN_RATE
         items.append({"id": inst.id, "symbol": inst.symbol, "contract": inst.trading_symbol, "lots": inst.lots, "lot_size": inst.lot_size,
-                      "added_at": inst.added_at, "ltp": snap.get("ltp"), "position": snap.get("position"), "margin": round(margin)})
+                      "added_at": inst.added_at, "ltp": snap.get("ltp"), "position": snap.get("position"), "margin": round(margin),
+                      "realized": (snap.get("stats") or {}).get("live_realized") or 0.0, "unrealized": (snap.get("stats") or {}).get("unrealized") or 0.0,
+                      "trades": (snap.get("stats") or {}).get("live_trades") or 0, "wins": (snap.get("stats") or {}).get("live_wins") or 0})
     return items
 
 

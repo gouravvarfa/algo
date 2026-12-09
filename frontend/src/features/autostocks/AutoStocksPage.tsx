@@ -6,12 +6,13 @@ interface Sector { key: string; index: string; d?: number | null; w?: number | n
 interface Pick { symbol: string; state: string; point: number; close: number; distance_pct: number; days: number; weekly_rsi: number; stop: number | null; as_of: string; sectors: string[]; tier?: string; near?: boolean
   rs?: { vs_nifty_3m?: number | null; vs_nifty_6m?: number | null; rising?: boolean; ok: boolean } | null
   bt?: { trades: number; wins: number; win_pct: number; total_pct: number; pf: number; max_dd_pct: number; from: string | null; ok: boolean } | null }
-interface Item { id: string; symbol: string; contract: string; lots: number; lot_size: number; added_at: string; ltp: number | null; margin: number
+interface Item { realized?: number; unrealized?: number; id: string; symbol: string; contract: string; lots: number; lot_size: number; added_at: string; ltp: number | null; margin: number
   position: { direction: string; entry_price: number; stop?: number } | null }
 export interface AutoData {
   enabled: boolean; ran_at: string | null; source: string | null; leading?: string | null; rotation_as_of?: string | null; sectors: Sector[]; strong: string[]; universe: number | null
   picks: Pick[]; near: Pick[]; failed: { symbol: string; why: string }[]; log: { at: string; msg: string }[]; items: Item[]; margin_used: number
   report_link?: string
+  pnl?: { total: number; realized: number; open: number; trades: number; wins: number; win_pct: number | null }
   caps: { capital: number; margin: number; risk: number; band_pct: number; rsi: number; fresh: number; run_after: string }
 }
 
@@ -41,6 +42,10 @@ export default function AutoStocksPage() {
         </div>
       </div>
       <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap' }}>
+        <div><div className="sub">Total P&L (paper, all auto stocks)</div><b style={{ fontSize: 22, color: (d.pnl?.total ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)' }}>{rs(d.pnl?.total ?? 0)}</b></div>
+        <div><div className="sub">Booked</div><b style={{ color: (d.pnl?.realized ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)' }}>{rs(d.pnl?.realized ?? 0)}</b></div>
+        <div><div className="sub">Open</div><b style={{ color: (d.pnl?.open ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)' }}>{rs(d.pnl?.open ?? 0)}</b></div>
+        <div><div className="sub">Trades · win</div><b>{d.pnl?.trades ?? 0}{d.pnl?.win_pct != null ? ` · ${d.pnl.win_pct}%` : ''}</b></div>
         <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
         <div><div className="sub">Stocks running</div><b>{d.items.length}</b></div>
         <div><div className="sub">Last scan</div><b>{d.ran_at ? d.ran_at.replace('T', ' ') : 'not yet'}</b></div>
@@ -48,6 +53,11 @@ export default function AutoStocksPage() {
           <div className="sub">Margin used (est.) {rs(d.margin_used)} of {rs(d.caps.margin)}</div>
           <div style={{ height: 8, background: 'var(--border, #ddd)', borderRadius: 4 }}><div style={{ width: pct + '%', height: 8, borderRadius: 4, background: 'var(--success)' }} /></div>
         </div>
+      </div>
+      <div className="row" style={{ gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+        {d.items.map((i) => { const v = (i.realized ?? 0) + (i.unrealized ?? 0); return (
+          <span key={i.id} className="chip" style={{ padding: '2px 8px', borderRadius: 12, border: '1px solid var(--border, #ddd)' }}>
+            {i.symbol} <b style={{ color: v >= 0 ? 'var(--success)' : 'var(--danger)' }}>{rs(v)}</b></span>) })}
       </div>
     </div>
   )
