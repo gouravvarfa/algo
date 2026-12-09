@@ -52,7 +52,7 @@ function useInstrumentId(only?: string[]) {
 export default function TopBottomPage({ realOnly = false, only, top, bottom }: { realOnly?: boolean; only?: string[]; top?: ReactNode; bottom?: ReactNode } = {}) {
   const ds = useDataSource()
   const qc = useQueryClient()
-  const { ov, found, add, needsAdd, futures } = useInstrumentId(realOnly ? only ?? [] : undefined)
+  const { ov, found, add, needsAdd, futures } = useInstrumentId(realOnly ? only ?? [] : only)   // Auto Stocks: the same dashboard, only its paper auto stocks
   const [, setParams] = useSearchParams()
   const [tf, setTf] = useState<'1D' | '15m'>(() => { try { return localStorage.getItem('dash.tf') === '15m' ? '15m' : '1D' } catch { return '1D' } })
   const pickTf = (v: '1D' | '15m') => { setTf(v); try { localStorage.setItem('dash.tf', v) } catch { /* private window */ } }

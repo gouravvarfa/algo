@@ -39,7 +39,7 @@ def test_a_best_stock_is_added_signal_or_not_when_its_backtest_passes_and_rsi_is
     assert ap.qualifies(S("X", "SELL", 100.0, 90.0, 10.0, 6, 65.0)) and not ap.near(S("X", "SELL", 100.0, 90.0, 10.0, 6, 65.0))   # far: added, not near
     assert ap.qualifies(S("X", "BUY", None, 98.0, None, 0, 70.0))            # signal already came (DIVISLAB, 8 Dec): added, the engine takes the NEXT BUY
     assert not ap.near(S("X", "SELL", 100.0, 98.0, 2.0, 4, 65.0))           # not fresh
-    assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 60.0))      # RSI must be ABOVE 60
+    assert ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 55.0))          # RSI is not a paper gate (9 Dec): the Top Bottom BUY is
     assert not ap.qualifies(S("X", "SELL", 100.0, 98.0, 2.0, 6, 65.0, bt={"ok": False}))   # its own backtest failed: never added
 
 
@@ -123,10 +123,10 @@ def test_best_candidates_leading_sector_first_then_strong_sectors_by_three_month
     fo = {"SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA", "LUPIN", "INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN", "PNB", "FEDERALBNK", "INFY"}
     leading, order = ap.best_candidates(rot, {"psu_bank", "pharma", "bank"}, fo)
     assert leading == "psu_bank"
-    assert order == [("psu_bank", ["INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN"]),          # top 5 only: PNB (6th) is not Best
-                     ("bank", ["FEDERALBNK"]), ("pharma", ["SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA"])]
+    assert order == [("psu_bank", ["INDIANB", "BANKBARODA", "CANBK", "UNIONBANK", "SBIN", "PNB"]),   # top 10 tested for paper (9 Dec)
+                     ("bank", ["FEDERALBNK"]), ("pharma", ["SUNPHARMA", "IPCALAB", "DIVISLAB", "CIPLA", "LUPIN"])]
     leading, order = ap.best_candidates(rot, {"pharma", "bank"}, fo)
-    assert leading == "psu_bank" and [k for k, _ in order] == ["bank", "pharma"]     # leading but not STRONG: not tested (owner, 8 Dec 2026)   # non-F&O VIYASH dropped; LUPIN is 6th
+    assert leading == "psu_bank" and [k for k, _ in order] == ["psu_bank", "bank", "pharma"]     # the leading sector always counts (9 Dec 2026)   # non-F&O VIYASH dropped; LUPIN is 6th
 
 
 def test_scan_takes_the_leading_sector_when_it_has_a_setup_else_the_strong_sectors(monkeypatch):

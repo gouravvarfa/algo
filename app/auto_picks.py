@@ -112,7 +112,7 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
-SCAN_V = 4                          # raise when the scan's rules change: the evening job then runs once more the same day
+SCAN_V = 5                          # raise when the scan's rules change: the evening job then runs once more the same day
 NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
 
 
@@ -246,8 +246,9 @@ def near(st: Setup) -> bool:
 def qualifies(st: Setup) -> bool:
     """A Best stock is added whether or not its signal has come (owner, 8 Dec 2026: 'unhe bhi daldo signal aye ya na aye jab signal ayega tab
     automatically trigger hojayega'): its own backtest passes and its weekly RSI is above 60. The engine takes the next BUY."""
-    return (st.bt is not None and bool(st.bt.get("ok")) and st.weekly_rsi is not None and st.weekly_rsi > RSI_BUY
-            and (st.rs is None or bool(st.rs.get("ok"))))
+    # weekly RSI > 60 is no longer a gate for paper (owner, 9 Dec 2026: 'properly stocks nhi aarahe ... apne app lag top bottom stretegy'):
+    # the Top Bottom BUY signal itself is the entry; RSI stays on the PDF as the scanner's 'Ready' check
+    return st.bt is not None and bool(st.bt.get("ok")) and (st.rs is None or bool(st.rs.get("ok")))
 
 
 # ---------------------------------------------------------------------------------------------------------------- universe
@@ -298,7 +299,8 @@ async def _daily(provider, token_of, name: str, days: int, now: dt.datetime) -> 
     return drop_incomplete_trailing_daily_bar(df, now) if len(df) else df
 
 
-BEST_N = 5
+BEST_N = 5                          # rows per sector on the PDF (the scanner's Best list)
+PICK_N = 10                         # leaders per strong sector tested for paper: 5 left too few after the backtest
 ROTATION_URL = "https://a-group-scanner.vercel.app/eod/rotation.json"
 ROTATION_MAX_AGE_DAYS = 7           # the scanner writes it on the owner's PC at ~18:45: a few days old is still the same leaders
 
@@ -328,10 +330,11 @@ def best_candidates(rot: dict, strong: set[str], fo: set[str]) -> tuple[str | No
     secs = [x for x in rot.get("sectors") or [] if (x.get("now") or {}).get("m3") is not None]
     secs.sort(key=lambda x: (x["now"]["m3"], x["now"].get("m6") or -1e9), reverse=True)
     leading = secs[0]["key"] if secs else None
-    top = lambda x: [c["symbol"] for c in (x.get("consistent") or [])[:BEST_N] if c.get("symbol") in fo]
+    top = lambda x: [c["symbol"] for c in (x.get("consistent") or [])[:PICK_N] if c.get("symbol") in fo]
     # only STRONG sectors are tested and picked (owner, 8 Dec 2026: 'bus jo strong sector me aaraha hai ussi ka test ho'); the leading one
     # first when it is strong itself
-    return leading, [(x["key"], top(x)) for x in secs if x["key"] in strong]
+    # the leading sector always counts, strong or not, so a day with few strong sectors still has stocks
+    return leading, [(x["key"], top(x)) for x in secs if x["key"] in strong or x["key"] == leading]
 
 
 async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, rotation: dict | None = None) -> dict:
@@ -363,8 +366,8 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
     failed = []
     secs_by_key = {x["key"]: x for x in (rotation or {}).get("sectors") or []}
     best_secs = [(k, [c for c in (secs_by_key[k].get("consistent") or [])[:BEST_N]]) for k, _ in order]   # every Best row, cash stocks too (the PDF)
-    for _key, rows in best_secs:
-        for sym in [c["symbol"] for c in rows]:
+    for sym in [c["symbol"] for _k, rows in best_secs for c in rows] + [x for _k, syms in order for x in syms]:
+        if True:
             if sym in setups:
                 continue
             try:
@@ -519,7 +522,7 @@ async def run_once(group, force: bool = False) -> dict:
             else:                                                       # the scanner's file is old or not there: our own (from 2017), no laptop needed
                 rot = await sector_rotation.build(eng.provider, now, pace=BG_PACE)
             st["rotation_stocks"] = rot.get("read")
-            st["rotation"] = {"as_of": rot["as_of"], "sectors": [{"key": x["key"], "now": x["now"], "consistent": x["consistent"][:BEST_N]}
+            st["rotation"] = {"as_of": rot["as_of"], "sectors": [{"key": x["key"], "now": x["now"], "consistent": x["consistent"][:PICK_N]}
                                                                for x in rot["sectors"]]}
             result = await scan(eng.provider, rotation=rot, sleep=asyncio.sleep)
         except Exception as exc:
