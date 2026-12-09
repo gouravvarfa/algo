@@ -367,3 +367,16 @@ def test_auto_stocks_pnl_is_its_own_and_keeps_removed_stocks():
     items = [{"realized": 1500.0, "unrealized": 400.0, "trades": 2, "wins": 1}, {"realized": 0.0, "unrealized": -100.0, "trades": 0, "wins": 0}]
     s = ap.pnl_summary(st, items)
     assert s["realized"] == 600.0 and s["open"] == 300.0 and s["total"] == 900.0 and s["trades"] == 5 and s["wins"] == 1 and s["win_pct"] == 20.0
+
+
+def test_auto_stocks_under_another_account_move_to_the_owners_own_only_buy_copy(monkeypatch):
+    g = FakeGroup()
+    saved = []
+    g.engine_of = lambda iid: SimpleNamespace(_save=lambda: saved.append(iid))
+    g.instruments["i-X"] = SimpleNamespace(id="i-X", symbol="DIVISLAB", owner="old", auto=True, quantity=100)          # the old owner file's account
+    g.instruments["i-Y"] = SimpleNamespace(id="i-Y", symbol="DIVISLAB", owner="o", auto=False, long_only=True, timeframe="1D", quantity=100)
+    g.instruments["i-Z"] = SimpleNamespace(id="i-Z", symbol="BANKNIFTY", owner="o", auto=False, long_only=False, timeframe="1D", quantity=100)
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", {"picks": []}, st))
+    assert g.removed == ["DIVISLAB"] and g.instruments["i-Y"].auto is True and saved == ["i-Y"]
+    assert g.instruments["i-Z"].auto is False                                   # the owner's own strategies are never touched

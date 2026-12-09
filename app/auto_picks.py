@@ -112,7 +112,7 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
-SCAN_V = 5                          # raise when the scan's rules change: the evening job then runs once more the same day
+SCAN_V = 6                          # raise when the scan's rules change: the evening job then runs once more the same day
 NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
 
 
@@ -428,6 +428,19 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
             benched[inst.symbol] = (today + dt.timedelta(days=BENCH_DAYS)).isoformat()
             _log(st, f"{inst.symbol} removed: its last {LOSS_STREAK} BUYs all hit the stop at a loss; not picked again until {benched[inst.symbol]}")
     st["benched"] = benched
+    moved = set()
+    for inst in [i for i in group.instruments.values() if getattr(i, "auto", False) and i.owner != owner]:   # auto stocks under another account
+        if not (group.snapshots.get(inst.id) or {}).get("position"):                                         # (the old owner file): flat ones go
+            group.remove(inst.id, owner=inst.owner)
+            moved.add(inst.symbol)
+            _log(st, f"{inst.symbol} (auto, other account) removed: Auto Stocks belong to the owner's own account")
+    for inst in [i for i in group.instruments.values() if i.owner == owner and not getattr(i, "auto", False) and getattr(i, "long_only", False)
+                 and i.timeframe == "1D" and i.symbol in set(picked) | moved]:
+        inst.auto = True                                   # the owner's own Only-BUY copy of a pick IS the auto stock (DIVISLAB, LAURUSLABS on Sahi)
+        e = group.engine_of(inst.id)
+        if e is not None:
+            e._save()
+        _log(st, f"{inst.symbol} taken into Auto Stocks: the owner's Only-BUY {inst.symbol} already runs it")
     for sym in [x for x in picked if x in benched]:
         picked.pop(sym)
     # 1) nothing is removed just for leaving the list (owner, 8 Dec 2026: 'jab tak 20 lakh tak kharidari nhi hui ... replace na kare bus naya add
@@ -511,6 +524,15 @@ def pnl_summary(st: dict, items: list[dict]) -> dict:
 
 
 def owner_id() -> str | None:
+    """The owner's account: the first developer, made by scripts/create_owner.py (created_by empty), the same rule as authz.is_owner. 9 Dec 2026:
+    the old legacy_owner.txt pointed at another account, so the Auto Stocks page (the logged-in owner) showed none."""
+    try:
+        from app.db import platform_db
+        r = platform_db.connect().execute("SELECT id FROM users WHERE role='developer' AND created_by IS NULL AND status='ACTIVE' ORDER BY rowid LIMIT 1").fetchone()
+        if r:
+            return r[0]
+    except Exception:
+        pass
     from app.paper_trading.engine import LEGACY_OWNER_PATH
     try:
         return LEGACY_OWNER_PATH.read_text().strip() or None
