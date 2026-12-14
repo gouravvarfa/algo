@@ -89,9 +89,9 @@ def notices(now: dt.date | None = None) -> list[dict]:
             continue
         parts = []
         if c["added"]:
-            parts.append("jude: " + ", ".join(c["added"]))
+            parts.append("added: " + ", ".join(c["added"]))
         if c["removed"]:
-            parts.append("hate: " + ", ".join(c["removed"]))
+            parts.append("removed: " + ", ".join(c["removed"]))
         out.append({"date": c["date"], "added": c["added"], "removed": c["removed"],
-                    "text": f"F&O list {c['date']} ko update hui — " + " · ".join(parts) + ". Auto Stocks aur Best list ab nayi list par chalti hai."})
+                    "text": f"F&O list updated on {c['date']}: " + " · ".join(parts) + ". Auto Stocks and the Best list now use the new list."})
     return out

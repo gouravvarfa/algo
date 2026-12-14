@@ -408,6 +408,6 @@ def test_the_fo_list_updates_itself_and_says_what_changed(tmp_path, monkeypatch)
     assert "KARURVYSYA" in fo_list.symbols() and "IEX" not in fo_list.symbols()
     assert fo_list.apply(rows(new), _dt.datetime(2026, 12, 15, 16, 0)) is None                            # same list: no new change
     n = fo_list.notices(_dt.date(2026, 12, 16))
-    assert len(n) == 1 and "jude: CUB, KARURVYSYA" in n[0]["text"] and "hate: IEX, IREDA" in n[0]["text"]
+    assert len(n) == 1 and "added: CUB, KARURVYSYA" in n[0]["text"] and "removed: IEX, IREDA" in n[0]["text"]
     assert fo_list.notices(_dt.date(2026, 12, 30)) == []                                                  # shown for 7 days
     assert fo_list.apply(rows(new[:50]), _dt.datetime(2026, 12, 16, 16, 0)) is None and "KARURVYSYA" in fo_list.symbols()   # a broken read changes nothing
