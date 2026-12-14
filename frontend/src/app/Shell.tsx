@@ -77,7 +77,7 @@ export function Sidebar() {
         <BrandMark size={36} />
         <span>Algo Trading<small>Research · Strategy</small><em className="brandline" /></span>
       </NavLink>
-      {MAIN.filter((i) => i.to !== '/auto-stocks' || me?.user.owner).map((i) => <NavItem key={i.to} item={i} />)}
+      {MAIN.map((i) => <NavItem key={i.to} item={i} />)}
       <div className="idxcards">
         <IndexCard name="NIFTY" label="NIFTY 50" />
         <IndexCard name="BANKNIFTY" label="BANKNIFTY" />

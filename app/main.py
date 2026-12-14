@@ -452,9 +452,11 @@ def _owner_only(request: Request) -> str:
 async def auto_picks_view(request: Request):
     """Auto stocks (owner, 8 Dec 2026): today's scanner-rule result and the owner's Auto stocks with their paper position."""
     from app import auto_picks
-    owner = _owner_only(request)
+    me = _logged_in(request)
+    is_owner = authz.is_owner(me)
+    owner = me["id"] if is_owner else auto_picks.owner_id()
     st = auto_picks.load_state()
-    if auto_picks.adopt(engine, owner, st, set()):       # auto stocks left under the old owner file's account: moved now, no scan needed
+    if is_owner and auto_picks.adopt(engine, owner, st, set()):       # auto stocks left under the old owner file's account: moved now, no scan needed
         auto_picks.save_state(st)
     items = _auto_items(owner)
     used = sum(i["margin"] for i in items)
@@ -462,8 +464,53 @@ async def auto_picks_view(request: Request):
             "leading": st.get("leading"), "rotation_as_of": st.get("rotation_as_of"),
             "strong": st.get("strong", []), "universe": st.get("universe"), "picks": st.get("picks", []), "near": st.get("near", []),
             "failed": st.get("failed", []), "log": st.get("log", [])[:60], "items": items, "margin_used": round(used),
-            "pnl": auto_picks.pnl_summary(st, items),
+            "pnl": auto_picks.pnl_summary(st, items), "can_manage": is_owner,
             "caps": _auto_caps(), "report_link": f"/r/auto-stocks/{auto_picks.report_token()}.pdf"}
+
+
+def _logged_in(request: Request) -> dict:
+    u = getattr(request.state, "user", None)
+    if u is None:
+        raise HTTPException(401, "Log in first.")
+    return u
+
+
+def _auto_ids() -> set[str]:
+    from app import auto_picks
+    owner = auto_picks.owner_id()
+    return {i.id for i in auto_picks.auto_instruments(engine, owner)} if owner else set()
+
+
+# Every user sees the owner's Auto Stocks, read only (owner, 14 Dec 2026: 'wah sab me aana chahiye'): the same Top Bottom dashboard, only the
+# auto instruments, nothing that changes them.
+@app.get("/api/auto-picks/overview")
+async def auto_picks_overview(request: Request):
+    from app import auto_picks
+    _logged_in(request)
+    ids = _auto_ids()
+    out = engine.overview(owner=auto_picks.owner_id())
+    out["items"] = [i for i in out["items"] if i["instrument"]["id"] in ids]
+    out["angelone_configured"], out["timeframes"] = True, []
+    return out
+
+
+@app.get("/api/auto-picks/instruments/{instrument_id}")
+async def auto_picks_instrument(instrument_id: str, request: Request):
+    _logged_in(request)
+    if instrument_id not in _auto_ids():
+        raise HTTPException(404, "Not an Auto Stock")
+    snap = engine.snapshots.get(instrument_id)
+    if snap is None:
+        raise HTTPException(503, engine.errors.get(instrument_id, "Not evaluated yet"))
+    return snap
+
+
+@app.get("/api/auto-picks/journal")
+async def auto_picks_journal(request: Request, limit: int = 300):
+    from app import auto_picks
+    _logged_in(request)
+    ids = _auto_ids()
+    return [e for e in engine.journal(5000, owner=auto_picks.owner_id()) if e.get("instrument_id") in ids][:max(1, min(limit, 5000))]
 
 
 def _auto_items(owner: str) -> list[dict]:

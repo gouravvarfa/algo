@@ -36,6 +36,16 @@ export function adminViewDataSource(userId: string, name: string): DataSource {
   }
 }
 
+/** Auto Stocks (owner, 14 Dec 2026): every user sees the owner's auto stocks on the same Top Bottom dashboard, read only. */
+export const autoStocksDataSource: DataSource = {
+  key: 'auto-stocks',
+  readOnly: true,
+  overview: () => get<Overview>('/api/auto-picks/overview'),
+  instrument: (id) => get<Snapshot>(`/api/auto-picks/instruments/${id}`),
+  journal: (limit = 300) => get<JournalEvent[]>(`/api/auto-picks/journal?limit=${limit}`),
+  simPositions: async () => ({ positions: [] }),
+}
+
 const Ctx = createContext<DataSource>(ownDataSource)
 
 export function DataSourceProvider({ source, children }: { source: DataSource; children: ReactNode }) {

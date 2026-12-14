@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import TopBottomPage from '../topbottom/TopBottomPage'
+import { autoStocksDataSource, DataSourceProvider } from '../../lib/datasource'
 import { get, put } from '../../lib/api'
 
 interface Sector { key: string; index: string; d?: number | null; w?: number | null; m?: number | null; verdict: string }
@@ -12,6 +13,7 @@ export interface AutoData {
   enabled: boolean; ran_at: string | null; source: string | null; leading?: string | null; rotation_as_of?: string | null; sectors: Sector[]; strong: string[]; universe: number | null
   picks: Pick[]; near: Pick[]; failed: { symbol: string; why: string }[]; log: { at: string; msg: string }[]; items: Item[]; margin_used: number
   report_link?: string
+  can_manage?: boolean
   pnl?: { total: number; realized: number; open: number; trades: number; wins: number; win_pct: number | null }
   caps: { capital: number; margin: number; risk: number; band_pct: number; rsi: number; fresh: number; run_after: string }
 }
@@ -25,7 +27,7 @@ export default function AutoStocksPage() {
   const q = useQuery({ queryKey: ['auto-picks'], queryFn: () => get<AutoData>('/api/auto-picks'), refetchInterval: 30_000, retry: false })
   const sw = useMutation({ mutationFn: (enabled: boolean) => put('/api/auto-picks/enabled', { enabled }), onSuccess: () => qc.invalidateQueries({ queryKey: ['auto-picks'] }) })
   const d = q.data
-  if (q.isError) return <div className="page"><div className="card"><h2>Auto Stocks</h2><p className="sub">Only the owner can see this page.</p></div></div>
+  if (q.isError) return <div className="page"><div className="card"><h2>Auto Stocks</h2><p className="sub">Could not load Auto Stocks. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const pct = Math.min(100, (d.margin_used / d.caps.margin) * 100)
 
@@ -38,7 +40,8 @@ export default function AutoStocksPage() {
         </div>
         <div className="row" style={{ gap: 8 }}>
           <a className="btn" href={d.report_link ?? '/api/auto-picks/report.pdf'} target="_blank" rel="noreferrer">PDF report</a>
-          <button className={d.enabled ? 'btn' : 'btn primary'} onClick={() => sw.mutate(!d.enabled)} disabled={sw.isPending}>{d.enabled ? 'Switch OFF' : 'Switch ON'}</button>
+          {d.can_manage ? <button className={d.enabled ? 'btn' : 'btn primary'} onClick={() => sw.mutate(!d.enabled)} disabled={sw.isPending}>{d.enabled ? 'Switch OFF' : 'Switch ON'}</button>
+            : <span className="chip">read-only</span>}
         </div>
       </div>
       <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap' }}>
@@ -62,5 +65,5 @@ export default function AutoStocksPage() {
     </div>
   )
   if (d.items.length === 0) return <div className="page">{top}<div className="card"><p className="sub">No auto stock yet: the next scan adds them.</p></div></div>
-  return <TopBottomPage only={d.items.map((i) => i.id)} top={top} />
+  return <DataSourceProvider source={autoStocksDataSource}><TopBottomPage only={d.items.map((i) => i.id)} top={top} /></DataSourceProvider>
 }
