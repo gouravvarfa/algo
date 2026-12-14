@@ -394,3 +394,20 @@ def test_auto_stocks_under_another_account_move_to_the_owners_own_only_buy_copy(
     asyncio.run(ap.apply(g, "o", {"picks": []}, st))
     assert g.removed == ["DIVISLAB"] and g.instruments["i-Y"].auto is True and saved == ["i-Y"]
     assert g.instruments["i-Z"].auto is False                                   # the owner's own strategies are never touched
+
+
+def test_the_fo_list_updates_itself_and_says_what_changed(tmp_path, monkeypatch):
+    import datetime as _dt
+    from app import fo_list
+    monkeypatch.setattr(fo_list, "LIVE_PATH", tmp_path / "fo_live.json")
+    base = fo_list.symbols()
+    rows = lambda names: [{"exch_seg": "NFO", "instrumenttype": "FUTSTK", "name": n} for n in names]
+    new = [s for s in base if s not in ("IEX", "IREDA")] + ["KARURVYSYA", "CUB", "011NSETEST"]
+    ch = fo_list.apply(rows(new), _dt.datetime(2026, 12, 14, 16, 0))
+    assert ch == {"date": "2026-12-14", "added": ["CUB", "KARURVYSYA"], "removed": ["IEX", "IREDA"]}      # test symbols never count
+    assert "KARURVYSYA" in fo_list.symbols() and "IEX" not in fo_list.symbols()
+    assert fo_list.apply(rows(new), _dt.datetime(2026, 12, 15, 16, 0)) is None                            # same list: no new change
+    n = fo_list.notices(_dt.date(2026, 12, 16))
+    assert len(n) == 1 and "jude: CUB, KARURVYSYA" in n[0]["text"] and "hate: IEX, IREDA" in n[0]["text"]
+    assert fo_list.notices(_dt.date(2026, 12, 30)) == []                                                  # shown for 7 days
+    assert fo_list.apply(rows(new[:50]), _dt.datetime(2026, 12, 16, 16, 0)) is None and "KARURVYSYA" in fo_list.symbols()   # a broken read changes nothing

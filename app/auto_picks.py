@@ -253,7 +253,8 @@ def qualifies(st: Setup) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------------- universe
 def fo_symbols() -> list[str]:
-    return list(json.loads(FO_PATH.read_text(encoding="utf-8"))["symbols"])
+    from app import fo_list                         # the self-updated list (owner, 14 Dec 2026), else the shipped one
+    return fo_list.symbols()
 
 
 # ---------------------------------------------------------------------------------------------------------------- state
@@ -594,6 +595,13 @@ async def run_once(group, force: bool = False) -> dict:
             _log(st, f"Best stocks: reading {st.get('rotation_stocks') or 'about 660'} stocks in the background on "
                      f"{'Sahi' if eng is group.sahi else 'Angel One'} (slow on purpose, the app is not loaded)")
             save_state(st)
+            try:                                                        # the F&O list first: the scan picks only F&O stocks
+                from app import fo_list
+                ch = await fo_list.refresh()
+                if ch:
+                    _log(st, f"F&O list updated: added {', '.join(ch['added']) or 'none'}; removed {', '.join(ch['removed']) or 'none'}")
+            except Exception as exc:
+                _log(st, f"F&O list not refreshed (the last list stays): {str(exc)[:120]}")
             rot = await scanner_rotation(now)
             if rot is not None:
                 _log(st, f"steady leaders from the scanner's rotation.json ({rot.get('as_of')}, from 2010)")
@@ -622,7 +630,18 @@ async def run_once(group, force: bool = False) -> dict:
 
 
 async def loop(group) -> None:
-    """Once a trading day (Mon-Fri, not an NSE holiday) after RUN_AFTER IST."""
+    """Once a trading day (Mon-Fri, not an NSE holiday) after RUN_AFTER IST. The F&O list is also checked once a minute after start-up (a deploy
+    shows a change the same day) and then with every scan."""
+    await asyncio.sleep(60)
+    try:
+        from app import fo_list
+        ch = await fo_list.refresh()
+        if ch:
+            st = load_state()
+            _log(st, f"F&O list updated: added {', '.join(ch['added']) or 'none'}; removed {', '.join(ch['removed']) or 'none'}")
+            save_state(st)
+    except Exception:
+        log.exception("F&O list refresh failed")
     while True:
         try:
             now = dt.datetime.now(IST)

@@ -239,7 +239,12 @@ class AnnouncementBody(BaseModel):
 @router.get("/api/announcement")
 def announcement(c=Depends(db)):
     r = c.execute("SELECT message, level, updated_at FROM announcement WHERE id=1").fetchone()
-    return {"announcement": dict(r) if r else None, "calendar": _calendar_today()}
+    from app import fo_list
+    try:
+        fo = fo_list.notices()                      # F&O list changes of the last days (owner, 14 Dec 2026), shown to everyone
+    except Exception:
+        fo = []
+    return {"announcement": dict(r) if r else None, "calendar": _calendar_today(), "fo": fo}
 
 
 def _calendar_today() -> list[dict]:

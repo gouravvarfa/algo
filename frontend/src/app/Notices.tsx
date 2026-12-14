@@ -18,15 +18,16 @@ const today = () => new Date().toISOString().slice(0, 10)
 const id = (s: string) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return String(h) }
 
 /** The notices at the top of every trading page: today's and the next days' market holidays / special sessions (made from the market calendar,
- * automatically) and the admin's announcement. Each can be closed; a closed notice stays closed for the rest of that day in this browser. */
+ * automatically), F&O list changes (automatic) and the admin's announcement. Each can be closed; a closed notice stays closed for the rest of that day in this browser. */
 export function Notices() {
-  const q = useQuery({ queryKey: ['announcement'], queryFn: () => get<{ announcement: Ann | null; calendar?: Cal[] }>('/api/announcement'), refetchInterval: 60_000, retry: false })
+  const q = useQuery({ queryKey: ['announcement'], queryFn: () => get<{ announcement: Ann | null; calendar?: Cal[]; fo?: { date: string; text: string }[] }>('/api/announcement'), refetchInterval: 60_000, retry: false })
   const [gone, setGone] = useState(dismissed)
   const items: { key: string; tone: Tone; title: string; text: string }[] = []
   for (const c of q.data?.calendar ?? []) {
     const tone: Tone = c.kind === 'holiday' ? 'holiday' : 'special'
     items.push({ key: id(c.text), tone, title: c.ahead ? (c.kind === 'holiday' ? 'Upcoming market holiday' : 'Upcoming special session') : TITLE[tone], text: c.text })
   }
+  for (const f of q.data?.fo ?? []) items.push({ key: id(f.text), tone: 'info', title: 'F&O list update', text: f.text })
   const a = q.data?.announcement
   if (a) {
     const tone: Tone = a.level === 'warn' || a.level === 'bad' ? a.level : 'info'
