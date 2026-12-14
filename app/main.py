@@ -515,14 +515,13 @@ async def auto_picks_journal(request: Request, limit: int = 300):
 
 def _auto_items(owner: str) -> list[dict]:
     from app import auto_picks
-    items = []
+    items, st = [], auto_picks.load_state()
     for inst in auto_picks.auto_instruments(engine, owner):
         snap = engine.snapshots.get(inst.id) or {}
         margin = float(snap.get("ltp") or 0) * (inst.quantity or 0) * auto_picks.MARGIN_RATE
         items.append({"id": inst.id, "symbol": inst.symbol, "contract": inst.trading_symbol, "lots": inst.lots, "lot_size": inst.lot_size,
                       "added_at": inst.added_at, "ltp": snap.get("ltp"), "position": snap.get("position"), "margin": round(margin),
-                      "realized": (snap.get("stats") or {}).get("live_realized") or 0.0, "unrealized": (snap.get("stats") or {}).get("unrealized") or 0.0,
-                      "trades": (snap.get("stats") or {}).get("live_trades") or 0, "wins": (snap.get("stats") or {}).get("live_wins") or 0})
+                      **{k: v for k, v in auto_picks.item_pnl(st, inst, snap).items() if k != "done"}})
     return items
 
 
@@ -535,7 +534,8 @@ def _auto_caps() -> dict:
 async def _auto_pdf(owner: str):
     from fastapi.responses import Response
     from app import auto_picks, auto_report
-    pdf = await asyncio.to_thread(auto_report.build, auto_picks.load_state(), _auto_items(owner), _auto_caps())
+    st, items = auto_picks.load_state(), _auto_items(owner)
+    pdf = await asyncio.to_thread(auto_report.build, st, items, {**_auto_caps(), "pnl": auto_picks.pnl_summary(st, items)})
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="Auto_Stocks.pdf"', "Cache-Control": "no-store",
                                                                "X-Robots-Tag": "noindex"})
 

@@ -361,12 +361,26 @@ def test_the_best_pdf_says_what_is_missing_in_the_scanners_words():
 
 
 def test_auto_stocks_pnl_is_its_own_and_keeps_removed_stocks():
-    st = {}
-    class I: symbol, added_at = "OLD", "2026-12-01"
-    ap.bank_pnl(st, I, {"stats": {"live_trades": 3, "live_wins": 0, "live_realized": -900.0}})
+    st = {"auto_since": {"i-OLD": "2026-12-01 10:00"}}
+    I = SimpleNamespace(id="i-OLD", symbol="OLD", added_at="2026-11-01T10:00:00")
+    T = lambda e, st_, p: {"live": True, "entry_date": e, "status": st_, "pnl_amount": p, "exit_date": e}
+    snap = {"trades": [T("2026-11-20 09:30", "WIN", 5000.0),                  # before it became auto: not counted
+                       T("2026-12-02 09:30", "LOSS", -400.0), T("2026-12-03 09:30", "LOSS", -500.0)]}
+    ap.bank_pnl(st, I, snap)
+    assert st["closed"][0]["pnl"] == -900.0 and st["closed"][0]["trades"] == 2 and "i-OLD" not in st["auto_since"]
     items = [{"realized": 1500.0, "unrealized": 400.0, "trades": 2, "wins": 1}, {"realized": 0.0, "unrealized": -100.0, "trades": 0, "wins": 0}]
     s = ap.pnl_summary(st, items)
-    assert s["realized"] == 600.0 and s["open"] == 300.0 and s["total"] == 900.0 and s["trades"] == 5 and s["wins"] == 1 and s["win_pct"] == 20.0
+    assert s["realized"] == 600.0 and s["open"] == 300.0 and s["total"] == 900.0 and s["trades"] == 4 and s["wins"] == 1 and s["win_pct"] == 25.0
+
+
+def test_an_adopted_stock_counts_from_its_move_not_from_when_the_owner_added_it():
+    st = {"log": [{"at": "2026-12-09 10:52", "msg": "DIVISLAB taken into Auto Stocks: the owner's Only-BUY DIVISLAB already runs it"}]}
+    I = SimpleNamespace(id="x", symbol="DIVISLAB", added_at="2026-11-10T13:50:47")
+    T = lambda e, st_, p: {"live": True, "entry_date": e, "status": st_, "pnl_amount": p, "exit_date": e}
+    snap = {"trades": [T("2026-11-19 14:52", "LOSS", -5400.0), T("2026-11-23 09:37", "LOSS", -11400.0), T("2026-11-27 09:16", "LOSS", -11752.0),
+                       T("2026-12-14 09:44", "OPEN", 3400.0)]}
+    p = ap.item_pnl(st, I, snap)
+    assert p["since"] == "2026-12-09 10:52" and p["trades"] == 0 and p["realized"] == 0 and p["unrealized"] == 3400.0
 
 
 def test_auto_stocks_under_another_account_move_to_the_owners_own_only_buy_copy(monkeypatch):

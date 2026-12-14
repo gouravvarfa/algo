@@ -420,8 +420,7 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         snap = group.snapshots.get(inst.id) or {}
         if snap.get("position"):
             continue
-        done = [t for t in snap.get("trades") or [] if t.get("live") and t.get("status") in ("WIN", "LOSS", "BREAKEVEN")]
-        done.sort(key=lambda t: str(t.get("exit_date") or ""))
+        done = item_pnl(st, inst, snap)["done"]                         # only trades since it became auto (not the owner's older ones)
         if len(done) >= LOSS_STREAK and all(t["status"] == "LOSS" for t in done[-LOSS_STREAK:]):
             bank_pnl(st, inst, snap)
             group.remove(inst.id, owner=owner)
@@ -485,6 +484,7 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         if not getattr(inst, "auto", False):                            # the owner already had this symbol by hand: leave theirs alone
             continue
         used += margin
+        st.setdefault("auto_since", {})[inst.id] = dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M")
         where = (f"BUY point {p['point']}, {p['distance_pct']}% below" if p.get("point") is not None else "its BUY signal already came, waits for the next")
         bt = p.get("bt") or {}
         _log(st, f"{sym} added (paper, Only BUY): close {p['close']}, {where}, weekly RSI {round(p['weekly_rsi'] or 0, 1)}, sector {', '.join(p['sectors'])}, "
@@ -505,6 +505,7 @@ def adopt(group, owner: str, st: dict, picked: set) -> bool:
             _log(st, f"{inst.symbol} (auto, other account) removed: Auto Stocks belong to the owner's own account")
     for inst in [i for i in group.instruments.values() if i.owner == owner and not getattr(i, "auto", False) and getattr(i, "long_only", False)
                  and i.timeframe == "1D" and i.symbol in picked | moved]:
+        st.setdefault("auto_since", {})[inst.id] = dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M")
         inst.auto, changed = True, True                    # the owner's own Only-BUY copy of a pick IS the auto stock (DIVISLAB, LAURUSLABS on Sahi)
         e = group.engine_of(inst.id)
         if e is not None:
@@ -513,13 +514,36 @@ def adopt(group, owner: str, st: dict, picked: set) -> bool:
     return changed
 
 
+def auto_since(st: dict, inst) -> str:
+    """When this instrument became an Auto Stock ('YYYY-MM-DD HH:MM'): its own record, else the log line of the move (DIVISLAB / LAURUSLABS ran as
+    the owner's own strategy from 10 Nov and became auto on 9 Dec 2026), else when it was added."""
+    got = (st.get("auto_since") or {}).get(inst.id)
+    if got:
+        return got
+    for l in reversed(st.get("log") or []):
+        if l.get("msg", "").startswith(f"{inst.symbol} taken into Auto Stocks"):
+            return l["at"]
+    return str(getattr(inst, "added_at", "") or "").replace("T", " ")[:16]
+
+
+def item_pnl(st: dict, inst, snap: dict) -> dict:
+    """Paper P&L of one Auto Stock counted only from trades entered after it became auto (owner, 14 Dec 2026: 'sab chize proper')."""
+    since = auto_since(st, inst)
+    rows = [t for t in snap.get("trades") or [] if t.get("live") and str(t.get("entry_date") or "") >= since]
+    done = [t for t in rows if t.get("status") in ("WIN", "LOSS", "BREAKEVEN")]
+    return {"since": since, "done": sorted(done, key=lambda t: str(t.get("exit_date") or "")),
+            "realized": round(sum(float(t.get("pnl_amount") or 0) for t in done), 2),
+            "unrealized": round(sum(float(t.get("pnl_amount") or 0) for t in rows if t.get("status") == "OPEN"), 2),
+            "trades": len(done), "wins": len([t for t in done if float(t.get("pnl_amount") or 0) > 0])}
+
+
 def bank_pnl(st: dict, inst, snap: dict) -> None:
     """A stock leaving Auto Stocks keeps its paper P&L in the Auto Stocks total (owner, 9 Dec 2026: 'p and l alag se maintain hoga ... total sab
-    stock ke milakar'): its realized P&L since it was added goes to st['closed']."""
-    stats = snap.get("stats") or {}
-    st.setdefault("closed", []).append({"symbol": inst.symbol, "added_at": str(getattr(inst, "added_at", "") or "")[:10],
-                                        "removed_at": dt.datetime.now(IST).date().isoformat(), "trades": stats.get("live_trades") or 0,
-                                        "wins": stats.get("live_wins") or 0, "pnl": round(float(stats.get("live_realized") or 0), 2)})
+    stock ke milakar'): its realized P&L since it became auto goes to st['closed']."""
+    p = item_pnl(st, inst, snap)
+    st.setdefault("closed", []).append({"symbol": inst.symbol, "added_at": p["since"][:10], "removed_at": dt.datetime.now(IST).date().isoformat(),
+                                        "trades": p["trades"], "wins": p["wins"], "pnl": p["realized"]})
+    (st.get("auto_since") or {}).pop(inst.id, None)
 
 
 def pnl_summary(st: dict, items: list[dict]) -> dict:
@@ -567,7 +591,7 @@ async def run_once(group, force: bool = False) -> dict:
         try:
             from app import sector_rotation
             now = dt.datetime.now(IST).replace(tzinfo=None)
-            _log(st, f"Best stocks: reading {st.get('rotation_stocks', 'about 660')} stocks in the background on "
+            _log(st, f"Best stocks: reading {st.get('rotation_stocks') or 'about 660'} stocks in the background on "
                      f"{'Sahi' if eng is group.sahi else 'Angel One'} (slow on purpose, the app is not loaded)")
             save_state(st)
             rot = await scanner_rotation(now)

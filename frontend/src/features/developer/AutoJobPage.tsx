@@ -42,7 +42,7 @@ export default function AutoJobPage() {
       </div>
 
       <div className="card">
-        <h3>Sector rotation (3-month median, steady leaders top 5)</h3>
+        <h3>Sector rotation (3-month median, steady leaders: top 5 on the PDF, top 10 tested for paper)</h3>
         <table className="table"><thead><tr><th>Sector</th><th>Index RSI d / w / m</th><th>m1</th><th>m3</th><th>m6</th><th>Top 5 steady leaders</th></tr></thead>
           <tbody>{d.rotation.map((r) => {
             const s = d.sectors.find((x) => x.key === r.key)

@@ -73,6 +73,10 @@ def _chart(sym: str) -> str:
     return f"<link href='{CHART.format(_esc(sym).replace('&amp;', '_'))}' color='#1f2937'>{_b(_esc(sym))}</link>"
 
 
+def _pnl(v: float) -> str:
+    return f"<font color='{'#15803d' if v >= 0 else '#b91c1c'}'>{'+' if v >= 0 else '-'}{RUPEE}{abs(v):,.0f}</font>"
+
+
 def verdict(r: dict) -> tuple[str, str]:
     """(text, kind) kind: ready / wait / no / done (the scanner's words)."""
     w = r.get("weekly_rsi")
@@ -204,7 +208,10 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
                         style=[("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, -1), 0.4, LINE), ("TOPPADDING", (0, 0), (-1, -1), 4),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LEFTPADDING", (0, 0), (-1, -1), 0)])]
     story += [Spacer(1, 4), Paragraph("Algo jaanch (sirf jaankari, kisi stock ko table se nahi chhupati): Nifty se 3 aur 6 mahine aage, aur stock ka apna "
-                                      "4 saal ka Only-BUY backtest (close ke daam par).", SMALL), Spacer(1, 6)]
+                                      "4 saal ka Only-BUY backtest (close ke daam par).", SMALL), Spacer(1, 4),
+              Paragraph(f"{_b('Algo ka paper rule:')} leading aur har strong sector ke top 10 steady leaders (sirf F&amp;O) mein se jo stock backtest pass kare "
+                        "aur Nifty se aage ho, woh paper mein judta hai, signal aaya ho ya na aaya ho. Entry Top Bottom ka agla BUY khud leta hai. Margin 20 lakh tak; "
+                        "bhar jaye toh 10+ session se bina BUY wala kamzor stock hi badalta hai; lagatar 3 loss par stock 60 din ke liye bahar.", SMALL), Spacer(1, 6)]
 
     # ---- sectors -------------------------------------------------------------------------------------------------------------
     story += [Spacer(1, 10), _eyebrow("Sectors"), Paragraph("Sector by sector", _st("h1c", 22, UISB, INK, 27)),
@@ -222,27 +229,29 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
         story.append(KeepTogether([head, Paragraph(meta, SMALL), Spacer(1, 4), _table(s["rows"]), Spacer(1, 14)]))
 
     # ---- the algo's paper stocks ---------------------------------------------------------------------------------------------
-    data = [[Paragraph(h, _st("th2", 7, UISB, MUTED)) for h in ["STOCK", "CONTRACT", "LOT", "LTP", "PAPER POSITION", "MARGIN (ANDAAZA)"]]]
+    data = [[Paragraph(h, _st("th2", 7, UISB, MUTED)) for h in ["STOCK", "CONTRACT", "LOT", "LTP", "PAPER POSITION", "MARGIN", "P&amp;L"]]]
     for i in items:
         pos = i.get("position") or {}
         data.append([Paragraph(_chart(i["symbol"]), CELL), Paragraph(_esc(i.get("contract") or ""), _st("ct2", 7.8)),
                      Paragraph(f"{i.get('lots')} × {i.get('lot_size')}", CELL), Paragraph(rs(i.get("ltp")), CELL),
                      Paragraph(f"<font color='#15803d'>BUY @ {rs(pos.get('entry_price'))}</font>" if pos else "<font color='#1d4ed8'>agle BUY ka intezaar</font>", CELL),
-                     Paragraph(f"{RUPEE}{(i.get('margin') or 0) / 1e5:.2f} lakh", CELL)])
+                     Paragraph(f"{RUPEE}{(i.get('margin') or 0) / 1e5:.2f} L", CELL),
+                     Paragraph(_pnl((i.get("realized") or 0) + (i.get("unrealized") or 0)), CELL)])
     if len(data) > 1:
-        t = Table(data, colWidths=[28 * mm, 48 * mm, 20 * mm, 24 * mm, 34 * mm, 26 * mm])
+        t = Table(data, colWidths=[26 * mm, 44 * mm, 18 * mm, 22 * mm, 32 * mm, 18 * mm, 20 * mm])
         t.setStyle(TableStyle([("LINEBELOW", (0, 1), (-1, -1), 0.5, LINE), ("LINEBELOW", (0, 0), (-1, 0), 1.2, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                                ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5), ("LEFTPADDING", (0, 0), (-1, -1), 4)]))
         used = sum(i.get("margin") or 0 for i in items)
         story.append(KeepTogether([_eyebrow("Paper"), Paragraph("Algo mein chal rahe Auto stocks", H2),
-                                   Paragraph(f"Sirf BUY, 1 lot, Real order nahi. Margin {RUPEE}{used / 1e5:.2f} / {caps['margin'] / 1e5:.0f} lakh.", SMALL),
+                                   Paragraph(f"Sirf BUY, 1 lot, Real order nahi. Margin {RUPEE}{used / 1e5:.2f} / {caps['margin'] / 1e5:.0f} lakh. "
+                                             f"Kul P&amp;L (auto banne ke baad se, hataye gaye stock bhi): {_pnl((caps.get('pnl') or {}).get('total') or 0)}.", SMALL),
                                    Spacer(1, 4), t, Spacer(1, 14)]))
 
     # ---- method --------------------------------------------------------------------------------------------------------------
     story += [PageBreak(), _eyebrow("Method"), Paragraph("Notes on the numbers", _st("h1d", 22, UISB, INK, 27)),
               Paragraph(f"Sahi daily close {as_of} tak. Sector list: NSE.", SUB), Spacer(1, 8)]
     for h, b in [("Data", f"Close, BUY point aur weekly RSI {as_of} ke daily close se hain (algo ka hi Top Bottom engine). Aaj ka live price shaamil nahi."),
-                 ("Steady leaders", "Sahi 10 saal ka data deta hai, isliye 2017 se gine jaate hain. Private Bank strong ho sakta hai par Banking ke andar gina jaata hai."),
+                 ("Steady leaders", "Scanner ki rotation (2010 se) se; woh 7 din se purani ho toh algo khud Sahi ke data se 2017 se ginta hai. Private Bank strong ho sakta hai par Banking ke andar gina jaata hai."),
                  ("Algo jaanch", "Nifty se aage = 3 aur 6 mahine dono mein Nifty 50 se zyada return aur badhat badh rahi ho. Backtest = 4 saal, sirf BUY, close ke daam "
                                  "par; pass = 4+ trades, kul profit, profit factor 1.3+, sabse buri girawat 25% ya kam."),
                  ("Paper", f"Har trading din {caps.get('run_after', '16:00')} IST ke baad apne aap update. Paper mein 1 lot future, sirf BUY; Real order nahi.")]:
