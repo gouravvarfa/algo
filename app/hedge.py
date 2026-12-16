@@ -1,16 +1,19 @@
 """Weekly Hedge (owner, 16 Dec 2026): a NIFTY weekly option-selling system with support / resistance lines each person draws by hand.
 
-Rules (as the owner decided them)
-  * Entry: the first session after a weekly expiry (Tuesday expiry -> Wednesday), at the close of the first 15-minute candle (09:30).
-    One position at a time.
-  * Which expiry: India VIX below 15 -> the week after (about 13 days); 15 or above -> the current week (about 6 days).
-  * Both sides: SELL the OTM option priced closest to Rs 15.5 and BUY a further OTM hedge priced closest to Rs 4 (Rs 3-5), call and put.
+Rules (as the owner decided them; the weekly cycle as changed on 16 Dec 2026)
+  * Every weekly expiry day (Tuesday; Monday when Tuesday is a holiday) at 09:30 (the close of the first 15-minute candle): the whole
+    position is squared off at live prices and the new one is entered at once. One position at a time.
+  * Which expiries (the expiring contract itself is never used): India VIX below 15 -> SELL in the week after (about 14 days) and the
+    HEDGE in the current week (the next expiry, about 7 days); VIX 15 or above -> sell and hedge both in the current week.
+    The hedge therefore never outlives the position: everything is closed on the morning the hedge expires.
+  * Both sides: SELL the OTM option priced closest to Rs 15.5; BUY a hedge priced closest to Rs 4 (Rs 3-5) at the sold strike or
+    further out (strictly further when both are the same expiry), call and put.
   * Lines: each person draws any number of lines on the daily / weekly chart and drags them; the system reads them, it never draws them.
   * A 15-minute candle CLOSING below a line (support broken): the put side is closed; the call side is closed and a fresh Rs 15.5 call
     + Rs 4 hedge is sold (same expiry). Closing above a line (resistance broken): the call side is closed; the put side is closed and a
     fresh Rs 15.5 put + Rs 4 hedge is sold. Every further break does the same. There is no stop-loss: only the lines move the position.
-  * Whatever is open at the expiry close settles at intrinsic value on the NIFTY close.
-  * Size: the most lots whose worst case on one side (hedge distance minus the credit, times the lot) stays within 2% of the capital.
+  * Size: the most lots whose worst case on one side (hedge distance, at least 100 points, minus the credit, times the lot) stays within
+    2% of the capital.
 
 PAPER ONLY: fills are the live tick price of each leg; nothing here sends an order to any broker.
 """
@@ -40,29 +43,38 @@ MAX_LOTS = 60
 SESSION_OPEN, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 30)
 ENTRY_BAR = dt.time(9, 30)
 LAST_ENTRY = dt.time(15, 0)          # an entry missed at 09:30 (app restarted) is still taken until 15:00 that day
+MIN_WIDTH = 100.0                    # points: the sizing never treats a hedge closer than this as a cap (a calendar hedge can sit at the sold strike)
 MAX_LINES = 40
 POLL_SECONDS = 3.0
 
 
 # ------------------------------------------------------------------------------------------------------------------ pure rules (tested)
-def choose_expiry(expiries: list[dt.date], today: dt.date, vix: float) -> dt.date | None:
+def choose_expiries(expiries: list[dt.date], today: dt.date, vix: float) -> tuple[dt.date, dt.date] | None:
+    """(sell expiry, hedge expiry): VIX below 15 -> sell the week after, hedge the current week; else both the current week.
+    'Current' is the next expiry after today (the contract expiring today is never used)."""
     fut = sorted(e for e in expiries if e > today)
     if not fut:
         return None
     if vix < VIX_CUT:
-        return fut[1] if len(fut) > 1 else None
-    return fut[0]
+        return (fut[1], fut[0]) if len(fut) > 1 else None
+    return fut[0], fut[0]
 
 
-def pick_legs(rows: list[dict], spot: float, opt: str) -> tuple[dict, dict] | None:
-    """rows: [{strike, ltp, token, symbol}] of ONE option type. Sell = OTM priced closest to Rs 15.5, hedge = further OTM closest to Rs 4."""
+def pick_legs(rows: list[dict], spot: float, opt: str, hedge_rows: list[dict] | None = None) -> tuple[dict, dict] | None:
+    """rows: [{strike, ltp, token}] of ONE option type (the sell expiry). Sell = OTM priced closest to Rs 15.5. Hedge (from hedge_rows,
+    another expiry, else the same rows) = priced closest to Rs 4 at the sold strike or further out (strictly further in the same expiry)."""
     otm = [r for r in rows if r.get("ltp") and ((r["strike"] > spot) if opt == "CE" else (r["strike"] < spot))]
     if not otm:
         return None
     sell = min(otm, key=lambda r: (abs(r["ltp"] - SELL_TARGET), abs(r["strike"] - spot)))
     if not SELL_BAND[0] <= sell["ltp"] <= SELL_BAND[1]:
         return None
-    far = [r for r in otm if (r["strike"] > sell["strike"] if opt == "CE" else r["strike"] < sell["strike"])]
+    same = hedge_rows is None
+    pool = [r for r in (rows if same else hedge_rows) if r.get("ltp")]
+    if same:
+        far = [r for r in pool if (r["strike"] > sell["strike"] if opt == "CE" else r["strike"] < sell["strike"])]
+    else:
+        far = [r for r in pool if (r["strike"] >= sell["strike"] if opt == "CE" else r["strike"] <= sell["strike"])]
     if not far:
         return None
     hedge = min(far, key=lambda r: (abs(r["ltp"] - HEDGE_TARGET), abs(r["strike"] - sell["strike"])))
@@ -91,7 +103,7 @@ def lots_for(capital: float, lot_size: int, sides: list[tuple[dict, dict]]) -> i
     """The most lots whose worst one-side loss stays within 2% of the capital (only one side can lose at expiry)."""
     worst = 0.0
     for sell, hedge in sides:
-        worst = max(worst, (abs(hedge["strike"] - sell["strike"]) - (sell["ltp"] - hedge["ltp"])) * lot_size)
+        worst = max(worst, (max(MIN_WIDTH, abs(hedge["strike"] - sell["strike"])) - (sell["ltp"] - hedge["ltp"])) * lot_size)
     if worst <= 0:
         return 1
     return max(1, min(MAX_LOTS, math.floor(capital * RISK_SHARE / worst)))
@@ -124,7 +136,7 @@ def load_state() -> dict:
     try:
         return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"users": {}, "seen_expiries": [], "log": []}
+        return {"users": {}, "log": []}
 
 
 def save_state(st: dict) -> None:
@@ -171,7 +183,8 @@ def set_lines(u: dict, lines: list[dict], now: dt.datetime) -> None:
 
 # ------------------------------------------------------------------------------------------------------------------ the runner (paper)
 class Runner:
-    """Polls every few seconds in NSE hours: entry on the session after an expiry, a line check at every 15-minute close, settlement at expiry."""
+    """Polls every few seconds in NSE hours: on each weekly expiry day at 09:30 the square-off and the new entry; a line check at every
+    15-minute close in between."""
 
     def __init__(self, engine):
         self.engine = engine            # the Angel One PaperEngine: its TickFeed gives NIFTY, VIX and the legs' prices
@@ -230,9 +243,14 @@ class Runner:
     # ---- one side
     async def open_side(self, u: dict, opt: str, now: dt.datetime, why: str) -> bool:
         pos = u["position"]
-        ex = dt.date.fromisoformat(pos["expiry"])
-        spot, lot, rows = await self.chain(ex)
-        pk = pick_legs([r for r in rows if r["opt"] == opt], spot, opt)
+        sx = dt.date.fromisoformat(pos["expiry"])
+        hx = dt.date.fromisoformat(pos.get("hedge_expiry") or pos["expiry"])
+        spot, lot, rows = await self.chain(sx)
+        hrows = None
+        if hx != sx:
+            _s, _l, hr = await self.chain(hx)
+            hrows = [r for r in hr if r["opt"] == opt]
+        pk = pick_legs([r for r in rows if r["opt"] == opt], spot, opt, hrows)
         if not pk:
             note(u, f"{opt}: no Rs 15-16 / Rs 3-5 pair in the live chain yet ({why}); tried again at the next poll", now)
             pos.setdefault("pending", [])
@@ -247,7 +265,7 @@ class Runner:
         pos["pending"] = [p for p in pos.get("pending", []) if p != opt]
         self.pin([sell["token"], hedge["token"]])
         pos["credit"] = round(pos.get("credit", 0.0) + (sell["ltp"] - hedge["ltp"]) * qty, 2)
-        note(u, f"{why}: SELL {opt} {sell['strike']:.0f} @ {sell['ltp']:.2f}, BUY {opt} {hedge['strike']:.0f} @ {hedge['ltp']:.2f}, "
+        note(u, f"{why}: SELL {opt} {sell['strike']:.0f} {sx.strftime('%d %b')} @ {sell['ltp']:.2f}, BUY {opt} {hedge['strike']:.0f} {hx.strftime('%d %b')} @ {hedge['ltp']:.2f}, "
                 f"{pos['lots']} lot ({qty} qty), NIFTY {spot:.2f}", now)
         return True
 
@@ -276,21 +294,26 @@ class Runner:
     # ---- events
     async def enter(self, u: dict, now: dt.datetime, vix: float, spot_bar: float) -> None:
         exps = await asyncio.to_thread(self.expiries)
-        ex = choose_expiry(exps, now.date(), vix)
-        if ex is None:
+        pair = choose_expiries(exps, now.date(), vix)
+        if pair is None:
             note(u, f"entry skipped: no expiry to use (VIX {vix:.2f})", now)
             return
+        ex, hx = pair
         spot, lot, rows = await self.chain(ex)
-        ce = pick_legs([r for r in rows if r["opt"] == "CE"], spot, "CE")
-        pe = pick_legs([r for r in rows if r["opt"] == "PE"], spot, "PE")
+        hrows = (await self.chain(hx))[2] if hx != ex else None
+        ce = pick_legs([r for r in rows if r["opt"] == "CE"], spot, "CE", [r for r in hrows if r["opt"] == "CE"] if hrows is not None else None)
+        pe = pick_legs([r for r in rows if r["opt"] == "PE"], spot, "PE", [r for r in hrows if r["opt"] == "PE"] if hrows is not None else None)
         if not ce or not pe:
-            note(u, f"entry waits: the live {ex} chain has no Rs 15-16 / Rs 3-5 pair on {'call' if not ce else 'put'} side yet", now)
+            note(u, f"entry waits: the live chain has no Rs 15-16 / Rs 3-5 pair on the {'call' if not ce else 'put'} side yet", now)
             return
         lots = lots_for(u.get("capital") or DEFAULT_CAPITAL, lot, [ce, pe])
-        u["position"] = {"id": uuid.uuid4().hex[:10], "expiry": ex.isoformat(), "vix": round(vix, 2), "lots": lots, "lot_size": lot,
+        u["position"] = {"id": uuid.uuid4().hex[:10], "expiry": ex.isoformat(), "hedge_expiry": hx.isoformat(), "close_on": hx.isoformat(),
+                         "vix": round(vix, 2), "lots": lots, "lot_size": lot,
                          "opened": now.strftime("%Y-%m-%d %H:%M"), "spot": spot_bar, "sides": {}, "realized": 0.0, "credit": 0.0,
                          "breaks": [], "rolls": 0}
-        note(u, f"ENTRY: VIX {vix:.2f} -> expiry {ex.strftime('%d %b')} ({'VIX below 15: the week after' if vix < VIX_CUT else 'VIX 15 or more: current week'})"
+        note(u, f"ENTRY: VIX {vix:.2f} -> sell {ex.strftime('%d %b')}, hedge {hx.strftime('%d %b')} "
+                f"({'VIX below 15: sell the week after, hedge the current week' if vix < VIX_CUT else 'VIX 15 or more: both the current week'}); "
+                f"squared off on {hx.strftime('%a %d %b')} 09:30"
                 f", {lots} lot (2% of Rs {u.get('capital') or DEFAULT_CAPITAL:,.0f})", now)
         await self.open_side(u, "CE", now, "entry")
         await self.open_side(u, "PE", now, "entry")
@@ -305,17 +328,31 @@ class Runner:
         if ok and await self.open_side(u, roll, now, f"roll after {event} break"):
             pos["rolls"] = pos.get("rolls", 0) + 1
 
+    def square_off(self, u: dict, now: dt.datetime, why: str, settle: float | None = None) -> bool:
+        """Close every open side (live prices, or intrinsic at `settle`); the week goes into the cycles. False while a price is missing."""
+        pos = u["position"]
+        for opt in list(pos["sides"]):
+            self.close_side(u, opt, now, why, settle=settle)
+        if pos["sides"]:
+            return False
+        self.finish(u, now, why)
+        return True
+
     def settle(self, u: dict, close: float, now: dt.datetime) -> None:
         pos = u["position"]
         for opt in list(pos["sides"]):
             self.close_side(u, opt, now, "expiry settlement", settle=close)
-        cyc = {k: pos.get(k) for k in ("id", "expiry", "vix", "lots", "opened", "realized", "rolls")}
+        self.finish(u, now, f"expiry settlement, NIFTY {close:.2f}")
+
+    def finish(self, u: dict, now: dt.datetime, why: str) -> None:
+        pos = u["position"]
+        cyc = {k: pos.get(k) for k in ("id", "expiry", "hedge_expiry", "vix", "lots", "opened", "realized", "rolls")}
         cyc["breaks"] = len(pos.get("breaks", []))
         cyc["closed"] = now.strftime("%Y-%m-%d %H:%M")
         cyc["legs"] = pos.get("closed_legs", [])
         u["cycles"].insert(0, cyc)
         del u["cycles"][200:]
-        note(u, f"EXPIRY {pos['expiry']}: NIFTY closed {close:.2f}, week P&L Rs {pos.get('realized', 0):,.0f}", now)
+        note(u, f"WEEK CLOSED ({why}): P&L Rs {pos.get('realized', 0):,.0f}", now)
         u["position"] = None
 
     # ---- the loop
@@ -335,7 +372,7 @@ class Runner:
         return None
 
     async def step(self, now: dt.datetime) -> None:
-        from app.paper_trading.engine import NSE, _last_session_before, market_open
+        from app.paper_trading.engine import NSE, market_open
         if not market_open(now, NSE) and not (now.time() >= SESSION_CLOSE and now.time() < dt.time(15, 40)):
             return
         self.feed.subscribe("NSE", NIFTY_TOKEN)
@@ -347,26 +384,20 @@ class Runner:
         except Exception as exc:
             log.warning("hedge: no expiries: %s", exc)
             return
-        seen = set(st.get("seen_expiries", []))
-        if exps and exps[0].isoformat() not in seen:
-            seen.add(exps[0].isoformat())
-            st["seen_expiries"] = sorted(seen)[-60:]
-        prev = _last_session_before(today)
-        # the session after an expiry; before the first expiry has been seen here (a fresh install), a Tuesday counts as one
-        entry_day = prev.isoformat() in seen or (prev.weekday() == 1 and all(e >= today.isoformat() for e in seen))
+        roll_day = bool(exps) and exps[0] == today          # a weekly expiry day: square-off and new entry at 09:30
         bars = self._bars(today)
         done = sorted(b for b in bars if b <= now - dt.timedelta(seconds=3))
         changed = False
         for uid in list(st.get("users", {})):
             u = user_state(st, uid)
             try:
-                changed |= await self._user_step(u, now, done, bars, entry_day)
+                changed |= await self._user_step(u, now, done, bars, roll_day)
             except Exception:
                 log.exception("hedge: step failed for %s", uid[:8])
-        if changed or len(seen) != len(set(load_state().get("seen_expiries", []))):
+        if changed:
             save_state(st)
 
-    async def _user_step(self, u: dict, now: dt.datetime, done: list, bars: dict, entry_day: bool) -> bool:
+    async def _user_step(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool) -> bool:
         pos = u.get("position")
         if not u.get("enabled") and not pos:
             return False                           # switched off: no new entry (an open position is still managed till its expiry)
@@ -375,18 +406,21 @@ class Runner:
         if pos:
             self.pin([leg["token"] for s in pos["sides"].values() for leg in (s["sell"], s["hedge"])])
             ex = dt.date.fromisoformat(pos["expiry"])
-            # expiry close: settle on the 15:30 bar
-            if today >= ex and now.time() >= SESSION_CLOSE:
-                close = bars.get(dt.datetime.combine(ex, SESSION_CLOSE)) or self.ltp(NIFTY_TOKEN)
-                if close:
-                    self.settle(u, float(close), now)
-                    return True
-            if today > ex:
-                close = self.ltp(NIFTY_TOKEN)
-                note(u, "expiry passed while the app was down: settled at the last NIFTY price seen", now)
-                if close:
-                    self.settle(u, float(close), now)
-                    return True
+            close_on = dt.date.fromisoformat(pos.get("close_on") or pos["expiry"])
+            entry_bar = dt.datetime.combine(today, ENTRY_BAR)
+            # the weekly square-off: 09:30 on the expiry morning of the hedge (or later, when the app was down then)
+            if today > close_on or (today == close_on and (entry_bar in done or now.time() >= dt.time(9, 32))):
+                why = "weekly square-off 09:30" if today == close_on else f"weekly square-off (due {close_on}, app was down)"
+                if self.square_off(u, now, why):
+                    pos = None
+                elif now.time() >= SESSION_CLOSE:
+                    close = bars.get(dt.datetime.combine(today, SESSION_CLOSE)) or self.ltp(NIFTY_TOKEN)
+                    if close and today >= ex:
+                        self.settle(u, float(close), now)
+                        pos = None
+                if pos is not None:
+                    return True                    # a leg had no price yet: tried again at the next poll
+                return await self._entry(u, now, done, bars, roll_day) or True
             for opt in list(pos.get("pending", [])):
                 if now.time() < dt.time(15, 25):
                     changed |= await self.open_side(u, opt, now, "retry")
@@ -395,8 +429,6 @@ class Runner:
                 key = b.strftime("%Y-%m-%d %H:%M")
                 if last and key <= last:
                     continue
-                if b.time() == SESSION_CLOSE and b.date() == ex:
-                    break                          # the expiry close is a settlement, not a line check
                 close = bars[b]
                 lines = [x["price"] for x in u["lines"]]
                 ev = crossed(pos.get("last_close"), close, lines)
@@ -407,7 +439,11 @@ class Runner:
                 pos["last_bar"], pos["last_close"] = key, close
                 changed = True
             return changed
-        if not entry_day or now.time() < ENTRY_BAR or now.time() > LAST_ENTRY:
+        return await self._entry(u, now, done, bars, roll_day)
+
+    async def _entry(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool) -> bool:
+        today = now.date()
+        if not u.get("enabled") or not roll_day or now.time() < ENTRY_BAR or now.time() > LAST_ENTRY:
             return False
         if any(c.get("opened", "")[:10] == today.isoformat() for c in u["cycles"]):
             return False                           # already traded (and settled) a cycle that began today

@@ -6,9 +6,9 @@ import { get, post } from '../../lib/api'
 export interface HLine { id: string; price: number; tf: 'D' | 'W' }
 interface Leg { strike: number; token: string; symbol: string; price: number; ltp?: number | null }
 interface Side { opt: 'CE' | 'PE'; qty: number; opened: string; pnl: number | null; sell: Leg; hedge: Leg }
-interface Position { id: string; expiry: string; vix: number; lots: number; lot_size: number; opened: string; realized: number; open_pnl: number; total: number
+interface Position { id: string; expiry: string; hedge_expiry?: string; close_on?: string; vix: number; lots: number; lot_size: number; opened: string; realized: number; open_pnl: number; total: number
   rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
-interface Cycle { id: string; expiry: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
+interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
 export interface HedgeData { enabled: boolean; capital: number; lines: HLine[]; position: Position | null; cycles: Cycle[]; booked: number
   log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
@@ -45,7 +45,8 @@ export default function HedgePage() {
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
             <h2 style={{ margin: 0 }}>Weekly Hedge · NIFTY · PAPER</h2>
-            <div className="sub">Entry the day after expiry at 09:30 · VIX below {d.rules.vix_cut}: next week's expiry, else the current week · sell ₹15–16, hedge ₹3–5, both sides ·
+            <div className="sub">Every expiry day (Tuesday) at 09:30: the whole position is squared off and the new week entered at once ·
+              VIX below {d.rules.vix_cut}: sell next week's ₹15–16, hedge ₹3–5 in the current week · VIX {d.rules.vix_cut}+: both in the current week · both sides ·
               a 15-min close beyond your line: support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.risk * 100}% of capital</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
@@ -101,10 +102,12 @@ export default function HedgePage() {
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Position</h3>
-        {!p ? <p className="sub">No open position. {d.enabled ? 'The next entry is at 09:30 on the session after the weekly expiry.' : 'Switch ON to start (paper).'}</p> : (
+        {!p ? <p className="sub">No open position. {d.enabled ? 'The next entry is at 09:30 on the weekly expiry day (Tuesday).' : 'Switch ON to start (paper).'}</p> : (
           <>
             <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
-              <div><div className="sub">Expiry</div><b>{p.expiry}</b></div>
+              <div><div className="sub">Sell expiry</div><b>{p.expiry}</b></div>
+              <div><div className="sub">Hedge expiry</div><b>{p.hedge_expiry ?? p.expiry}</b></div>
+              <div><div className="sub">Squared off</div><b>{p.close_on ?? p.expiry} 09:30</b></div>
               <div><div className="sub">VIX at entry</div><b>{p.vix}</b></div>
               <div><div className="sub">Lots</div><b>{p.lots} × {p.lot_size}</b></div>
               <div><div className="sub">Opened</div><b>{p.opened}</b></div>
@@ -127,9 +130,9 @@ export default function HedgePage() {
         <h3 style={{ marginTop: 0 }}>Weeks</h3>
         {!d.cycles.length ? <p className="sub">No finished week yet.</p> : (
           <table className="table">
-            <thead><tr><th>Opened</th><th>Expiry</th><th>VIX</th><th>Lots</th><th>Breaks</th><th>Rolls</th><th>P&L</th></tr></thead>
+            <thead><tr><th>Opened</th><th>Sell / hedge expiry</th><th>VIX</th><th>Lots</th><th>Breaks</th><th>Rolls</th><th>P&L</th></tr></thead>
             <tbody>{d.cycles.map((c) => (
-              <tr key={c.id}><td>{c.opened}</td><td>{c.expiry}</td><td>{c.vix}</td><td>{c.lots}</td><td>{c.breaks}</td><td>{c.rolls}</td>
+              <tr key={c.id}><td>{c.opened}</td><td>{c.expiry}{c.hedge_expiry && c.hedge_expiry !== c.expiry ? ` / ${c.hedge_expiry}` : ''}</td><td>{c.vix}</td><td>{c.lots}</td><td>{c.breaks}</td><td>{c.rolls}</td>
                 <td style={{ color: tone(c.realized) }}>{rs(c.realized)}</td></tr>))}</tbody>
           </table>)}
       </div>

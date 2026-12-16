@@ -18,12 +18,12 @@ def rows(spot, opt):
     return out
 
 
-def test_choose_expiry_by_vix():
-    ex = [dt.date(2026, 12, 22), dt.date(2026, 12, 29), dt.date(2027, 1, 5)]
-    wed = dt.date(2026, 12, 16)
-    assert hedge.choose_expiry(ex, wed, 14.9) == dt.date(2026, 12, 29)      # below 15: the week after
-    assert hedge.choose_expiry(ex, wed, 15.0) == dt.date(2026, 12, 22)      # 15 or more: current week
-    assert hedge.choose_expiry([dt.date(2026, 12, 16)] + ex, wed, 16) == dt.date(2026, 12, 22)   # never the one expiring today
+def test_choose_expiries_by_vix():
+    tue = dt.date(2026, 12, 22)                                    # the roll day: the 22 Dec contract expires today
+    ex = [tue, dt.date(2026, 12, 29), dt.date(2027, 1, 5)]
+    assert hedge.choose_expiries(ex, tue, 14.9) == (dt.date(2027, 1, 5), dt.date(2026, 12, 29))   # below 15: sell the week after, hedge current
+    assert hedge.choose_expiries(ex, tue, 15.0) == (dt.date(2026, 12, 29), dt.date(2026, 12, 29))  # 15 or more: both current
+    assert hedge.choose_expiries([tue], tue, 16) is None
 
 
 def test_pick_legs_sell_15_hedge_4_otm():
@@ -35,6 +35,14 @@ def test_pick_legs_sell_15_hedge_4_otm():
             assert spot < sell["strike"] < hed["strike"]
         else:
             assert spot > sell["strike"] > hed["strike"]
+
+
+def test_calendar_hedge_at_or_beyond_the_sold_strike():
+    spot = 26000.0
+    far = rows(spot, "CE")
+    near = [{**r, "ltp": round(r["ltp"] * 0.45, 2), "token": "n" + r["token"]} for r in far]     # the current week is cheaper
+    sell, hed = hedge.pick_legs(far, spot, "CE", near)
+    assert hed["strike"] >= sell["strike"] and hed["token"].startswith("n") and abs(hed["ltp"] - 4) < 2
 
 
 def test_pick_legs_refuses_a_broken_chain():
@@ -89,7 +97,7 @@ class FakeRunner(hedge.Runner):
         return token
 
     def expiries(self):
-        return [dt.date(2026, 12, 22), dt.date(2026, 12, 29)]
+        return [dt.date(2026, 12, 22), dt.date(2026, 12, 29), dt.date(2027, 1, 5)]
 
     def market(self, spot):
         self.spot = spot
@@ -105,10 +113,11 @@ def test_week_entry_break_roll_and_settle():
     u = hedge.user_state({}, "u1")
     u["enabled"] = True
     u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}, {"id": "b", "price": 26300.0, "tf": "W"}]
-    t0 = dt.datetime(2026, 12, 16, 9, 30, 5)
+    t0 = dt.datetime(2026, 12, 22, 9, 30, 5)
     asyncio.run(r.enter(u, t0, 14.0, 26000))
     pos = u["position"]
-    assert pos["expiry"] == "2026-12-29" and set(pos["sides"]) == {"CE", "PE"} and pos["lots"] >= 1
+    assert (pos["expiry"], pos["hedge_expiry"], pos["close_on"]) == ("2027-01-05", "2026-12-29", "2026-12-29")
+    assert set(pos["sides"]) == {"CE", "PE"} and pos["lots"] >= 1
     old_ce = pos["sides"]["CE"]["sell"]["strike"]
     # support 25800 broken on a 15-min close: put out, call rolled lower
     r.market(25750)
@@ -120,9 +129,13 @@ def test_week_entry_break_roll_and_settle():
     r.market(25850)
     asyncio.run(r.on_break(u, "resistance", 25850, 25800, dt.datetime(2026, 12, 18, 10, 0)))
     assert set(pos["sides"]) == {"PE"}
-    # expiry: settles at intrinsic, the week goes into the cycles
-    r.settle(u, 25900.0, dt.datetime(2026, 12, 29, 15, 30, 5))
-    assert u["position"] is None and u["cycles"][0]["expiry"] == "2026-12-29" and u["cycles"][0]["breaks"] == 2
+    # next expiry morning 09:30: everything squared off at live prices and the new week entered at once
+    r.market(25900)
+    day = dt.date(2026, 12, 29)
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 25900.0}
+    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 29, 9, 30, 5), list(bars), bars, True)) is True
+    assert u["cycles"][0]["expiry"] == "2027-01-05" and u["cycles"][0]["breaks"] == 2
+    assert u["position"] is None                                   # no VIX in the fake feed: the entry waits (logged)
 
 
 def test_switched_off_still_manages_open_position():
@@ -130,21 +143,21 @@ def test_switched_off_still_manages_open_position():
     r.market(26000)
     u = hedge.user_state({}, "u1")
     u["enabled"] = False
-    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 16, 9, 31), [], {}, True)) is False   # no entry when off
+    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 22, 9, 31), [], {}, True)) is False   # no entry when off
     u["enabled"] = True
-    asyncio.run(r.enter(u, dt.datetime(2026, 12, 16, 9, 31), 16.0, 26000))
-    assert u["position"]["expiry"] == "2026-12-22"
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 31), 16.0, 26000))
+    assert u["position"]["expiry"] == u["position"]["hedge_expiry"] == "2026-12-29"
     u["enabled"] = False
-    day = dt.date(2026, 12, 22)
-    bars = {dt.datetime.combine(day, dt.time(15, 30)): 26050.0}
-    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 22, 15, 30, 10), list(bars), bars, False)) is True
-    assert u["position"] is None
+    day = dt.date(2026, 12, 29)
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 26050.0}
+    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 29, 9, 30, 10), list(bars), bars, True)) is True
+    assert u["position"] is None and len(u["cycles"]) == 1
 
 
 def test_view_totals():
     r = FakeRunner()
     r.market(26000)
     u = hedge.user_state({}, "u1")
-    asyncio.run(r.enter(u, dt.datetime(2026, 12, 16, 9, 31), 16.0, 26000))
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 31), 16.0, 26000))
     v = hedge.view(u, r)
     assert v["position"]["open_pnl"] == pytest.approx(0, abs=1) and len(v["position"]["sides"]) == 2
