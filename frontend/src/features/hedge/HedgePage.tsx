@@ -78,7 +78,7 @@ export default function HedgePage() {
             <button className="btn" disabled={!(Number(typed) > 0)} onClick={() => { commit([...lines, { id: newId(), price: Number(typed), tf: lineTf }]); setTyped('') }}>Add</button>
           </div>
         </div>
-        <div className="sub" style={{ marginTop: 6 }}>Move the mouse on the chart and press the + beside the price scale to put a line there (or type a price). Drag any line up / down to move it.</div>
+        <div className="sub" style={{ marginTop: 6 }}>Touch / move on the chart: the + beside the price scale goes to that level and stays there; press it to put a line (or type a price). Drag any line up / down to move it.</div>
         <LineChart tf={tf} lines={lines} position={p} drawing={drawing}
           onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }]); setDrawing(false) }}
           onCancel={() => setDrawing(false)}
@@ -155,7 +155,6 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   const fitted = useRef(false)
   const [tick, setTick] = useState(0)
   const onPlus = useRef(false)
-  const hideTimer = useRef<number | undefined>(undefined)
   const cb = useRef({ onAdd, onMove, onCancel, drawing })
   cb.current = { onAdd, onMove, onCancel, drawing }
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
@@ -238,13 +237,9 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       clearPreview()
       if (price != null) cb.current.onAdd(price)
     }
-    const leave = (e: PointerEvent) => {
+    const leave = () => {
       clearPreview()
-      if (plus.current && e.relatedTarget !== plus.current) hidePlusSoon()
-    }
-    const hidePlusSoon = () => {
-      window.clearTimeout(hideTimer.current)
-      hideTimer.current = window.setTimeout(() => { if (!onPlus.current && plus.current) plus.current.style.display = 'none' }, 600)
+      // the '+' is not hidden here: on a phone the finger leaves the screen before it can tap the '+'
     }
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && cb.current.drawing) { clearPreview(); cb.current.onCancel() } }
     // TradingView-style '+': on the price scale, on the crosshair's own horizontal line (the chart's own coordinates, not the mouse's)
@@ -252,8 +247,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       const b = plus.current
       if (!b) return
       if (onPlus.current) return                     // the mouse is on the '+': it stays where it is
-      if (!param.point || drag.current) { if (!drag.current) hidePlusSoon(); else b.style.display = 'none'; return }
-      window.clearTimeout(hideTimer.current)
+      if (!param.point || drag.current) return      // touch: the finger lifted (or the mouse left): the '+' STAYS where it was
       plusY.current = param.point.y
       const paneW = c.timeScale().width()
       b.style.top = `${Math.round(param.point.y - 11)}px`
@@ -320,8 +314,8 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       <div ref={host} style={{ height: 460, touchAction: 'none' }} />
       <button ref={plus} title="Add a horizontal line here"
         onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); addAtPlus() }}
-        onPointerEnter={() => { onPlus.current = true; window.clearTimeout(hideTimer.current) }}
-        onPointerLeave={() => { onPlus.current = false; hideTimer.current = window.setTimeout(() => { if (!onPlus.current && plus.current) plus.current.style.display = 'none' }, 600) }}
+        onPointerEnter={() => { onPlus.current = true }}
+        onPointerLeave={() => { onPlus.current = false }}
         style={{ position: 'absolute', display: 'none', zIndex: 5, width: 22, height: 22, lineHeight: '18px', padding: 0, borderRadius: 4,
           border: '1px solid var(--border, #ccc)', background: 'var(--surface, #fff)', color: 'var(--text, #222)', fontSize: 16, cursor: 'pointer' }}>+</button>
     </div>)
