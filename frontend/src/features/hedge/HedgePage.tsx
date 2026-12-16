@@ -78,11 +78,12 @@ export default function HedgePage() {
             <button className="btn" disabled={!(Number(typed) > 0)} onClick={() => { commit([...lines, { id: newId(), price: Number(typed), tf: lineTf }]); setTyped('') }}>Add</button>
           </div>
         </div>
-        <div className="sub" style={{ marginTop: 6 }}>Touch / move on the chart: the + beside the price scale goes to that level and stays there; press it to put a line (or type a price). Drag any line up / down to move it.</div>
+        <div className="sub" style={{ marginTop: 6 }}>Touch / move on the chart: the + beside the price scale goes to that level and stays there; press it to put a line (or type a price). Drag a line up / down to move it; tap a line and press the red × to remove it.</div>
         <LineChart tf={tf} lines={lines} position={p} drawing={drawing}
           onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }]); setDrawing(false) }}
           onCancel={() => setDrawing(false)}
-          onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))} />
+          onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))}
+          onDelete={(id) => commit(lines.filter((l) => l.id !== id))} />
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           {[...lines].sort((a, b) => b.price - a.price).map((l) => (
             <span key={l.id} className="chip" style={{ borderColor: l.tf === 'W' ? 'var(--purple)' : 'var(--accent)' }}>
@@ -141,8 +142,8 @@ export default function HedgePage() {
 }
 
 /** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */
-function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { tf: string; lines: HLine[]; position: Position | null; drawing: boolean
-  onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void }) {
+function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDelete }: { tf: string; lines: HLine[]; position: Position | null; drawing: boolean
+  onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void; onDelete: (id: string) => void }) {
   const host = useRef<HTMLDivElement>(null)
   const plus = useRef<HTMLButtonElement>(null)
   const plusY = useRef<number | null>(null)
@@ -155,8 +156,11 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   const fitted = useRef(false)
   const [tick, setTick] = useState(0)
   const onPlus = useRef(false)
-  const cb = useRef({ onAdd, onMove, onCancel, drawing })
-  cb.current = { onAdd, onMove, onCancel, drawing }
+  const hideDelRef = useRef<() => void>(() => {})
+  const delBtn = useRef<HTMLButtonElement>(null)
+  const selected = useRef<string | null>(null)
+  const cb = useRef({ onAdd, onMove, onCancel, onDelete, drawing })
+  cb.current = { onAdd, onMove, onCancel, onDelete, drawing }
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
     refetchInterval: tf === '15m' || tf === '5m' ? 30_000 : 300_000, retry: 1 })
   const candles = q.data?.candles
@@ -192,7 +196,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
     const down_ = (e: PointerEvent) => {
       if (cb.current.drawing) return               // placing a new line: a click puts it, no drag
       const id = near(yOf(e))
-      if (!id) return
+      if (!id) { hideDel(); return }
       drag.current = { id, moved: false }
       c.applyOptions({ handleScroll: false, handleScale: false })
       el.setPointerCapture(e.pointerId)
@@ -224,11 +228,22 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       c.applyOptions({ handleScroll: true, handleScale: true })
       try { el.releasePointerCapture(e.pointerId) } catch { /* already released */ }
       const x = pls.current.find((p) => p.id === dr.id)
-      if (dr.moved && x) cb.current.onMove(dr.id, x.pl.options().price)
+      if (dr.moved && x) { cb.current.onMove(dr.id, x.pl.options().price); hideDel() }
+      else if (x) showDel(dr.id, x.pl.options().price)          // a tap on a line (no drag) selects it: the red × removes it
       suppressClick = true
       setTimeout(() => { suppressClick = false }, 50)
     }
     let suppressClick = false
+    const hideDel = () => { selected.current = null; if (delBtn.current) delBtn.current.style.display = 'none' }
+    const showDel = (id: string, price: number) => {
+      const b = delBtn.current, y = s.priceToCoordinate(price)
+      if (!b || y == null) return
+      selected.current = id
+      b.style.top = `${Math.round(y - 11)}px`
+      b.style.left = `${Math.round(c.timeScale().width() - 56)}px`
+      b.style.display = 'block'
+    }
+    hideDelRef.current = hideDel
     const clearPreview = () => { if (preview.current) { s.removePriceLine(preview.current); preview.current = null } }
     const click = (e: MouseEvent) => {
       if (suppressClick || drag.current || !cb.current.drawing) return
@@ -312,6 +327,10 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   return (
     <div style={{ position: 'relative', marginTop: 10 }}>
       <div ref={host} style={{ height: 460, touchAction: 'none' }} />
+      <button ref={delBtn} title="Remove this line"
+        onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); const id = selected.current; hideDelRef.current(); if (id) cb.current.onDelete(id) }}
+        style={{ position: 'absolute', display: 'none', zIndex: 6, width: 22, height: 22, lineHeight: '18px', padding: 0, borderRadius: 4,
+          border: '1px solid var(--danger, #d02d3c)', background: 'var(--danger, #d02d3c)', color: '#fff', fontSize: 15, cursor: 'pointer' }}>×</button>
       <button ref={plus} title="Add a horizontal line here"
         onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); addAtPlus() }}
         onPointerEnter={() => { onPlus.current = true }}
