@@ -83,7 +83,8 @@ export default function HedgePage() {
           onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }]); setDrawing(false) }}
           onCancel={() => setDrawing(false)}
           onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))}
-          onDelete={(id) => commit(lines.filter((l) => l.id !== id))} />
+          onDelete={(id) => commit(lines.filter((l) => l.id !== id))}
+          onToggle={(id) => commit(lines.map((x) => (x.id === id ? { ...x, tf: x.tf === 'W' ? 'D' : 'W' } : x)))} />
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           {[...lines].sort((a, b) => b.price - a.price).map((l) => (
             <span key={l.id} className="chip" style={{ borderColor: l.tf === 'W' ? 'var(--purple)' : 'var(--accent)' }}>
@@ -142,8 +143,8 @@ export default function HedgePage() {
 }
 
 /** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */
-function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDelete }: { tf: string; lines: HLine[]; position: Position | null; drawing: boolean
-  onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void; onDelete: (id: string) => void }) {
+function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDelete, onToggle }: { tf: string; lines: HLine[]; position: Position | null; drawing: boolean
+  onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void; onDelete: (id: string) => void; onToggle: (id: string) => void }) {
   const host = useRef<HTMLDivElement>(null)
   const plus = useRef<HTMLButtonElement>(null)
   const plusY = useRef<number | null>(null)
@@ -156,9 +157,9 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
   const fitted = useRef(false)
   const [tick, setTick] = useState(0)
   const onPlus = useRef(false)
-  const hideDelRef = useRef<() => void>(() => {})
-  const delBtn = useRef<HTMLButtonElement>(null)
-  const selected = useRef<string | null>(null)
+  const [sel, setSel] = useState<string | null>(null)       // the selected line: handle + toolbar, as in TradingView
+  const hdrag = useRef<{ price: number } | null>(null)
+  const [, redraw] = useState(0)
   const cb = useRef({ onAdd, onMove, onCancel, onDelete, drawing })
   cb.current = { onAdd, onMove, onCancel, onDelete, drawing }
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
@@ -196,7 +197,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
     const down_ = (e: PointerEvent) => {
       if (cb.current.drawing) return               // placing a new line: a click puts it, no drag
       const id = near(yOf(e))
-      if (!id) { hideDel(); return }
+      if (!id) { setSel(null); return }
       drag.current = { id, moved: false }
       c.applyOptions({ handleScroll: false, handleScale: false })
       el.setPointerCapture(e.pointerId)
@@ -228,22 +229,13 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
       c.applyOptions({ handleScroll: true, handleScale: true })
       try { el.releasePointerCapture(e.pointerId) } catch { /* already released */ }
       const x = pls.current.find((p) => p.id === dr.id)
-      if (dr.moved && x) { cb.current.onMove(dr.id, x.pl.options().price); hideDel() }
-      else if (x) showDel(dr.id, x.pl.options().price)          // a tap on a line (no drag) selects it: the red × removes it
+      if (dr.moved && x) cb.current.onMove(dr.id, x.pl.options().price)
+      setSel(dr.id)                                // a tap (or a drag) selects the line: handle + toolbar
       suppressClick = true
       setTimeout(() => { suppressClick = false }, 50)
     }
     let suppressClick = false
-    const hideDel = () => { selected.current = null; if (delBtn.current) delBtn.current.style.display = 'none' }
-    const showDel = (id: string, price: number) => {
-      const b = delBtn.current, y = s.priceToCoordinate(price)
-      if (!b || y == null) return
-      selected.current = id
-      b.style.top = `${Math.round(y - 11)}px`
-      b.style.left = `${Math.round(c.timeScale().width() - 56)}px`
-      b.style.display = 'block'
-    }
-    hideDelRef.current = hideDel
+    c.timeScale().subscribeVisibleLogicalRangeChange(() => redraw((t) => t + 1))   // keep the handle on its line while scrolling
     const clearPreview = () => { if (preview.current) { s.removePriceLine(preview.current); preview.current = null } }
     const click = (e: MouseEvent) => {
       if (suppressClick || drag.current || !cb.current.drawing) return
@@ -304,19 +296,41 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
   // the lines (and the sold strikes of the open position) on the chart
   useEffect(() => {
     const s = series.current
-    if (!s || drag.current) return
+    if (!s || drag.current || hdrag.current) return
     for (const x of pls.current) s.removePriceLine(x.pl)
     for (const x of legs.current) s.removePriceLine(x)
     const css = getComputedStyle(document.documentElement)
     const accent = css.getPropertyValue('--accent').trim() || '#1456f0', purple = css.getPropertyValue('--purple').trim() || '#6d4aff'
     const warn = css.getPropertyValue('--warning').trim() || '#c77700'
-    pls.current = lines.map((l) => ({ id: l.id, pl: s.createPriceLine({ price: l.price, color: l.tf === 'W' ? purple : accent, lineWidth: 2, lineStyle: 0,
+    pls.current = lines.map((l) => ({ id: l.id, pl: s.createPriceLine({ price: l.price, color: l.tf === 'W' ? purple : accent, lineWidth: l.id === sel ? 3 : 2, lineStyle: 0,
       axisLabelVisible: true, title: l.tf === 'W' ? 'weekly' : 'daily' }) }))
     legs.current = (position?.sides ?? []).map((x) => s.createPriceLine({ price: x.sell.strike, color: warn, lineWidth: 1, lineStyle: 2, axisLabelVisible: true,
       title: `sold ${x.opt}` }))
-  }, [lines, position, tick])
+  }, [lines, position, tick, sel])
 
   if (q.isError) return <p className="sub">NIFTY chart not available right now; it is tried again soon.</p>
+  // the selected line: a round handle on it (drag it) and a toolbar above it (Daily / Weekly, remove), as in TradingView
+  const selLine = lines.find((l) => l.id === sel) ?? null
+  const sx = series.current, cx = chart.current
+  const livePrice = hdrag.current?.price ?? selLine?.price ?? null
+  const selY = selLine && sx && livePrice != null ? sx.priceToCoordinate(livePrice) : null
+  const paneW = cx ? cx.timeScale().width() : 0
+  const hMove = (e: React.PointerEvent) => {
+    if (!hdrag.current || !sel || !host.current || !sx) return
+    const price = sx.coordinateToPrice(e.clientY - host.current.getBoundingClientRect().top)
+    const x = pls.current.find((p) => p.id === sel)
+    if (price == null || !x) return
+    x.pl.applyOptions({ price })
+    hdrag.current = { price }
+    redraw((t) => t + 1)
+  }
+  const hUp = (e: React.PointerEvent) => {
+    const d = hdrag.current
+    hdrag.current = null
+    cx?.applyOptions({ handleScroll: true, handleScale: true })
+    try { (e.target as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* released */ }
+    if (d && sel) cb.current.onMove(sel, d.price)
+  }
   const addAtPlus = () => {
     const s = series.current
     if (s && plusY.current != null) {
@@ -327,10 +341,26 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
   return (
     <div style={{ position: 'relative', marginTop: 10 }}>
       <div ref={host} style={{ height: 460, touchAction: 'none' }} />
-      <button ref={delBtn} title="Remove this line"
-        onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); const id = selected.current; hideDelRef.current(); if (id) cb.current.onDelete(id) }}
-        style={{ position: 'absolute', display: 'none', zIndex: 6, width: 22, height: 22, lineHeight: '18px', padding: 0, borderRadius: 4,
-          border: '1px solid var(--danger, #d02d3c)', background: 'var(--danger, #d02d3c)', color: '#fff', fontSize: 15, cursor: 'pointer' }}>×</button>
+      {selLine && selY != null && selY > 0 && (
+        <>
+          <div title="Drag to move the line"
+            onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); (e.target as HTMLElement).setPointerCapture(e.pointerId)
+              hdrag.current = { price: selLine.price }; cx?.applyOptions({ handleScroll: false, handleScale: false }) }}
+            onPointerMove={hMove} onPointerUp={hUp} onPointerCancel={hUp}
+            style={{ position: 'absolute', zIndex: 7, left: Math.round(paneW / 2) - 9, top: Math.round(selY) - 9, width: 18, height: 18, borderRadius: 6,
+              border: '2px solid var(--accent, #1456f0)', background: 'var(--surface, #fff)', cursor: 'ns-resize', touchAction: 'none' }} />
+          <div onPointerDown={(e) => e.stopPropagation()}
+            style={{ position: 'absolute', zIndex: 8, left: Math.max(4, Math.round(paneW / 2) - 110), top: Math.max(4, Math.round(selY) - 54),
+              display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', borderRadius: 10, background: 'var(--surface, #fff)',
+              border: '1px solid var(--border, #dfe4ec)', boxShadow: '0 4px 14px rgba(0,0,0,.15)', fontSize: 13, whiteSpace: 'nowrap' }}>
+            <span style={{ color: 'var(--text-muted, #66748a)', letterSpacing: -2 }}>⋮⋮</span>
+            <b style={{ minWidth: 70 }}>{(livePrice ?? 0).toFixed(2)}</b>
+            <button className="btn" style={{ padding: '2px 8px' }} title="switch daily / weekly" onClick={() => onToggle(selLine.id)}>{selLine.tf === 'W' ? 'Weekly' : 'Daily'}</button>
+            <button className="btn" style={{ padding: '2px 8px', color: 'var(--danger, #d02d3c)' }} title="Remove this line"
+              onClick={() => { onDelete(selLine.id); setSel(null) }}>🗑</button>
+            <button className="btn" style={{ padding: '2px 8px' }} title="Close" onClick={() => setSel(null)}>✕</button>
+          </div>
+        </>)}
       <button ref={plus} title="Add a horizontal line here"
         onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); addAtPlus() }}
         onPointerEnter={() => { onPlus.current = true }}
