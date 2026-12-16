@@ -73,14 +73,12 @@ export default function HedgePage() {
             {(['1W', '1D', '15m'] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x === '1W' ? 'Weekly' : x === '1D' ? 'Daily' : '15 min'}</button>)}
           </div>
           <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-            <button className={drawing ? 'btn primary' : 'btn'} title="Horizontal line" onClick={() => setDrawing(!drawing)}>― Horizontal line</button>
             <input className="input" style={{ width: 110 }} placeholder="or type price" value={typed} onChange={(e) => setTyped(e.target.value.replace(/[^0-9.]/g, ''))}
               onKeyDown={(e) => { if (e.key === 'Enter' && Number(typed) > 0) { commit([...lines, { id: newId(), price: Number(typed), tf: lineTf }]); setTyped('') } }} />
             <button className="btn" disabled={!(Number(typed) > 0)} onClick={() => { commit([...lines, { id: newId(), price: Number(typed), tf: lineTf }]); setTyped('') }}>Add</button>
           </div>
         </div>
-        <div className="sub" style={{ marginTop: 6 }}>{drawing ? 'Click on the chart where the line goes (Esc to cancel).'
-          : 'Press + next to the price scale (it follows the mouse), or "Horizontal line" and click the chart. Drag any line up / down to move it.'}</div>
+        <div className="sub" style={{ marginTop: 6 }}>Move the mouse on the chart and press the + beside the price scale to put a line there (or type a price). Drag any line up / down to move it.</div>
         <LineChart tf={tf} lines={lines} position={p} drawing={drawing}
           onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }]); setDrawing(false) }}
           onCancel={() => setDrawing(false)}
@@ -93,7 +91,7 @@ export default function HedgePage() {
               {l.price.toFixed(2)}
               <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove" onClick={() => commit(lines.filter((x) => x.id !== l.id))}>×</button>
             </span>))}
-          {!lines.length && <span className="sub">No line yet: pick "Horizontal line" and click the chart where your support / resistance is.</span>}
+          {!lines.length && <span className="sub">No line yet: press the + beside the price scale where your support / resistance is.</span>}
           {saveLines.isPending && <span className="sub">saving…</span>}
           {dirty && !saveLines.isPending && <span className="sub" style={{ color: 'var(--danger)' }}>not saved</span>}
         </div>
@@ -154,6 +152,10 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   const legs = useRef<IPriceLine[]>([])
   const drag = useRef<{ id: string; moved: boolean } | null>(null)
   const preview = useRef<IPriceLine | null>(null)
+  const fitted = useRef(false)
+  const [tick, setTick] = useState(0)
+  const onPlus = useRef(false)
+  const hideTimer = useRef<number | undefined>(undefined)
   const cb = useRef({ onAdd, onMove, onCancel, drawing })
   cb.current = { onAdd, onMove, onCancel, drawing }
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
@@ -162,7 +164,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
 
   useEffect(() => {
     const el = host.current
-    if (!el || !candles?.length) return
+    if (!el) return
     const css = getComputedStyle(document.documentElement)
     const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f
     const border = v('--border', '#dfe4ec'), muted = v('--text-muted', '#66748a'), up = v('--success', '#0a8a58'), down = v('--danger', '#d02d3c')
@@ -171,8 +173,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 78 },
       timeScale: { borderColor: border, timeVisible: tf === '15m', secondsVisible: false, rightOffset: 4 } })
     const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
-    s.setData(candles.map((k) => ({ time: k.time as UTCTimestamp, open: k.open, high: k.high, low: k.low, close: k.close })))
-    c.timeScale().fitContent()
+    fitted.current = false
     chart.current = c
     series.current = s
     pls.current = []
@@ -239,14 +240,20 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
     }
     const leave = (e: PointerEvent) => {
       clearPreview()
-      if (plus.current && e.relatedTarget !== plus.current) plus.current.style.display = 'none'
+      if (plus.current && e.relatedTarget !== plus.current) hidePlusSoon()
+    }
+    const hidePlusSoon = () => {
+      window.clearTimeout(hideTimer.current)
+      hideTimer.current = window.setTimeout(() => { if (!onPlus.current && plus.current) plus.current.style.display = 'none' }, 600)
     }
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && cb.current.drawing) { clearPreview(); cb.current.onCancel() } }
     // TradingView-style '+': on the price scale, on the crosshair's own horizontal line (the chart's own coordinates, not the mouse's)
     c.subscribeCrosshairMove((param) => {
       const b = plus.current
       if (!b) return
-      if (!param.point || cb.current.drawing || drag.current) { if (!param.point && plusY.current != null) return; b.style.display = 'none'; return }
+      if (onPlus.current) return                     // the mouse is on the '+': it stays where it is
+      if (!param.point || drag.current) { if (!drag.current) hidePlusSoon(); else b.style.display = 'none'; return }
+      window.clearTimeout(hideTimer.current)
       plusY.current = param.point.y
       const paneW = c.timeScale().width()
       b.style.top = `${Math.round(param.point.y - 11)}px`
@@ -272,9 +279,16 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       chart.current = null
       series.current = null
     }
-  }, [candles, tf])
+  }, [tf])
 
-  const [tick, setTick] = useState(0)
+  // new candles (refetch) go into the same chart: the chart is not rebuilt, so a drag or the '+' is never lost
+  useEffect(() => {
+    const s = series.current, c = chart.current
+    if (!s || !c || !candles?.length) return
+    s.setData(candles.map((k) => ({ time: k.time as UTCTimestamp, open: k.open, high: k.high, low: k.low, close: k.close })))
+    if (!fitted.current) { c.timeScale().fitContent(); fitted.current = true }
+  }, [candles, tick])
+
   useEffect(() => {                             // drawing cancelled from the buttons: the dashed preview goes away
     if (!drawing && preview.current && series.current) { series.current.removePriceLine(preview.current); preview.current = null }
   }, [drawing])
@@ -304,7 +318,10 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   return (
     <div style={{ position: 'relative', marginTop: 10 }}>
       <div ref={host} style={{ height: 460, touchAction: 'none' }} />
-      <button ref={plus} title="Add a horizontal line here" onClick={addAtPlus}
+      <button ref={plus} title="Add a horizontal line here"
+        onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); addAtPlus() }}
+        onPointerEnter={() => { onPlus.current = true; window.clearTimeout(hideTimer.current) }}
+        onPointerLeave={() => { onPlus.current = false; hideTimer.current = window.setTimeout(() => { if (!onPlus.current && plus.current) plus.current.style.display = 'none' }, 600) }}
         style={{ position: 'absolute', display: 'none', zIndex: 5, width: 22, height: 22, lineHeight: '18px', padding: 0, borderRadius: 4,
           border: '1px solid var(--border, #ccc)', background: 'var(--surface, #fff)', color: 'var(--text, #222)', fontSize: 16, cursor: 'pointer' }}>+</button>
     </div>)
