@@ -1,0 +1,150 @@
+import asyncio
+import datetime as dt
+from types import SimpleNamespace
+
+import pytest
+
+from app import hedge
+
+
+def rows(spot, opt):
+    """A toy chain: OTM premium falls 3.5x per 100 points away from the spot."""
+    out = []
+    for k in range(int(spot) - 1500, int(spot) + 1550, 50):
+        d = (k - spot) if opt == "CE" else (spot - k)
+        if d <= 0:
+            continue
+        out.append({"strike": float(k), "opt": opt, "ltp": round(120 * (0.72 ** (d / 50)), 2), "token": f"{opt}{k}"})
+    return out
+
+
+def test_choose_expiry_by_vix():
+    ex = [dt.date(2026, 12, 22), dt.date(2026, 12, 29), dt.date(2027, 1, 5)]
+    wed = dt.date(2026, 12, 16)
+    assert hedge.choose_expiry(ex, wed, 14.9) == dt.date(2026, 12, 29)      # below 15: the week after
+    assert hedge.choose_expiry(ex, wed, 15.0) == dt.date(2026, 12, 22)      # 15 or more: current week
+    assert hedge.choose_expiry([dt.date(2026, 12, 16)] + ex, wed, 16) == dt.date(2026, 12, 22)   # never the one expiring today
+
+
+def test_pick_legs_sell_15_hedge_4_otm():
+    spot = 26000.0
+    for opt in ("CE", "PE"):
+        sell, hed = hedge.pick_legs(rows(spot, opt), spot, opt)
+        assert abs(sell["ltp"] - 15.5) < 4 and abs(hed["ltp"] - 4) < 2
+        if opt == "CE":
+            assert spot < sell["strike"] < hed["strike"]
+        else:
+            assert spot > sell["strike"] > hed["strike"]
+
+
+def test_pick_legs_refuses_a_broken_chain():
+    assert hedge.pick_legs([{"strike": 26500.0, "ltp": 90.0, "token": "x"}], 26000, "CE") is None
+
+
+def test_crossed_needs_a_close_beyond_the_line():
+    assert hedge.crossed(26010, 25990, [26000]) == "support"
+    assert hedge.crossed(25990, 26010, [26000]) == "resistance"
+    assert hedge.crossed(26010, 26001, [26000]) is None          # touched, did not close beyond
+    assert hedge.crossed(None, 25000, [26000]) is None
+    assert hedge.plan("support") == ("PE", "CE") and hedge.plan("resistance") == ("CE", "PE")
+
+
+def test_lots_two_percent_of_capital():
+    sell, hed = {"strike": 26400.0, "ltp": 15.5}, {"strike": 26600.0, "ltp": 4.0}
+    # worst per lot = (200 - 11.5) * 65 = 12,252.5 -> 2 lakh / 12,252.5 = 16 lots
+    assert hedge.lots_for(10_000_000, 65, [(sell, hed)]) == 16
+
+
+def test_bar_closes_from_minutes():
+    day = dt.date(2026, 12, 16)
+    m = [(dt.datetime.combine(day, dt.time(9, 15 + i)), 0, 0, 0, 100 + i) for i in range(15)]
+    m += [(dt.datetime.combine(day, dt.time(9, 30)), 0, 0, 0, 500)]
+    b = hedge.bar_closes(m, day)
+    assert b[dt.datetime.combine(day, dt.time(9, 30))] == 114
+    assert b[dt.datetime.combine(day, dt.time(9, 45))] == 500
+
+
+def test_set_lines_cleans_and_logs():
+    u = hedge.user_state({}, "u1")
+    hedge.set_lines(u, [{"price": "26100.5", "tf": "W"}, {"price": 5}, {"x": 1}], dt.datetime(2026, 12, 16, 10))
+    assert [(x["price"], x["tf"]) for x in u["lines"]] == [(26100.5, "W")]
+    assert "26100" in u["log"][0]["msg"]
+
+
+# ---------------------------------------------------------------------------------------------------- a full paper week with a fake market
+class FakeRunner(hedge.Runner):
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.spot = 26000.0
+        self.prices = {}
+        self.engine = SimpleNamespace(feed=SimpleNamespace(latest={}))
+
+    def ltp(self, token):
+        return self.prices.get(str(token))
+
+    def pin(self, tokens):
+        pass
+
+    def symbol_of(self, token):
+        return token
+
+    def expiries(self):
+        return [dt.date(2026, 12, 22), dt.date(2026, 12, 29)]
+
+    def market(self, spot):
+        self.spot = spot
+        self.prices = {r["token"]: r["ltp"] for o in ("CE", "PE") for r in rows(spot, o)}
+
+    async def chain(self, expiry):
+        return self.spot, 65, rows(self.spot, "CE") + rows(self.spot, "PE")
+
+
+def test_week_entry_break_roll_and_settle():
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}, {"id": "b", "price": 26300.0, "tf": "W"}]
+    t0 = dt.datetime(2026, 12, 16, 9, 30, 5)
+    asyncio.run(r.enter(u, t0, 14.0, 26000))
+    pos = u["position"]
+    assert pos["expiry"] == "2026-12-29" and set(pos["sides"]) == {"CE", "PE"} and pos["lots"] >= 1
+    old_ce = pos["sides"]["CE"]["sell"]["strike"]
+    # support 25800 broken on a 15-min close: put out, call rolled lower
+    r.market(25750)
+    pos["last_close"] = 25900.0
+    asyncio.run(r.on_break(u, "support", 25750, 25800, dt.datetime(2026, 12, 17, 11, 0)))
+    assert set(pos["sides"]) == {"CE"} and pos["sides"]["CE"]["sell"]["strike"] < old_ce and pos["rolls"] == 1
+    assert len(pos["closed_legs"]) == 2
+    # resistance broken afterwards: call out, put opened again
+    r.market(25850)
+    asyncio.run(r.on_break(u, "resistance", 25850, 25800, dt.datetime(2026, 12, 18, 10, 0)))
+    assert set(pos["sides"]) == {"PE"}
+    # expiry: settles at intrinsic, the week goes into the cycles
+    r.settle(u, 25900.0, dt.datetime(2026, 12, 29, 15, 30, 5))
+    assert u["position"] is None and u["cycles"][0]["expiry"] == "2026-12-29" and u["cycles"][0]["breaks"] == 2
+
+
+def test_switched_off_still_manages_open_position():
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = False
+    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 16, 9, 31), [], {}, True)) is False   # no entry when off
+    u["enabled"] = True
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 16, 9, 31), 16.0, 26000))
+    assert u["position"]["expiry"] == "2026-12-22"
+    u["enabled"] = False
+    day = dt.date(2026, 12, 22)
+    bars = {dt.datetime.combine(day, dt.time(15, 30)): 26050.0}
+    assert asyncio.run(r._user_step(u, dt.datetime(2026, 12, 22, 15, 30, 10), list(bars), bars, False)) is True
+    assert u["position"] is None
+
+
+def test_view_totals():
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 16, 9, 31), 16.0, 26000))
+    v = hedge.view(u, r)
+    assert v["position"]["open_pnl"] == pytest.approx(0, abs=1) and len(v["position"]["sides"]) == 2

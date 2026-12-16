@@ -1,0 +1,248 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
+import { useEffect, useRef, useState } from 'react'
+import { get, post } from '../../lib/api'
+
+export interface HLine { id: string; price: number; tf: 'D' | 'W' }
+interface Leg { strike: number; token: string; symbol: string; price: number; ltp?: number | null }
+interface Side { opt: 'CE' | 'PE'; qty: number; opened: string; pnl: number | null; sell: Leg; hedge: Leg }
+interface Position { id: string; expiry: string; vix: number; lots: number; lot_size: number; opened: string; realized: number; open_pnl: number; total: number
+  rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
+interface Cycle { id: string; expiry: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
+export interface HedgeData { enabled: boolean; capital: number; lines: HLine[]; position: Position | null; cycles: Cycle[]; booked: number
+  log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number } }
+interface Candle { time: number; open: number; high: number; low: number; close: number }
+
+const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
+const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
+const newId = () => Math.random().toString(36).slice(2, 10)
+
+/** Weekly Hedge (owner, 16 Dec 2026): NIFTY weekly option selling, both sides, with the person's own support / resistance lines.
+ * The person draws and drags the lines; the server checks every 15-minute close against them. PAPER only. */
+export default function HedgePage() {
+  const qc = useQueryClient()
+  const q = useQuery({ queryKey: ['hedge'], queryFn: () => get<HedgeData>('/api/hedge'), refetchInterval: 10_000, retry: false })
+  const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
+  const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
+  const [tf, setTf] = useState<'1D' | '1W' | '15m'>('1D')
+  const [lineTf, setLineTf] = useState<'D' | 'W'>('D')
+  const [lines, setLines] = useState<HLine[] | null>(null)
+  const [cap, setCap] = useState('')
+  const d = q.data
+  useEffect(() => { if (d && lines === null) setLines(d.lines) }, [d, lines])
+  if (q.isError) return <div className="page"><div className="card"><h2>Weekly Hedge</h2><p className="sub">Could not load. Please refresh.</p></div></div>
+  if (!d || lines === null) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
+
+  const commit = (next: HLine[]) => { setLines(next); saveLines.mutate(next) }
+  const p = d.position
+  const dirty = JSON.stringify(lines) !== JSON.stringify(d.lines)
+
+  return (
+    <div className="page">
+      <div className="card" style={{ borderLeft: '4px solid var(--accent)' }}>
+        <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+          <div>
+            <h2 style={{ margin: 0 }}>Weekly Hedge · NIFTY · PAPER</h2>
+            <div className="sub">Entry the day after expiry at 09:30 · VIX below {d.rules.vix_cut}: next week's expiry, else the current week · sell ₹15–16, hedge ₹3–5, both sides ·
+              a 15-min close beyond your line: support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.risk * 100}% of capital</div>
+          </div>
+          <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
+            {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
+        </div>
+        <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div><div className="sub">This week (paper)</div><b style={{ fontSize: 22, color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b></div>
+          <div><div className="sub">All weeks booked</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
+          <div><div className="sub">Weeks done</div><b>{d.cycles.length}</b></div>
+          <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
+          <div>
+            <div className="sub">Capital (lots = 2% of it)</div>
+            <div className="row" style={{ gap: 6 }}>
+              <input className="input" style={{ width: 130 }} placeholder={String(d.capital)} value={cap} onChange={(e) => setCap(e.target.value.replace(/[^0-9]/g, ''))} />
+              <button className="btn" disabled={!cap || settings.isPending} onClick={() => { settings.mutate({ capital: Number(cap) }); setCap('') }}>Save</button>
+            </div>
+            <div className="sub">{rs(d.capital)}</div>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div className="row" style={{ gap: 6 }}>
+            {(['1W', '1D', '15m'] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x === '1W' ? 'Weekly' : x === '1D' ? 'Daily' : '15 min'}</button>)}
+          </div>
+          <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <span className="sub">New line is</span>
+            <button className={lineTf === 'D' ? 'btn primary' : 'btn'} onClick={() => setLineTf('D')}>daily</button>
+            <button className={lineTf === 'W' ? 'btn primary' : 'btn'} onClick={() => setLineTf('W')}>weekly</button>
+            <span className="sub">· click the chart to add · drag a line to move it</span>
+          </div>
+        </div>
+        <LineChart tf={tf} lines={lines} position={p} onAdd={(price) => commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }])}
+          onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))} />
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+          {[...lines].sort((a, b) => b.price - a.price).map((l) => (
+            <span key={l.id} className="chip" style={{ borderColor: l.tf === 'W' ? 'var(--purple)' : 'var(--accent)' }}>
+              {l.tf === 'W' ? 'W' : 'D'} {l.price.toFixed(2)}
+              <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove" onClick={() => commit(lines.filter((x) => x.id !== l.id))}>×</button>
+            </span>))}
+          {!lines.length && <span className="sub">No line yet: click the chart where your support / resistance is.</span>}
+          {saveLines.isPending && <span className="sub">saving…</span>}
+          {dirty && !saveLines.isPending && <span className="sub" style={{ color: 'var(--danger)' }}>not saved</span>}
+        </div>
+      </div>
+
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Position</h3>
+        {!p ? <p className="sub">No open position. {d.enabled ? 'The next entry is at 09:30 on the session after the weekly expiry.' : 'Switch ON to start (paper).'}</p> : (
+          <>
+            <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
+              <div><div className="sub">Expiry</div><b>{p.expiry}</b></div>
+              <div><div className="sub">VIX at entry</div><b>{p.vix}</b></div>
+              <div><div className="sub">Lots</div><b>{p.lots} × {p.lot_size}</b></div>
+              <div><div className="sub">Opened</div><b>{p.opened}</b></div>
+              <div><div className="sub">Open P&L</div><b style={{ color: tone(p.open_pnl) }}>{rs(p.open_pnl)}</b></div>
+              <div><div className="sub">Booked this week</div><b style={{ color: tone(p.realized) }}>{rs(p.realized)}</b></div>
+              <div><div className="sub">Line breaks · rolls</div><b>{p.breaks.length} · {p.rolls}</b></div>
+            </div>
+            <table className="table" style={{ marginTop: 10 }}>
+              <thead><tr><th>Side</th><th>Sold</th><th>Entry</th><th>Now</th><th>Hedge</th><th>Entry</th><th>Now</th><th>Qty</th><th>P&L</th></tr></thead>
+              <tbody>{p.sides.map((s) => (
+                <tr key={s.opt}><td>{s.opt === 'CE' ? 'Call' : 'Put'}</td><td>{s.sell.strike}</td><td>{s.sell.price.toFixed(2)}</td><td>{s.sell.ltp?.toFixed(2) ?? '–'}</td>
+                  <td>{s.hedge.strike}</td><td>{s.hedge.price.toFixed(2)}</td><td>{s.hedge.ltp?.toFixed(2) ?? '–'}</td><td>{s.qty}</td>
+                  <td style={{ color: tone(s.pnl) }}>{rs(s.pnl)}</td></tr>))}
+                {!p.sides.length && <tr><td colSpan={9} className="sub">No side open right now.</td></tr>}</tbody>
+            </table>
+          </>)}
+      </div>
+
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Weeks</h3>
+        {!d.cycles.length ? <p className="sub">No finished week yet.</p> : (
+          <table className="table">
+            <thead><tr><th>Opened</th><th>Expiry</th><th>VIX</th><th>Lots</th><th>Breaks</th><th>Rolls</th><th>P&L</th></tr></thead>
+            <tbody>{d.cycles.map((c) => (
+              <tr key={c.id}><td>{c.opened}</td><td>{c.expiry}</td><td>{c.vix}</td><td>{c.lots}</td><td>{c.breaks}</td><td>{c.rolls}</td>
+                <td style={{ color: tone(c.realized) }}>{rs(c.realized)}</td></tr>))}</tbody>
+          </table>)}
+      </div>
+
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Log</h3>
+        {!d.log.length ? <p className="sub">Nothing yet.</p> : d.log.map((l, i) => <div key={i} className="sub"><b>{l.t}</b> · {l.msg}</div>)}
+      </div>
+    </div>
+  )
+}
+
+/** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */
+function LineChart({ tf, lines, position, onAdd, onMove }: { tf: string; lines: HLine[]; position: Position | null
+  onAdd: (price: number) => void; onMove: (id: string, price: number) => void }) {
+  const host = useRef<HTMLDivElement>(null)
+  const chart = useRef<IChartApi | null>(null)
+  const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
+  const pls = useRef<{ id: string; pl: IPriceLine }[]>([])
+  const legs = useRef<IPriceLine[]>([])
+  const drag = useRef<{ id: string; moved: boolean } | null>(null)
+  const cb = useRef({ onAdd, onMove })
+  cb.current = { onAdd, onMove }
+  const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
+    refetchInterval: tf === '15m' ? 30_000 : 300_000, retry: 1 })
+  const candles = q.data?.candles
+
+  useEffect(() => {
+    const el = host.current
+    if (!el || !candles?.length) return
+    const css = getComputedStyle(document.documentElement)
+    const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f
+    const border = v('--border', '#dfe4ec'), muted = v('--text-muted', '#66748a'), up = v('--success', '#0a8a58'), down = v('--danger', '#d02d3c')
+    const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
+      grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 78 },
+      timeScale: { borderColor: border, timeVisible: tf === '15m', secondsVisible: false, rightOffset: 4 } })
+    const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
+    s.setData(candles.map((k) => ({ time: k.time as UTCTimestamp, open: k.open, high: k.high, low: k.low, close: k.close })))
+    c.timeScale().fitContent()
+    chart.current = c
+    series.current = s
+    pls.current = []
+    legs.current = []
+
+    const near = (y: number) => {
+      let best: { id: string; d: number } | null = null
+      for (const x of pls.current) {
+        const yy = s.priceToCoordinate(x.pl.options().price)
+        if (yy == null) continue
+        const dd = Math.abs(yy - y)
+        if (dd <= 7 && (!best || dd < best.d)) best = { id: x.id, d: dd }
+      }
+      return best?.id ?? null
+    }
+    const yOf = (e: PointerEvent) => e.clientY - el.getBoundingClientRect().top
+    const down_ = (e: PointerEvent) => {
+      const id = near(yOf(e))
+      if (!id) return
+      drag.current = { id, moved: false }
+      c.applyOptions({ handleScroll: false, handleScale: false })
+      el.setPointerCapture(e.pointerId)
+      e.preventDefault()
+    }
+    const move = (e: PointerEvent) => {
+      const y = yOf(e)
+      if (!drag.current) { el.style.cursor = near(y) ? 'ns-resize' : 'crosshair'; return }
+      const price = s.coordinateToPrice(y)
+      const x = pls.current.find((p) => p.id === drag.current!.id)
+      if (price != null && x) { x.pl.applyOptions({ price }); drag.current.moved = true }
+    }
+    const upE = (e: PointerEvent) => {
+      const dr = drag.current
+      if (!dr) return
+      drag.current = null
+      c.applyOptions({ handleScroll: true, handleScale: true })
+      try { el.releasePointerCapture(e.pointerId) } catch { /* already released */ }
+      const x = pls.current.find((p) => p.id === dr.id)
+      if (dr.moved && x) cb.current.onMove(dr.id, x.pl.options().price)
+      suppressClick = true
+      setTimeout(() => { suppressClick = false }, 50)
+    }
+    let suppressClick = false
+    const click = (e: MouseEvent) => {
+      if (suppressClick || drag.current) return
+      const y = e.clientY - el.getBoundingClientRect().top
+      if (near(y)) return
+      const price = s.coordinateToPrice(y)
+      if (price != null) cb.current.onAdd(price)
+    }
+    el.addEventListener('pointerdown', down_, true)
+    el.addEventListener('pointermove', move, true)
+    el.addEventListener('pointerup', upE, true)
+    el.addEventListener('click', click)
+    setTick((t) => t + 1)
+    return () => {
+      el.removeEventListener('pointerdown', down_, true)
+      el.removeEventListener('pointermove', move, true)
+      el.removeEventListener('pointerup', upE, true)
+      el.removeEventListener('click', click)
+      c.remove()
+      chart.current = null
+      series.current = null
+    }
+  }, [candles, tf])
+
+  const [tick, setTick] = useState(0)
+  // the lines (and the sold strikes of the open position) on the chart
+  useEffect(() => {
+    const s = series.current
+    if (!s || drag.current) return
+    for (const x of pls.current) s.removePriceLine(x.pl)
+    for (const x of legs.current) s.removePriceLine(x)
+    const css = getComputedStyle(document.documentElement)
+    const accent = css.getPropertyValue('--accent').trim() || '#1456f0', purple = css.getPropertyValue('--purple').trim() || '#6d4aff'
+    const warn = css.getPropertyValue('--warning').trim() || '#c77700'
+    pls.current = lines.map((l) => ({ id: l.id, pl: s.createPriceLine({ price: l.price, color: l.tf === 'W' ? purple : accent, lineWidth: 2, lineStyle: 0,
+      axisLabelVisible: true, title: l.tf === 'W' ? 'weekly' : 'daily' }) }))
+    legs.current = (position?.sides ?? []).map((x) => s.createPriceLine({ price: x.sell.strike, color: warn, lineWidth: 1, lineStyle: 2, axisLabelVisible: true,
+      title: `sold ${x.opt}` }))
+  }, [lines, position, tick])
+
+  if (q.isError) return <p className="sub">NIFTY chart not available right now; it is tried again soon.</p>
+  return <div ref={host} style={{ height: 460, marginTop: 10, touchAction: 'none' }} />
+}

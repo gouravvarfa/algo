@@ -32,11 +32,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(nam
 
 engine: "data_source.EngineGroup | None" = None     # the Angel One engine (+ the Sahi engine once a Sahi key exists): see app/data_source.py
 hub: live_stream.StreamHub | None = None
+hedge_runner = None                                   # Weekly Hedge (app/hedge.py): paper only
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine, hub
+    global engine, hub, hedge_runner
     from app.ops import logbuffer
     logbuffer.install()                   # the developer's Live logs page reads this copy (the server's logs go to the journal)
     provider = AngelOneProvider()
@@ -74,6 +75,9 @@ async def lifespan(_: FastAPI):
     asyncio.create_task(market_calendar.loop())             # NSE trading holidays into the market calendar (at start, then every 12 h)
     from app import auto_picks
     asyncio.create_task(auto_picks.loop(engine))            # Auto stocks: the scanner rule once a trading day after 16:00 IST (paper only)
+    from app import hedge
+    hedge_runner = hedge.Runner(angel)
+    asyncio.create_task(hedge_runner.loop())               # Weekly Hedge: entries, 15-minute line checks and expiry settlement (paper only)
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -446,6 +450,65 @@ def _owner_only(request: Request) -> str:
     if u is None or not authz.is_owner(u):
         raise HTTPException(403, "Only the owner can see Auto stocks.")
     return u["id"]
+
+
+class HedgeLines(BaseModel):
+    lines: list[dict]
+
+
+class HedgeSettings(BaseModel):
+    enabled: bool | None = None
+    capital: float | None = None
+
+
+def _hedge_lock():
+    return hedge_runner.lock if hedge_runner is not None else asyncio.Lock()
+
+
+@app.get("/api/hedge")
+async def hedge_view(request: Request):
+    """Weekly Hedge (owner, 16 Dec 2026): the person's own lines, paper position, weeks and log."""
+    from app import hedge
+    me = _logged_in(request)
+    async with _hedge_lock():
+        st = hedge.load_state()
+        u = hedge.user_state(st, me["id"])
+    return hedge.view(u, hedge_runner)
+
+
+@app.post("/api/hedge/lines")
+async def hedge_lines(body: HedgeLines, request: Request):
+    from app import hedge
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _hedge_lock():
+        st = hedge.load_state()
+        u = hedge.user_state(st, me["id"])
+        hedge.set_lines(u, body.lines, now_ist())
+        hedge.save_state(st)
+    return {"lines": u["lines"]}
+
+
+@app.post("/api/hedge/settings")
+async def hedge_settings(body: HedgeSettings, request: Request):
+    from app import hedge
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _hedge_lock():
+        st = hedge.load_state()
+        u = hedge.user_state(st, me["id"])
+        now = now_ist()
+        if body.capital is not None:
+            if not 100_000 <= body.capital <= 1_000_000_000:
+                raise HTTPException(400, "capital must be between Rs 1 lakh and Rs 100 crore")
+            u["capital"] = round(body.capital)
+            hedge.note(u, f"capital set to Rs {u['capital']:,.0f} (lots = 2% of it / the worst one-side loss per lot)", now)
+        if body.enabled is not None and body.enabled != u["enabled"]:
+            u["enabled"] = body.enabled
+            hedge.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open position is still managed till its expiry"
+                       , now)
+        hedge.save_state(st)
+    return hedge.view(u, hedge_runner)
 
 
 @app.get("/api/auto-picks")
