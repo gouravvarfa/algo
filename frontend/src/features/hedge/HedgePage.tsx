@@ -88,7 +88,9 @@ export default function HedgePage() {
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           {[...lines].sort((a, b) => b.price - a.price).map((l) => (
             <span key={l.id} className="chip" style={{ borderColor: l.tf === 'W' ? 'var(--purple)' : 'var(--accent)' }}>
-              {l.tf === 'W' ? 'W' : 'D'} {l.price.toFixed(2)}
+              <button className="btn" style={{ padding: '0 6px', marginRight: 6 }} title="switch daily / weekly"
+                onClick={() => commit(lines.map((x) => (x.id === l.id ? { ...x, tf: x.tf === 'W' ? 'D' : 'W' } : x)))}>{l.tf === 'W' ? 'Weekly' : 'Daily'}</button>
+              {l.price.toFixed(2)}
               <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove" onClick={() => commit(lines.filter((x) => x.id !== l.id))}>×</button>
             </span>))}
           {!lines.length && <span className="sub">No line yet: pick "Horizontal line" and click the chart where your support / resistance is.</span>}
