@@ -25,7 +25,8 @@ export default function HedgePage() {
   const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const [tf, setTf] = useState<'1D' | '1W' | '15m'>('1D')
-  const [lineTf, setLineTf] = useState<'D' | 'W'>('D')
+  const [drawing, setDrawing] = useState<'D' | 'W' | null>(null)
+  const [typed, setTyped] = useState('')
   const [lines, setLines] = useState<HLine[] | null>(null)
   const [cap, setCap] = useState('')
   const d = q.data
@@ -70,14 +71,19 @@ export default function HedgePage() {
           <div className="row" style={{ gap: 6 }}>
             {(['1W', '1D', '15m'] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x === '1W' ? 'Weekly' : x === '1D' ? 'Daily' : '15 min'}</button>)}
           </div>
-          <div className="row" style={{ gap: 6, alignItems: 'center' }}>
-            <span className="sub">New line is</span>
-            <button className={lineTf === 'D' ? 'btn primary' : 'btn'} onClick={() => setLineTf('D')}>daily</button>
-            <button className={lineTf === 'W' ? 'btn primary' : 'btn'} onClick={() => setLineTf('W')}>weekly</button>
-            <span className="sub">· click the chart to add · drag a line to move it</span>
+          <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button className={drawing === 'D' ? 'btn primary' : 'btn'} title="Horizontal line (daily)" onClick={() => setDrawing(drawing === 'D' ? null : 'D')}>― Horizontal line · daily</button>
+            <button className={drawing === 'W' ? 'btn primary' : 'btn'} title="Horizontal line (weekly)" onClick={() => setDrawing(drawing === 'W' ? null : 'W')}>― Horizontal line · weekly</button>
+            <input className="input" style={{ width: 110 }} placeholder="or type price" value={typed} onChange={(e) => setTyped(e.target.value.replace(/[^0-9.]/g, ''))}
+              onKeyDown={(e) => { if (e.key === 'Enter' && Number(typed) > 0) { commit([...lines, { id: newId(), price: Number(typed), tf: drawing ?? 'D' }]); setTyped('') } }} />
+            <button className="btn" disabled={!(Number(typed) > 0)} onClick={() => { commit([...lines, { id: newId(), price: Number(typed), tf: drawing ?? 'D' }]); setTyped('') }}>Add</button>
           </div>
         </div>
-        <LineChart tf={tf} lines={lines} position={p} onAdd={(price) => commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }])}
+        <div className="sub" style={{ marginTop: 6 }}>{drawing ? `Drawing a ${drawing === 'W' ? 'weekly' : 'daily'} horizontal line: click on the chart where it goes (Esc to cancel).`
+          : 'Pick "Horizontal line", then click on the chart. Drag any line up / down to move it.'}</div>
+        <LineChart tf={tf} lines={lines} position={p} drawing={drawing}
+          onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: drawing ?? 'D' }]); setDrawing(null) }}
+          onCancel={() => setDrawing(null)}
           onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))} />
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           {[...lines].sort((a, b) => b.price - a.price).map((l) => (
@@ -85,7 +91,7 @@ export default function HedgePage() {
               {l.tf === 'W' ? 'W' : 'D'} {l.price.toFixed(2)}
               <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove" onClick={() => commit(lines.filter((x) => x.id !== l.id))}>×</button>
             </span>))}
-          {!lines.length && <span className="sub">No line yet: click the chart where your support / resistance is.</span>}
+          {!lines.length && <span className="sub">No line yet: pick "Horizontal line" and click the chart where your support / resistance is.</span>}
           {saveLines.isPending && <span className="sub">saving…</span>}
           {dirty && !saveLines.isPending && <span className="sub" style={{ color: 'var(--danger)' }}>not saved</span>}
         </div>
@@ -135,16 +141,17 @@ export default function HedgePage() {
 }
 
 /** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */
-function LineChart({ tf, lines, position, onAdd, onMove }: { tf: string; lines: HLine[]; position: Position | null
-  onAdd: (price: number) => void; onMove: (id: string, price: number) => void }) {
+function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { tf: string; lines: HLine[]; position: Position | null; drawing: 'D' | 'W' | null
+  onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const pls = useRef<{ id: string; pl: IPriceLine }[]>([])
   const legs = useRef<IPriceLine[]>([])
   const drag = useRef<{ id: string; moved: boolean } | null>(null)
-  const cb = useRef({ onAdd, onMove })
-  cb.current = { onAdd, onMove }
+  const preview = useRef<IPriceLine | null>(null)
+  const cb = useRef({ onAdd, onMove, onCancel, drawing })
+  cb.current = { onAdd, onMove, onCancel, drawing }
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
     refetchInterval: tf === '15m' ? 30_000 : 300_000, retry: 1 })
   const candles = q.data?.candles
@@ -172,12 +179,13 @@ function LineChart({ tf, lines, position, onAdd, onMove }: { tf: string; lines: 
         const yy = s.priceToCoordinate(x.pl.options().price)
         if (yy == null) continue
         const dd = Math.abs(yy - y)
-        if (dd <= 7 && (!best || dd < best.d)) best = { id: x.id, d: dd }
+        if (dd <= 10 && (!best || dd < best.d)) best = { id: x.id, d: dd }
       }
       return best?.id ?? null
     }
     const yOf = (e: PointerEvent) => e.clientY - el.getBoundingClientRect().top
     const down_ = (e: PointerEvent) => {
+      if (cb.current.drawing) return               // placing a new line: a click puts it, no drag
       const id = near(yOf(e))
       if (!id) return
       drag.current = { id, moved: false }
@@ -187,7 +195,19 @@ function LineChart({ tf, lines, position, onAdd, onMove }: { tf: string; lines: 
     }
     const move = (e: PointerEvent) => {
       const y = yOf(e)
-      if (!drag.current) { el.style.cursor = near(y) ? 'ns-resize' : 'crosshair'; return }
+      if (!drag.current) {
+        if (cb.current.drawing) {
+          el.style.cursor = 'crosshair'
+          const price = s.coordinateToPrice(y)
+          if (price != null) {
+            if (!preview.current) preview.current = s.createPriceLine({ price, color: '#888', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'new line' })
+            else preview.current.applyOptions({ price })
+          }
+          return
+        }
+        el.style.cursor = near(y) ? 'ns-resize' : 'default'
+        return
+      }
       const price = s.coordinateToPrice(y)
       const x = pls.current.find((p) => p.id === drag.current!.id)
       if (price != null && x) { x.pl.applyOptions({ price }); drag.current.moved = true }
@@ -204,23 +224,31 @@ function LineChart({ tf, lines, position, onAdd, onMove }: { tf: string; lines: 
       setTimeout(() => { suppressClick = false }, 50)
     }
     let suppressClick = false
+    const clearPreview = () => { if (preview.current) { s.removePriceLine(preview.current); preview.current = null } }
     const click = (e: MouseEvent) => {
-      if (suppressClick || drag.current) return
+      if (suppressClick || drag.current || !cb.current.drawing) return
       const y = e.clientY - el.getBoundingClientRect().top
-      if (near(y)) return
       const price = s.coordinateToPrice(y)
+      clearPreview()
       if (price != null) cb.current.onAdd(price)
     }
+    const leave = () => clearPreview()
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && cb.current.drawing) { clearPreview(); cb.current.onCancel() } }
     el.addEventListener('pointerdown', down_, true)
     el.addEventListener('pointermove', move, true)
     el.addEventListener('pointerup', upE, true)
     el.addEventListener('click', click)
+    el.addEventListener('pointerleave', leave)
+    window.addEventListener('keydown', key)
     setTick((t) => t + 1)
     return () => {
       el.removeEventListener('pointerdown', down_, true)
       el.removeEventListener('pointermove', move, true)
       el.removeEventListener('pointerup', upE, true)
       el.removeEventListener('click', click)
+      el.removeEventListener('pointerleave', leave)
+      window.removeEventListener('keydown', key)
+      preview.current = null
       c.remove()
       chart.current = null
       series.current = null
@@ -228,6 +256,9 @@ function LineChart({ tf, lines, position, onAdd, onMove }: { tf: string; lines: 
   }, [candles, tf])
 
   const [tick, setTick] = useState(0)
+  useEffect(() => {                             // drawing cancelled from the buttons: the dashed preview goes away
+    if (!drawing && preview.current && series.current) { series.current.removePriceLine(preview.current); preview.current = null }
+  }, [drawing])
   // the lines (and the sold strikes of the open position) on the chart
   useEffect(() => {
     const s = series.current
