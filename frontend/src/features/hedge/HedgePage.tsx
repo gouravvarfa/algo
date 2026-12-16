@@ -24,7 +24,7 @@ export default function HedgePage() {
   const q = useQuery({ queryKey: ['hedge'], queryFn: () => get<HedgeData>('/api/hedge'), refetchInterval: 10_000, retry: false })
   const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
-  const [tf, setTf] = useState<'1D' | '1W' | '15m'>('1D')
+  const [tf, setTf] = useState<'1D' | '1W' | '15m' | '5m'>('1D')
   const [drawing, setDrawing] = useState(false)
   const [typed, setTyped] = useState('')
   const [lines, setLines] = useState<HLine[] | null>(null)
@@ -70,7 +70,7 @@ export default function HedgePage() {
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div className="row" style={{ gap: 6 }}>
-            {(['1W', '1D', '15m'] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x === '1W' ? 'Weekly' : x === '1D' ? 'Daily' : '15 min'}</button>)}
+            {(['1W', '1D', '15m', '5m'] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x === '1W' ? 'Weekly' : x === '1D' ? 'Daily' : x === '15m' ? '15 min' : '5 min'}</button>)}
           </div>
           <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             <input className="input" style={{ width: 110 }} placeholder="or type price" value={typed} onChange={(e) => setTyped(e.target.value.replace(/[^0-9.]/g, ''))}
@@ -159,7 +159,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   const cb = useRef({ onAdd, onMove, onCancel, drawing })
   cb.current = { onAdd, onMove, onCancel, drawing }
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
-    refetchInterval: tf === '15m' ? 30_000 : 300_000, retry: 1 })
+    refetchInterval: tf === '15m' || tf === '5m' ? 30_000 : 300_000, retry: 1 })
   const candles = q.data?.candles
 
   useEffect(() => {
@@ -171,7 +171,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
     const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
       crosshair: { mode: 0 },                     // Normal: the crosshair follows the mouse (Magnet snapped it to the close, away from the '+')
       grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 78 },
-      timeScale: { borderColor: border, timeVisible: tf === '15m', secondsVisible: false, rightOffset: 4 } })
+      timeScale: { borderColor: border, timeVisible: tf === '15m' || tf === '5m', secondsVisible: false, rightOffset: 4 } })
     const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
     fitted.current = false
     chart.current = c
