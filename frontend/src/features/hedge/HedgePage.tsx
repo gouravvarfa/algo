@@ -25,11 +25,12 @@ export default function HedgePage() {
   const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const [tf, setTf] = useState<'1D' | '1W' | '15m'>('1D')
-  const [drawing, setDrawing] = useState<'D' | 'W' | null>(null)
+  const [drawing, setDrawing] = useState(false)
   const [typed, setTyped] = useState('')
   const [lines, setLines] = useState<HLine[] | null>(null)
   const [cap, setCap] = useState('')
   const d = q.data
+  const lineTf: 'D' | 'W' = tf === '1W' ? 'W' : 'D'       // a line put on the weekly chart is a weekly line, else a daily one
   useEffect(() => { if (d && lines === null) setLines(d.lines) }, [d, lines])
   if (q.isError) return <div className="page"><div className="card"><h2>Weekly Hedge</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d || lines === null) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
@@ -72,18 +73,17 @@ export default function HedgePage() {
             {(['1W', '1D', '15m'] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x === '1W' ? 'Weekly' : x === '1D' ? 'Daily' : '15 min'}</button>)}
           </div>
           <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-            <button className={drawing === 'D' ? 'btn primary' : 'btn'} title="Horizontal line (daily)" onClick={() => setDrawing(drawing === 'D' ? null : 'D')}>― Horizontal line · daily</button>
-            <button className={drawing === 'W' ? 'btn primary' : 'btn'} title="Horizontal line (weekly)" onClick={() => setDrawing(drawing === 'W' ? null : 'W')}>― Horizontal line · weekly</button>
+            <button className={drawing ? 'btn primary' : 'btn'} title="Horizontal line" onClick={() => setDrawing(!drawing)}>― Horizontal line</button>
             <input className="input" style={{ width: 110 }} placeholder="or type price" value={typed} onChange={(e) => setTyped(e.target.value.replace(/[^0-9.]/g, ''))}
-              onKeyDown={(e) => { if (e.key === 'Enter' && Number(typed) > 0) { commit([...lines, { id: newId(), price: Number(typed), tf: drawing ?? 'D' }]); setTyped('') } }} />
-            <button className="btn" disabled={!(Number(typed) > 0)} onClick={() => { commit([...lines, { id: newId(), price: Number(typed), tf: drawing ?? 'D' }]); setTyped('') }}>Add</button>
+              onKeyDown={(e) => { if (e.key === 'Enter' && Number(typed) > 0) { commit([...lines, { id: newId(), price: Number(typed), tf: lineTf }]); setTyped('') } }} />
+            <button className="btn" disabled={!(Number(typed) > 0)} onClick={() => { commit([...lines, { id: newId(), price: Number(typed), tf: lineTf }]); setTyped('') }}>Add</button>
           </div>
         </div>
-        <div className="sub" style={{ marginTop: 6 }}>{drawing ? `Drawing a ${drawing === 'W' ? 'weekly' : 'daily'} horizontal line: click on the chart where it goes (Esc to cancel).`
-          : 'Pick "Horizontal line", then click on the chart. Drag any line up / down to move it.'}</div>
+        <div className="sub" style={{ marginTop: 6 }}>{drawing ? 'Click on the chart where the line goes (Esc to cancel).'
+          : 'Press + next to the price scale (it follows the mouse), or "Horizontal line" and click the chart. Drag any line up / down to move it.'}</div>
         <LineChart tf={tf} lines={lines} position={p} drawing={drawing}
-          onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: drawing ?? 'D' }]); setDrawing(null) }}
-          onCancel={() => setDrawing(null)}
+          onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }]); setDrawing(false) }}
+          onCancel={() => setDrawing(false)}
           onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))} />
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           {[...lines].sort((a, b) => b.price - a.price).map((l) => (
@@ -141,9 +141,11 @@ export default function HedgePage() {
 }
 
 /** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */
-function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { tf: string; lines: HLine[]; position: Position | null; drawing: 'D' | 'W' | null
+function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { tf: string; lines: HLine[]; position: Position | null; drawing: boolean
   onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void }) {
   const host = useRef<HTMLDivElement>(null)
+  const plus = useRef<HTMLButtonElement>(null)
+  const plusY = useRef<number | null>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const pls = useRef<{ id: string; pl: IPriceLine }[]>([])
@@ -206,6 +208,13 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
           return
         }
         el.style.cursor = near(y) ? 'ns-resize' : 'default'
+        const b = plus.current
+        if (b) {                                  // TradingView-style '+' beside the price scale, following the mouse
+          plusY.current = y
+          b.style.top = `${y - 11}px`
+          b.style.right = `${c.priceScale('right').width() + 4}px`
+          b.style.display = y > 0 && y < el.clientHeight - 30 ? 'block' : 'none'
+        }
         return
       }
       const price = s.coordinateToPrice(y)
@@ -232,7 +241,10 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       clearPreview()
       if (price != null) cb.current.onAdd(price)
     }
-    const leave = () => clearPreview()
+    const leave = (e: PointerEvent) => {
+      clearPreview()
+      if (plus.current && e.relatedTarget !== plus.current) plus.current.style.display = 'none'
+    }
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && cb.current.drawing) { clearPreview(); cb.current.onCancel() } }
     el.addEventListener('pointerdown', down_, true)
     el.addEventListener('pointermove', move, true)
@@ -275,5 +287,18 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
   }, [lines, position, tick])
 
   if (q.isError) return <p className="sub">NIFTY chart not available right now; it is tried again soon.</p>
-  return <div ref={host} style={{ height: 460, marginTop: 10, touchAction: 'none' }} />
+  const addAtPlus = () => {
+    const s = series.current
+    if (s && plusY.current != null) {
+      const price = s.coordinateToPrice(plusY.current)
+      if (price != null) cb.current.onAdd(price)
+    }
+  }
+  return (
+    <div style={{ position: 'relative', marginTop: 10 }}>
+      <div ref={host} style={{ height: 460, touchAction: 'none' }} />
+      <button ref={plus} title="Add a horizontal line here" onClick={addAtPlus}
+        style={{ position: 'absolute', display: 'none', zIndex: 5, width: 22, height: 22, lineHeight: '18px', padding: 0, borderRadius: 4,
+          border: '1px solid var(--border, #ccc)', background: 'var(--surface, #fff)', color: 'var(--text, #222)', fontSize: 16, cursor: 'pointer' }}>+</button>
+    </div>)
 }
