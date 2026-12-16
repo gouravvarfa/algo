@@ -167,6 +167,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
     const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f
     const border = v('--border', '#dfe4ec'), muted = v('--text-muted', '#66748a'), up = v('--success', '#0a8a58'), down = v('--danger', '#d02d3c')
     const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
+      crosshair: { mode: 0 },                     // Normal: the crosshair follows the mouse (Magnet snapped it to the close, away from the '+')
       grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 78 },
       timeScale: { borderColor: border, timeVisible: tf === '15m', secondsVisible: false, rightOffset: 4 } })
     const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
@@ -210,13 +211,6 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
           return
         }
         el.style.cursor = near(y) ? 'ns-resize' : 'default'
-        const b = plus.current
-        if (b) {                                  // TradingView-style '+' beside the price scale, following the mouse
-          plusY.current = y
-          b.style.top = `${y - 11}px`
-          b.style.right = `${c.priceScale('right').width() + 4}px`
-          b.style.display = y > 0 && y < el.clientHeight - 30 ? 'block' : 'none'
-        }
         return
       }
       const price = s.coordinateToPrice(y)
@@ -248,6 +242,17 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel }: { 
       if (plus.current && e.relatedTarget !== plus.current) plus.current.style.display = 'none'
     }
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && cb.current.drawing) { clearPreview(); cb.current.onCancel() } }
+    // TradingView-style '+': on the price scale, on the crosshair's own horizontal line (the chart's own coordinates, not the mouse's)
+    c.subscribeCrosshairMove((param) => {
+      const b = plus.current
+      if (!b) return
+      if (!param.point || cb.current.drawing || drag.current) { if (!param.point && plusY.current != null) return; b.style.display = 'none'; return }
+      plusY.current = param.point.y
+      const paneW = c.timeScale().width()
+      b.style.top = `${Math.round(param.point.y - 11)}px`
+      b.style.left = `${Math.round(paneW - 26)}px`              // just left of the price label, as in TradingView
+      b.style.display = 'block'
+    })
     el.addEventListener('pointerdown', down_, true)
     el.addEventListener('pointermove', move, true)
     el.addEventListener('pointerup', upE, true)
