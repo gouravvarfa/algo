@@ -33,7 +33,7 @@ from app.strategy.top_bottom.models import Trade
 WAITING_EXITS: tuple = ()   # since 10 Nov 2026 no exit waits for a new System Point (the existing ones stay usable)
 ROLLED = "ROLLED_TO_NEXT_CONTRACT"
 REVERSING_EXITS = ("STOP_LOSS_REVERSAL", "GAP_EXIT_15M")                       # the strategy reverses at once after these
-PCT_STOP_EXITS = ("CAPPED_1_PERCENT_STOP_EXIT", "ENTRY_DAY_STOP_EXIT")          # a 1% stop: nothing more is entered that day
+PCT_STOP_EXITS = ("CAPPED_1_PERCENT_STOP_EXIT", "ENTRY_DAY_STOP_EXIT")          # a 1% stop: nothing more is entered that day (until 17 Dec 2026; from 18 Dec run_intraday ignores it: up to 2 entries a day)
 
 
 @dataclass(frozen=True)

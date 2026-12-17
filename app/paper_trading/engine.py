@@ -1036,7 +1036,7 @@ class PaperEngine:
             res = run_intraday(inst.symbol, [r[0] for r in rows], [r[4] for r in rows], mins, initial, entry_day_stop_pct=ENTRY_DAY_STOP_PCT, struct_cap_distance=struct_cap_for(inst.symbol),
                                breakeven_pct=breakeven_pct_for(inst.symbol), session=inst.sess, flat_from=_fresh_from(inst))
             older = [t for t in daily_trades if t.exit_reason != "END_OF_BACKTEST" and t.exit_date is not None and t.exit_date.date() < first_day]
-            note = f"Intraday rules live since {first_day} (real 1-minute candles: stop touch exits and reverses, breakeven and gap rules intraday, {ENTRY_DAY_STOP_PCT * 100:g}% stop on the entry day, and while the structural stop is {struct_cap_for(inst.symbol) * 100:g}%+ away); earlier history uses daily closes"
+            note = f"Intraday rules live since {first_day} (real 1-minute candles: stop touch exits and reverses, breakeven and gap rules intraday, {ENTRY_DAY_STOP_PCT * 100:g}% stop on the entry day; until 17 Dec 2026 also while the structural stop was {struct_cap_for(inst.symbol) * 100:g}%+ away, from 18 Dec the System Point stop and up to 2 entries a day); earlier history uses daily closes"
             out = older + res.trades
             self._live_good[inst.id] = (now, out, note)
             return out, note

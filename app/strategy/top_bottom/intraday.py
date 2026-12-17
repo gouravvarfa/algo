@@ -76,6 +76,11 @@ NEXT_DAY_REENTRY_FROM = dt.date(2026, 10, 27)   # from this day on, a position s
 STRUCT_CAP_DISTANCE = 0.02  # structural stop this far (or farther) from the entry price -> the 1% stop stays instead
 FIRST_15_START, FIRST_15_END = dt.time(9, 15), dt.time(9, 30)
 LATE_OPEN = dt.timedelta(minutes=60)   # a day whose first minute is this much after the session start opened late: its first 15-minute candle starts then
+# Owner, 17 Dec 2026 (SILVERMIC: the 1% capped stop closed the SELL at 09:00 and the 14:57 cross of the Top 153,661 was then refused):
+# "ajj toh stop loss system point par aajana chahiye", "agar system point cross hota hai toh wapis entry le", "din ki 2 entry hona chahiye bus".
+# From this day on: (1) no capped stop - from the day after entry the stop is the System Point, however far; (2) a 1% stop no longer blocks
+# the rest of the day - a System Point crossing enters again, up to MAX_TRADES_PER_DAY. Earlier days keep their recorded result.
+SP_STOP_FROM = dt.date(2026, 12, 18)
 MAX_TRADES_PER_DAY = 2      # decided with the user, 10 Nov 2026: at most two entries (reversals included) per trading day
 
 
@@ -133,6 +138,7 @@ def run_intraday(
     roll_in: str | None = None,
     breakeven_pct: float | None = None,       # None = the index rule (2%); stocks pass 3%
     next_day_reentry_from: dt.date | None = NEXT_DAY_REENTRY_FROM,
+    sp_stop_from: dt.date | None = SP_STOP_FROM,   # from this day: no capped stop, and a 1% stop does not end the day's entries (owner, 17 Dec 2026)
     session: Session = NSE,                   # NSE 09:15-15:30; MCX gold / silver start at 09:00
     flat_from: dt.datetime | None = None,     # the moment the instrument was added: a position held then is not taken over (see below)
     entries_from_day: dt.date | None = None,  # hold rule: from this day (the contract's cutoff) no NEW position here; the open one is still managed
@@ -219,7 +225,9 @@ def run_intraday(
         """The spent Top / Bottom after an exit to FLAT at `price` (SILVERMIC 26 Nov 2026: the breakeven exit at 151,750 was below the latest
         Bottom 153,737, and the SELL taken again at 09:01, and later at 10:51 on a re-cross of the same Bottom, should never have been)."""
         return (cur_top_ci if top is not None and price > top else st, cur_bot_ci if bot is not None and price < bot else sb)
-    pct_stop_days: set[dt.date] = {no_entry_day} if no_entry_day else set()   # days a 1% (entry-day) or capped stop closed a trade: no new entry for the rest of that day
+    def old_rules(d: dt.date) -> bool:
+        return sp_stop_from is None or d < sp_stop_from
+    pct_stop_days: set[dt.date] = {no_entry_day} if no_entry_day and old_rules(no_entry_day) else set()   # days a 1% (entry-day) or capped stop closed a trade: no new entry for the rest of that day
 
     def can_enter(ts) -> bool:
         # decided with the user (12 Nov 2026): the day the 1% stop is hit, nothing more is entered (SILVERMIC 11 Nov: the 1% stop at 20:03 was
@@ -331,7 +339,7 @@ def run_intraday(
                     open_t.new_sp_date, open_t.new_sp_price = sw.confirmed_date, sw.price
                     open_t.events.append((sw.confirmed_date, NEW_SP_EVENT))
                     break
-        cap_rule = open_t is not None and bool(struct_cap_distance) and open_t.entry_day_sl is not None and open_t.entry_date.date() < day
+        cap_rule = open_t is not None and bool(struct_cap_distance) and open_t.entry_day_sl is not None and open_t.entry_date.date() < day and old_rules(day)
         if cap_rule:
             # capped-stop rule: track the structural stop on its own, then pick the stop for today (structural, or entry +/- 1% if it is too far)
             t = open_t
@@ -363,8 +371,12 @@ def run_intraday(
                 t.stop_history.append((first.ts, eff))
         # an entry-day stop lives for ONE day: from the next day the structural stop (then the usual trailing) applies again
         if open_t is not None and not cap_rule and open_t.entry_day_sl is not None and open_t.entry_date.date() < day and open_t.active_stop == open_t.entry_day_sl:
-            open_t.active_stop = open_t.initial_sl
-            open_t.stop_history.append((first.ts, open_t.initial_sl))
+            back = open_t.struct_stop if open_t.struct_stop is not None else open_t.initial_sl   # a position capped before SP_STOP_FROM: its trailed structural stop
+            if open_t.capped:
+                open_t.events.append((first.ts, f"STOP BACK TO THE SYSTEM POINT {back:,.2f}: no capped 1% stop from {sp_stop_from:%d %b %Y}"))
+            open_t.capped = False
+            open_t.active_stop = back
+            open_t.stop_history.append((first.ts, back))
         # trail the stop with swings confirmed through the previous day
         if open_t is not None and not cap_rule:
             if open_t.direction == "BUY" and bot is not None and bot > open_t.active_stop:
@@ -553,7 +565,8 @@ def run_intraday(
                                         ambiguous=open_t.entry_date == c.ts or stopouts > 0)
                             if open_t.entry_date.date() == day:
                                 stopped_day, stopped_side, lift_day = day, open_t.direction, None
-                            pct_stop_days.add(day)
+                            if old_rules(day):
+                                pct_stop_days.add(day)
                             open_t = None
                             block_after = None      # the existing Top / Bottom stay usable (decided 10 Nov 2026)
                             spent_top_ci, spent_bot_ci = spend(fill, spent_top_ci, spent_bot_ci)   # ...except a spent one (26 Nov 2026)

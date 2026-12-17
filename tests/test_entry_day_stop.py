@@ -210,3 +210,36 @@ def test_a_capped_stop_is_never_widened_later_when_a_lower_bottom_comes_within_t
     assert t.struct_stop == 108.0 and t.active_stop == 108.9                                       # it was moved back DOWN to 108.0 before
     assert any("never moves back" in e[1] for e in t.events)
     _never_loosens(t)
+
+
+# ---- owner, 17 Dec 2026: no capped stop, and a 1% stop no longer ends the day's entries (2 entries a day) - from sp_stop_from on
+def run_new(closes, minute_list, start):
+    return run_intraday("BANKNIFTY", DAYS[:len(closes)], closes, minute_list, entry_day_stop_pct=0.01, struct_cap_distance=0.02, sp_stop_from=start)
+
+
+def test_new_rules_day_two_stop_is_the_system_point_however_far():
+    d1 = mins(7, [(9, 15, 105.0), (9, 16, 109.95, 111.0, 109.95, 110.5), (9, 17, 111.0)])        # 7 Mar: BUY at 110, structural 90 (18% away)
+    d2 = mins(8, [(9, 15, 110.5), (9, 16, 100.0), (9, 17, 95.0)])                                 # 8 Mar: far below the old 1% stop, above 90
+    old = run_cap(FAR + [111.0], d1 + d2).trades
+    assert old[0].exit_reason == "CAPPED_1_PERCENT_STOP_EXIT"                                    # old rules: capped stop 108.9 closes it
+    t = run_new(FAR + [111.0], d1 + d2, dt.date(2026, 3, 1)).trades[-1]
+    assert t.exit_reason == "END_OF_BACKTEST" and t.direction == "BUY" and t.active_stop == 90.0 and not t.capped
+
+
+def test_a_position_capped_before_the_switch_goes_back_to_its_system_point():
+    d1 = mins(7, [(9, 15, 105.0), (9, 16, 109.95, 111.0, 109.95, 110.5), (9, 17, 111.0)])
+    d2 = mins(8, [(9, 15, 110.5), (9, 16, 110.0), (9, 17, 109.5)])                                # 8 Mar: old rules, capped at 108.9
+    d3 = mins(9, [(9, 15, 109.5), (9, 16, 100.0), (9, 17, 99.0)])                                 # 9 Mar: new rules, stop back to 90
+    t = run_new(FAR + [111.0, 110.0], d1 + d2 + d3, dt.date(2026, 3, 9)).trades[-1]
+    assert t.exit_reason == "END_OF_BACKTEST" and t.active_stop == 90.0 and not t.capped
+    assert any("STOP BACK TO THE SYSTEM POINT 90.00" in e[1] for e in t.events)
+
+
+def test_after_a_one_percent_stop_the_system_point_enters_again_the_same_day_two_entries_max():
+    path = [(9, 15, 105.0), (9, 16, 109.95, 111.0, 109.95, 110.5), (9, 17, 108.0),                # BUY 110, 1% stop (108.9) at 09:17
+            (9, 18, 109.0), (9, 19, 109.5, 111.5, 109.5, 111.0), (9, 20, 108.5),                  # Top 110 crossed again -> 2nd BUY, 1% stop again
+            (9, 21, 109.0), (9, 22, 109.5, 112.0, 109.5, 111.5)]                                  # crossed a 3rd time: no 3rd entry today
+    old = run_cap(FAR, mins(7, path)).trades
+    assert len(old) == 1 and old[0].exit_reason == ENTRY_DAY_STOP_EXIT                           # old rules: the day ends at the 1% stop
+    new = run_new(FAR, mins(7, path), dt.date(2026, 3, 1)).trades
+    assert [(t.direction, t.entry_price, t.exit_reason) for t in new] == [("BUY", 110.0, ENTRY_DAY_STOP_EXIT), ("BUY", 110.0, ENTRY_DAY_STOP_EXIT)]
