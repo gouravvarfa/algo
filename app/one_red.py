@@ -1,12 +1,14 @@
 """One Red (owner, 17-18 Dec 2026): a NIFTY 3-minute system that BUYS the NIFTY ATM call. PAPER only.
 
 Rules (as the owner gave them)
-  * 3-minute candles of the NIFTY index from 09:15. Two or more GREEN candles (close > open) in a row, then ONE RED candle (close < open):
+  * 3-minute candles of the NIFTY index from 09:15. One or more GREEN candles (close > open) in a row (two until 18 Dec 2026), then ONE RED candle (close < open):
     that red candle is the setup. A doji (close == open) neither adds to the green run nor breaks it.
   * Entry: the moment NIFTY trades above the red candle's HIGH -> BUY the ATM call (the strike nearest NIFTY then) of the nearest weekly
     expiry (on the expiry day itself: the next one). If the next candle does not break the high, a later one still may. The setup is
     cancelled only when a SECOND red candle closes before the entry; a break of the red low does not cancel it.
-  * Exit, read on NIFTY: stop = the red candle's LOW; target = entry + 2 x (entry - stop) (1:2). The call is sold at its live price.
+  * Exit, read on NIFTY: stop = the red candle's LOW. Trailing by R (R = NIFTY entry - stop; owner, 18 Dec 2026: "1:1 ka target hai shuru me,
+    jaise hi 1:1 par aaye toh stop loss waha aajaye or fir 2 chal jaye or fir 3", "trail hoga"): when NIFTY reaches 1:1 the stop moves to
+    the 1:1 level, at 1:2 to 1:2, at 1:3 to 1:3 and so on; no fixed target. Out at the stop or at 15:15. The call is sold at its live price.
   * Size (owner: "1 crore capital hai ... 1 percent risk par kitne lots", "sab nahi use karna"): only risk% of the capital is put at risk
     (1% of Rs 1 crore = Rs 1 lakh). An ATM call moves about half as much as NIFTY, so the loss at the stop per lot is about
     DELTA x (entry - stop) x lot size; lots = floor(risk / that), and never more than the capital can pay for in premium.
@@ -37,8 +39,8 @@ DEFAULT_LOT = 65
 DEFAULT_CAPITAL = 10_000_000
 DEFAULT_RISK_PCT = 1.0
 DELTA = 0.5                            # an ATM call moves about half of NIFTY's move: the loss at the stop is estimated with it
-MIN_GREENS = 2
-RR = 2.0
+MIN_GREENS = 1                         # owner, 18 Dec 2026: "ek green ke bad bhi one red bane toh usme bhi entry lena hai" (was 2)
+RR = 1.0                               # the first target is 1:1; then the stop trails (see trail())
 SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0), dt.time(15, 15), dt.time(15, 30)
 POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
 
@@ -116,6 +118,21 @@ def candles(minutes: list[tuple], day: dt.date, tf: int) -> list[dict]:
         else:
             b[1], b[2], b[3] = max(b[1], m[2]), min(b[2], m[3]), m[4]
     return [{"time": calendar.timegm(s.timetuple()), "open": b[0], "high": b[1], "low": b[2], "close": b[3]} for s, b in sorted(out.items())]
+
+
+def trail(p: dict, price: float) -> list[int]:
+    """Moves the stop up the R ladder for every level NIFTY has reached: 1:1 -> stop at 1:1, 1:2 -> stop at 1:2, ...
+    Returns the levels reached now (for the log). p: nifty_entry, r_pts, level, stop, target."""
+    r = p.get("r_pts") or 0
+    if r <= 0:
+        return []
+    hit = []
+    while price >= p["nifty_entry"] + (p.get("level", 0) + 1) * r:
+        p["level"] = p.get("level", 0) + 1
+        p["stop"] = round(p["nifty_entry"] + p["level"] * r, 2)
+        hit.append(p["level"])
+    p["target"] = round(p["nifty_entry"] + (p.get("level", 0) + 1) * r, 2)
+    return hit
 
 
 def pick_expiry(expiries: list[dt.date], today: dt.date) -> dt.date | None:
@@ -243,7 +260,13 @@ class Runner:
             self.pin(p["token"])
             why = p.get("exit_due")
             if why is None and price is not None:
-                why = "STOP" if price <= p["stop"] else "TARGET" if price >= p["target"] else "15:15" if now.time() >= EXIT_AT else None
+                if p.get("r_pts") is None:                     # a trade opened before the trailing rule: its ladder starts now
+                    p["r_pts"], p["level"] = round(p["nifty_entry"] - p["stop"], 2), 0
+                for lv in trail(p, price):
+                    note(u, f"NIFTY {price:,.2f} reached 1:{lv}: stop moved to {p['stop']:,.2f}, next 1:{lv + 1} at {p['target']:,.2f}", now)
+                    changed = True
+                why = (("STOP" if not p.get("level") else f"TRAIL 1:{p['level']}") if price <= p["stop"]
+                       else "15:15" if now.time() >= EXIT_AT else None)
             if why is None and p["entered"][:10] != today:
                 why = "NEXT DAY"                           # never carried overnight (the app was down at 15:15)
             if why:
@@ -302,7 +325,7 @@ class Runner:
             return
         self.pin(call["token"])
         u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "nifty_entry": round(price, 2),
-                         "stop": setup["low"], "target": z["target"], "red": setup, "strike": call["strike"], "token": call["token"],
+                         "stop": setup["low"], "target": z["target"], "r_pts": z["risk_pts"], "level": 0, "red": setup, "strike": call["strike"], "token": call["token"],
                          "symbol": call["symbol"], "expiry": call["expiry"], "entry": call["ltp"], "lots": z["lots"], "lot_size": call["lot"],
                          "qty": z["qty"], "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"], "cash_capped": z["cash_capped"]}
         note(u, f"BUY {call['symbol']} {z['lots']} lots ({z['qty']}) @ {call['ltp']:,.2f} = Rs {z['premium_rs']:,.0f} premium; NIFTY {price:,.2f}, "
@@ -313,6 +336,7 @@ class Runner:
         p = u["position"]
         pts = round(fill - p["entry"], 2)
         tr = {**{k: p[k] for k in ("id", "entered", "symbol", "strike", "expiry", "entry", "nifty_entry", "stop", "target", "lots", "qty", "risk_rs", "premium_rs")},
+              "level": p.get("level", 0),
               "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "exit": round(fill, 2), "nifty_exit": nifty, "why": why, "pts": pts, "pnl": round(pts * p["qty"], 2)}
         u["trades"].insert(0, tr)
         del u["trades"][500:]

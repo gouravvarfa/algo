@@ -24,7 +24,7 @@ def test_three_min_bars_only_completed_and_aligned_to_0915():
 def test_sizing_one_percent_of_one_crore_with_the_atm_delta():
     z = R.sizing(10_000_000, 1.0, 26_050, 26_000, 65, 120.0)          # stop 50 pts -> 0.5 x 50 x 65 = Rs 1,625 a lot
     assert z["lots"] == 61 and z["qty"] == 61 * 65 and z["risk_rs"] == 99_125.0 and z["premium_rs"] == 61 * 65 * 120.0
-    assert z["target"] == 26_150 and not z["cash_capped"]
+    assert z["target"] == 26_100 and not z["cash_capped"]              # the first level, 1:1
 
 
 def test_sizing_never_more_than_the_capital_pays_for():
@@ -32,7 +32,7 @@ def test_sizing_never_more_than_the_capital_pays_for():
     assert z["lots"] == 51 and z["cash_capped"]
 
 
-def test_setup_needs_two_greens_then_a_red_and_a_second_red_cancels():
+def test_setup_after_greens_then_a_red_and_a_second_red_cancels():
     sig = {}
     assert R.on_bar(sig, bar(9, 15, 100, 105, 99, 104), True) is None
     assert R.on_bar(sig, bar(9, 18, 104, 108, 103, 107), True) is None
@@ -43,14 +43,18 @@ def test_setup_needs_two_greens_then_a_red_and_a_second_red_cancels():
     assert sig["setup"] is None
 
 
-def test_one_green_is_not_enough_and_a_doji_does_not_break_the_run():
+def test_one_green_is_enough_and_a_red_first_is_not():
+    sig = {}
+    assert R.on_bar(sig, bar(9, 15, 100, 101, 98, 99), True) is None        # a red with no green before it
+    R.on_bar(sig, bar(9, 18, 99, 103, 99, 102), True)                       # one green
+    assert R.on_bar(sig, bar(9, 21, 102, 103, 100, 101), True) == "setup"   # owner, 18 Dec 2026: one green is enough
+
+
+def test_a_doji_does_not_break_the_run():
     sig = {}
     R.on_bar(sig, bar(9, 15, 100, 105, 99, 104), True)
-    assert R.on_bar(sig, bar(9, 18, 104, 106, 103, 103), True) is None        # red after one green
-    R.on_bar(sig, bar(9, 21, 103, 105, 102, 104), True)
-    R.on_bar(sig, bar(9, 24, 104, 105, 103, 104), True)                       # doji
-    R.on_bar(sig, bar(9, 27, 104, 106, 103, 105), True)
-    assert R.on_bar(sig, bar(9, 30, 105, 106, 104, 104.5), True) == "setup"
+    R.on_bar(sig, bar(9, 18, 104, 105, 103, 104), True)                     # doji
+    assert R.on_bar(sig, bar(9, 21, 104, 105, 102, 103), True) == "setup"
 
 
 def test_pick_expiry_skips_the_expiring_one():
@@ -92,10 +96,22 @@ def test_full_trade_setup_entry_target():
     run(r, st, T(9, 25), 26101)                                             # breaks the red high 26100 -> BUY the ATM call
     p = u["position"]
     assert p["symbol"] == "NIFTY22DEC2626100CE" and p["entry"] == 120.0 and p["stop"] == 26050
-    assert p["lots"] == R.sizing(10_000_000, 1.0, 26101, 26050, 65, 120.0)["lots"] and p["target"] == 26101 + 2 * 51
+    assert p["lots"] == R.sizing(10_000_000, 1.0, 26101, 26050, 65, 120.0)["lots"] and p["target"] == 26101 + 51 and p["r_pts"] == 51
     r.prices["111"] = 170.0
-    run(r, st, T(9, 40), 26205)
-    assert u["position"] is None and u["trades"][0]["why"] == "TARGET" and u["trades"][0]["pnl"] == 50.0 * p["qty"]
+    run(r, st, T(9, 40), 26205)                                             # 1:1 (26152) and 1:2 (26203) reached -> stop 26203, next 26254
+    assert u["position"]["level"] == 2 and u["position"]["stop"] == 26203 and u["position"]["target"] == 26254
+    r.prices["111"] = 160.0
+    run(r, st, T(9, 45), 26220)                                             # above the stop: held
+    assert u["position"] is not None
+    run(r, st, T(9, 46), 26202)                                             # back through 26203: out, 1:2 locked
+    assert u["position"] is None and u["trades"][0]["why"] == "TRAIL 1:2" and u["trades"][0]["pnl"] == 40.0 * p["qty"]
+
+
+def test_trail_ladder():
+    p = {"nifty_entry": 100.0, "r_pts": 10.0, "level": 0, "stop": 90.0}
+    assert R.trail(p, 109.9) == [] and p["stop"] == 90.0 and p["target"] == 110.0
+    assert R.trail(p, 110.0) == [1] and p["stop"] == 110.0 and p["target"] == 120.0
+    assert R.trail(p, 135.0) == [2, 3] and p["stop"] == 130.0 and p["target"] == 140.0
 
 
 def test_stop_exit_waits_for_a_call_price_and_closes_at_1515():
