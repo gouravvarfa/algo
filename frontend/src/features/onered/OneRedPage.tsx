@@ -17,7 +17,7 @@ interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 interface Line { price: number; title: string; color: string }
 interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
-  lots?: number | null; qty?: number | null; source?: string; nifty?: { candles: Candle[]; lines: Line[] } }
+  lots?: number | null; qty?: number | null; source?: string; lines?: Line[]; nifty?: { candles: Candle[]; lines: Line[] } }
 
 /** One live candle chart with price lines (the lines are redrawn on every refresh; the view is fitted when `fitKey` changes). */
 function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number }) {
@@ -59,12 +59,12 @@ function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines:
 function Charts() {
   const q = useQuery({ queryKey: ['one-red-chart'], queryFn: () => get<ChartData>('/api/one-red/chart?tf=3'), refetchInterval: 2_000, retry: 1 })
   const d = q.data
-  const callLines: Line[] = d?.entry != null ? [{ price: d.entry, title: `BUY ${d.lots} lots (${d.qty})`, color: '#2563eb' }] : []
+  const callLines: Line[] = d?.lines ?? (d?.entry != null ? [{ price: d.entry, title: `BUY ${d.lots} lots (${d.qty})`, color: '#2563eb' }] : [])
   return (
     <>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>{d?.call ? `${d.held ? 'Open call' : 'ATM call'} · ${d.call.symbol}` : 'ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
+          <h3 style={{ margin: 0 }}>{d?.call ? `Option chart · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
             {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
           <span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span>
         </div>
@@ -73,7 +73,7 @@ function Charts() {
       </div>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>NIFTY · entry, stop-loss and next level</h3>
+          <h3 style={{ margin: 0 }}>Index chart · NIFTY · entry, stop-loss and next level</h3>
           <span className="sub">3 min · live</span>
         </div>
         <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey="nifty" height={320} />

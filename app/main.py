@@ -568,6 +568,7 @@ async def one_red_chart(request: Request, tf: int = 3):
                                else (lambda: one_red.angel_candles(getattr(engine, "angel", None), one_red.TOKEN, tf, today, exch="NSE")))
     out["nifty"] = {"candles": one_red.merge_live(hist or [], live_n, one_red_runner.ltp() if one_red_runner is not None else None),
                     "lines": one_red.nifty_lines(st, u, today)}
+    out["lines"] = one_red.call_lines(st, u, out.get("ltp"), today)
     return out
 
 

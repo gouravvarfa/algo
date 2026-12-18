@@ -232,3 +232,11 @@ def test_history_now_never_waits_and_fills_in_on_the_next_call():
 
     first, second = asyncio.run(go())
     assert first is None and second == [{"time": 1, "open": 1, "high": 1, "low": 1, "close": 1}]
+
+
+def test_call_lines_in_premium():
+    u = {"position": {"entry": 136.55, "nifty_entry": 25746.65, "stop": 25714.15, "target": 25795.4, "level": 0, "lots": 94, "qty": 6110}}
+    got = [(x["title"], x["price"]) for x in R.call_lines({}, u, 146.0, DAY)]
+    assert got == [("BUY 94 lots (6110)", 136.55), ("SL ~", 120.3), ("1:1.5 ~", 160.93)]
+    st = {"signal": {"day": DAY.isoformat(), "setup": {"high": 26100.0, "low": 26050.0}}}
+    assert [x["price"] for x in R.call_lines(st, {}, 150.0, DAY)] == [150.0, 125.0, 187.5]

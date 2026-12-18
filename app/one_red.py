@@ -593,6 +593,26 @@ def nifty_lines(st: dict, u: dict, today: dt.date) -> list[dict]:
     return []
 
 
+def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date) -> list[dict]:
+    """The same lines on the call's own chart, in premium (owner, 18 Dec 2026: "option chart me entry chahiye ... usme stop loss or target
+    ana chahiye"). The rules run on NIFTY, so the call's stop and level are estimates: premium = entry +/- DELTA x NIFTY points (marked ~)."""
+    p = u.get("position")
+    if p:
+        lv = p.get("level") or 0
+        at = lambda n: round(max(p["entry"] + DELTA * (n - p["nifty_entry"]), 0.05), 2)
+        return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
+                {"price": at(p["stop"]), "title": f"SL ~{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
+                {"price": at(p["target"]), "title": f"{rr_text(lv + 1)} ~", "color": "#0a8a58"}]
+    sig = st.get("signal") or {}
+    s = sig.get("setup") if sig.get("day") == today.isoformat() else None
+    if s and ltp:
+        r = DELTA * (s["high"] - s["low"])
+        return [{"price": round(ltp, 2), "title": "BUY ~", "color": "#2563eb"},
+                {"price": round(max(ltp - r, 0.05), 2), "title": "SL ~", "color": "#d02d3c"},
+                {"price": round(ltp + RR * r, 2), "title": f"{rr_text(1)} ~", "color": "#0a8a58"}]
+    return []
+
+
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
     sig = st.get("signal") or {}
     price = runner.ltp() if runner is not None else None
