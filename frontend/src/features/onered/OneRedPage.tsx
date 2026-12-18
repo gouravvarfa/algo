@@ -9,7 +9,7 @@ interface Plan { t: string; high: number; low: number; risk_pts: number; lots: n
 interface Pos { level?: number; entered: string; symbol: string; strike: number; expiry: string; entry: number; nifty_entry: number; stop: number; target: number
   lots: number; qty: number; risk_rs: number; premium_rs: number; ltp: number | null; nifty: number | null; open_pnl: number | null; exit_due?: string }
 interface Trade { id: string; entered: string; exited: string; symbol: string; entry: number; exit: number; nifty_entry: number; nifty_exit: number | null
-  lots: number; qty: number; why: string; pnl: number }
+  lots: number; qty: number; why: string; pnl: number; premium_rs: number; risk_rs: number; stop: number; level?: number }
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; nifty: number | null; greens: number; setup: Plan | null
   position: Pos | null; trades: Trade[]; booked: number; wins: number; count: number; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]
   rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number } }
@@ -170,24 +170,31 @@ export default function OneRedPage() {
       )}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Trades</h3>
-        {d.trades.length === 0 ? <p className="sub">No trade yet.</p> : (
-          <div style={{ overflowX: 'auto' }}>
-            <table className="table">
-              <thead><tr><th>Day</th><th>Call</th><th>In</th><th>Out</th><th>Lots</th><th>NIFTY in → out</th><th>Exit</th><th>P&amp;L</th></tr></thead>
-              <tbody>{d.trades.map((t) => (
-                <tr key={t.id}><td>{t.entered.slice(0, 16)}</td><td>{t.symbol}</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td><td>{t.lots}</td>
-                  <td>{num(t.nifty_entry)} → {num(t.nifty_exit)}</td><td>{t.why}</td><td style={{ color: tone(t.pnl) }}>{rs(t.pnl)}</td></tr>))}</tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      <div className="card">
         <h3 style={{ marginTop: 0 }}>Log</h3>
         {[...d.log.map((x) => ({ ...x, me: true })), ...d.signal_log.map((x) => ({ ...x, me: false }))]
           .sort((a, b) => (a.t < b.t ? 1 : -1)).slice(0, 80)
           .map((x, i) => <div key={i} className="sub" style={{ fontWeight: x.me ? 600 : 400 }}>{x.t.slice(5, 16)} · {x.msg}</div>)}
+      </div>
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <h3 style={{ margin: 0 }}>History (paper)</h3>
+          <span className="sub">{d.count} trades · {d.wins} wins · booked <b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></span>
+        </div>
+        {d.trades.length === 0 ? <p className="sub">No trade yet.</p> : (
+          <div style={{ overflowX: 'auto', marginTop: 8 }}>
+            <table className="table">
+              <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Call</th><th>Lots (qty)</th><th>Buy @</th><th>Sell @</th><th>Premium</th><th>Risk</th>
+                <th>NIFTY in → out</th><th>Stop at exit</th><th>Result</th><th>P&amp;L</th></tr></thead>
+              <tbody>{d.trades.map((t) => (
+                <tr key={t.id}>
+                  <td>{t.entered.slice(5, 10)}</td><td>{t.entered.slice(11, 19)}</td><td>{t.exited.slice(11, 19)}</td><td>{t.symbol}</td>
+                  <td>{t.lots} ({t.qty})</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td><td>{rs(t.premium_rs)}</td><td>{rs(t.risk_rs)}</td>
+                  <td>{num(t.nifty_entry)} → {num(t.nifty_exit)}</td><td>{num(t.stop)}</td>
+                  <td>{t.why === 'STOP' ? 'Stop-loss' : t.why.startsWith('TRAIL') ? `Trail ${t.why.slice(6)} locked` : t.why === '15:15' ? '15:15 exit' : t.why}</td>
+                  <td style={{ color: tone(t.pnl), fontWeight: 600 }}>{rs(t.pnl)}</td></tr>))}</tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   )
