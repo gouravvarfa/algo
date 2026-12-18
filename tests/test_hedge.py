@@ -161,3 +161,34 @@ def test_view_totals():
     asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 31), 16.0, 26000))
     v = hedge.view(u, r)
     assert v["position"]["open_pnl"] == pytest.approx(0, abs=1) and len(v["position"]["sides"]) == 2
+
+
+def _week(r, breaks):
+    """A week entered on 22 Dec with both sides; `breaks` line events during it; then the 29 Dec 09:30 roll with VIX 14."""
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 30, 5), 14.0, 26000))
+    for ev, spot in breaks:
+        r.market(spot)
+        asyncio.run(r.on_break(u, ev, spot, 25800, dt.datetime(2026, 12, 24, 11, 0)))
+    r.market(25900)
+    r._vix = lambda: 14.0
+    r.expiries = lambda: [dt.date(2026, 12, 22), dt.date(2026, 12, 29), dt.date(2027, 1, 5), dt.date(2027, 1, 12)]
+    day = dt.date(2026, 12, 29)
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 25900.0}
+    asyncio.run(r._user_step(u, dt.datetime(2026, 12, 29, 9, 30, 5), list(bars), bars, True))
+    return u
+
+
+def test_roll_after_a_support_break_enters_only_the_call_side():
+    # owner, 18 Dec 2026 (option b): support broken in the week -> only the call is open -> on Tuesday only the call side, no both-side entry
+    u = _week(FakeRunner(), [("support", 25750)])
+    assert u["cycles"][0]["breaks"] == 1
+    assert set(u["position"]["sides"]) == {"CE"} and u["position"]["expiry"] == "2027-01-12"
+    assert "carry" not in u and any("ONLY the call side" in x["msg"] for x in u["log"])
+
+
+def test_roll_after_a_quiet_week_enters_both_sides_again():
+    u = _week(FakeRunner(), [])
+    assert set(u["position"]["sides"]) == {"CE", "PE"}

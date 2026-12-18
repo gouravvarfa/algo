@@ -12,6 +12,9 @@ Rules (as the owner decided them; the weekly cycle as changed on 16 Dec 2026)
   * A 15-minute candle CLOSING below a line (support broken): the put side is closed; the call side is closed and a fresh Rs 15.5 call
     + Rs 4 hedge is sold (same expiry). Closing above a line (resistance broken): the call side is closed; the put side is closed and a
     fresh Rs 15.5 put + Rs 4 hedge is sold. Every further break does the same. There is no stop-loss: only the lines move the position.
+  * The weekly roll keeps the week's direction (owner, 18 Dec 2026: "jis side market hai uss side karna hai ... tuesday ko call hi sqaure off
+    karenge koi nayi non directional entry nhi banayenge", option b): a week that ended with both sides open enters both sides again; a week
+    in which a line was broken (only the rolled side open) enters ONLY that side in the new week.
   * Size: the most lots whose worst case on one side (hedge distance, at least 100 points, minus the credit, times the lot) stays within
     2% of the capital.
 
@@ -292,7 +295,7 @@ class Runner:
         return True
 
     # ---- events
-    async def enter(self, u: dict, now: dt.datetime, vix: float, spot_bar: float) -> None:
+    async def enter(self, u: dict, now: dt.datetime, vix: float, spot_bar: float, sides: tuple[str, ...] = ("CE", "PE")) -> None:
         exps = await asyncio.to_thread(self.expiries)
         pair = choose_expiries(exps, now.date(), vix)
         if pair is None:
@@ -303,10 +306,12 @@ class Runner:
         hrows = (await self.chain(hx))[2] if hx != ex else None
         ce = pick_legs([r for r in rows if r["opt"] == "CE"], spot, "CE", [r for r in hrows if r["opt"] == "CE"] if hrows is not None else None)
         pe = pick_legs([r for r in rows if r["opt"] == "PE"], spot, "PE", [r for r in hrows if r["opt"] == "PE"] if hrows is not None else None)
-        if not ce or not pe:
-            note(u, f"entry waits: the live chain has no Rs 15-16 / Rs 3-5 pair on the {'call' if not ce else 'put'} side yet", now)
+        need = {"CE": ce, "PE": pe}
+        miss = [o for o in sides if not need[o]]
+        if miss:
+            note(u, f"entry waits: the live chain has no Rs 15-16 / Rs 3-5 pair on the {'call' if miss[0] == 'CE' else 'put'} side yet", now)
             return
-        lots = lots_for(u.get("capital") or DEFAULT_CAPITAL, lot, [ce, pe])
+        lots = lots_for(u.get("capital") or DEFAULT_CAPITAL, lot, [need[o] for o in sides])
         u["position"] = {"id": uuid.uuid4().hex[:10], "expiry": ex.isoformat(), "hedge_expiry": hx.isoformat(), "close_on": hx.isoformat(),
                          "vix": round(vix, 2), "lots": lots, "lot_size": lot,
                          "opened": now.strftime("%Y-%m-%d %H:%M"), "spot": spot_bar, "sides": {}, "realized": 0.0, "credit": 0.0,
@@ -314,9 +319,10 @@ class Runner:
         note(u, f"ENTRY: VIX {vix:.2f} -> sell {ex.strftime('%d %b')}, hedge {hx.strftime('%d %b')} "
                 f"({'VIX below 15: sell the week after, hedge the current week' if vix < VIX_CUT else 'VIX 15 or more: both the current week'}); "
                 f"squared off on {hx.strftime('%a %d %b')} 09:30"
-                f", {lots} lot (2% of Rs {u.get('capital') or DEFAULT_CAPITAL:,.0f})", now)
-        await self.open_side(u, "CE", now, "entry")
-        await self.open_side(u, "PE", now, "entry")
+                f", {lots} lot (2% of Rs {u.get('capital') or DEFAULT_CAPITAL:,.0f})"
+                + ("" if len(sides) == 2 else f"; ONLY the {'call' if sides[0] == 'CE' else 'put'} side: last week ended one-sided after a line break"), now)
+        for o in sides:
+            await self.open_side(u, o, now, "entry")
 
     async def on_break(self, u: dict, event: str, close: float, line: float, now: dt.datetime) -> None:
         pos = u["position"]
@@ -411,6 +417,9 @@ class Runner:
             # the weekly square-off: 09:30 on the expiry morning of the hedge (or later, when the app was down then)
             if today > close_on or (today == close_on and (entry_bar in done or now.time() >= dt.time(9, 32))):
                 why = "weekly square-off 09:30" if today == close_on else f"weekly square-off (due {close_on}, app was down)"
+                if (u.get("carry") or {}).get("day") != today.isoformat():
+                    open_now = sorted(set(pos["sides"]) | set(pos.get("pending", [])))
+                    u["carry"] = {"day": today.isoformat(), "sides": open_now if pos.get("breaks") and open_now else ["CE", "PE"]}
                 if self.square_off(u, now, why):
                     pos = None
                 elif now.time() >= SESSION_CLOSE:
@@ -455,8 +464,11 @@ class Runner:
             if not u["log"] or "no India VIX" not in u["log"][0]["msg"]:
                 note(u, "entry waits: no India VIX price yet", now)
             return False
-        await self.enter(u, now, vix, bars.get(bar) or self.ltp(NIFTY_TOKEN) or 0.0)
+        carry = u.get("carry") or {}
+        sides = tuple(carry["sides"]) if carry.get("day") == today.isoformat() and carry.get("sides") else ("CE", "PE")
+        await self.enter(u, now, vix, bars.get(bar) or self.ltp(NIFTY_TOKEN) or 0.0, sides)
         if u.get("position"):
+            u.pop("carry", None)
             pos = u["position"]
             last = max((b for b in done), default=None)
             if last is not None:

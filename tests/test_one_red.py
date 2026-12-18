@@ -134,3 +134,48 @@ def test_view_shows_the_lots_the_moment_a_setup_forms():
     v = R.view(st, u, r, DAY)
     assert v["setup"]["lots"] == R.sizing(10_000_000, 1.0, 26100, 26050, 65, 120.0)["lots"] and v["setup"]["call"]["strike"] == 26100
     assert v["setup"]["budget"] == 100_000
+
+
+def test_chart_candles_include_the_forming_one_and_use_ist_seconds():
+    mins = [(T(9, 15), 100, 101, 99, 100.5), (T(9, 16), 100.5, 102, 100, 101.5), (T(9, 18), 101, 104, 100.5, 103)]
+    c3 = R.candles(mins, DAY, 3)
+    assert len(c3) == 2 and c3[0] == {"time": __import__("calendar").timegm(T(9, 15).timetuple()), "open": 100, "high": 102, "low": 99, "close": 101.5}
+    assert c3[1]["close"] == 103 and len(R.candles(mins, DAY, 1)) == 3
+
+
+def test_chart_follows_the_open_call_else_the_atm():
+    from types import SimpleNamespace
+    r = FakeRunner()
+    r.engine = SimpleNamespace(feed=SimpleNamespace(builder=SimpleNamespace(minutes=lambda tok: [(T(9, 15), 1, 2, 0.5, 1.5)] if tok == "111" else [])))
+    st = {"users": {}}
+    u = R.user_state(st, "u1")
+    assert R.chart(u, r, DAY, 3)["call"] is None
+    r.atm_now = dict(r.call)
+    out = R.chart(u, r, DAY, 3)
+    assert out["call"]["symbol"] == "NIFTY22DEC2626100CE" and len(out["candles"]) == 1 and not out["held"]
+
+
+def test_quick_call_takes_the_nearest_strike_from_the_live_ticks():
+    import time as _t
+    r = FakeRunner()
+    r.calls = {"day": DAY.isoformat(), "at": _t.monotonic(), "expiry": "2026-12-22", "lot": 65,
+               "strikes": {26100.0: {"token": "111", "symbol": "C26100"}, 26150.0: {"token": "112", "symbol": "C26150"}}}
+    r.prices["112"] = 95.5
+    c = r.quick_call(DAY, 26140)
+    assert c == {"strike": 26150.0, "token": "112", "symbol": "C26150", "expiry": "2026-12-22", "ltp": 95.5, "lot": 65}
+    assert r.quick_call(DAY, 26105) is None                    # 26100 has no live tick: the full chain read is used
+    r.calls["at"] -= 300
+    assert r.quick_call(DAY, 26140) is None                    # older than 2 minutes
+
+
+def test_sahi_ids_map_the_exchange_token_of_nifty_options():
+    text = ("id,isin,symbol,company_name,series,underlying_symbol,exchange,segment,token,instrument_type,option_type,expiry_date,strike_price,lot_size\n"
+            "2164828,,NIFTY05JAN27C20400,,,NIFTY,NSE,NFO,35036,OPTIDX,CE,05-01-2027,20400.00,65\n"
+            "2149257,,NIFTY23FEB27F,,,NIFTY,NSE,NFO,67118,FUTIDX,,23-02-2027,-0.01,65\n"
+            "3000001,,BANKNIFTY27JAN27C50000,,,BANKNIFTY,NSE,NFO,40001,OPTIDX,CE,27-01-2027,50000.00,30\n")
+    assert R.sahi_ids_from_csv(text) == {"35036": 2164828}
+
+
+def test_sahi_candles_none_without_a_sahi_engine():
+    from types import SimpleNamespace
+    assert asyncio.run(R.sahi_candles(SimpleNamespace(sahi=None), "35036", 3, DAY)) is None

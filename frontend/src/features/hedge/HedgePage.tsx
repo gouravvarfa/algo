@@ -45,7 +45,7 @@ export default function HedgePage() {
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
             <h2 style={{ margin: 0 }}>Weekly Hedge · NIFTY · PAPER</h2>
-            <div className="sub">Every expiry day (Tuesday) at 09:30: the whole position is squared off and the new week entered at once ·
+            <div className="sub">Every expiry day (Tuesday) at 09:30: the whole position is squared off and the new week entered at once (both sides after a quiet week; only the side still open after a line break) ·
               VIX below {d.rules.vix_cut}: sell next week's ₹15–16, hedge ₹3–5 in the current week · VIX {d.rules.vix_cut}+: both in the current week · both sides ·
               a 15-min close beyond your line: support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.risk * 100}% of capital</div>
           </div>

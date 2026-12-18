@@ -537,6 +537,28 @@ async def one_red_view(request: Request):
     return one_red.view(st, u, one_red_runner, now_ist().date())
 
 
+@app.get("/api/one-red/chart")
+async def one_red_chart(request: Request, tf: int = 3, source: str = "sahi"):
+    """One Red: the ATM call's chart (the person's open call, else today's ATM), 1- or 3-minute candles from the live ticks."""
+    from app import one_red
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _one_red_lock():
+        st = one_red.load_state()
+        u = one_red.user_state(st, me["id"])
+    tf = 1 if tf == 1 else 3
+    today = now_ist().date()
+    out = one_red.chart(u, one_red_runner, today, tf)
+    out["source"] = "ticks"
+    if source == "sahi" and out["call"]:
+        got = await one_red.sahi_candles(engine, out["call"]["token"], tf, today)
+        if got is not None:
+            out["candles"], out["source"] = got, "sahi"
+        else:
+            out["sahi_note"] = "Sahi did not answer (or is not connected): candles from the live ticks"
+    return out
+
+
 @app.post("/api/one-red/settings")
 async def one_red_settings(body: OneRedSettings, request: Request):
     from app import one_red

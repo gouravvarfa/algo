@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
+import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
 
 interface Call { symbol: string; strike: number; expiry: string; ltp: number }
@@ -12,6 +13,65 @@ interface Trade { id: string; entered: string; exited: string; symbol: string; e
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; nifty: number | null; greens: number; setup: Plan | null
   position: Pos | null; trades: Trade[]; booked: number; wins: number; count: number; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]
   rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number } }
+
+interface Candle { time: number; open: number; high: number; low: number; close: number }
+interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
+  source?: 'sahi' | 'ticks'; sahi_note?: string }
+
+/** The ATM call's candles (the open call while a trade is held), 1 or 3 minutes, from the live ticks; the buy price as a line. */
+function CallChart() {
+  const [tf, setTf] = useState<1 | 3>(3)
+  const [src, setSrc] = useState<'sahi' | 'ticks'>('sahi')
+  const q = useQuery({ queryKey: ['one-red-chart', tf, src], queryFn: () => get<ChartData>(`/api/one-red/chart?tf=${tf}&source=${src}`),
+    refetchInterval: src === 'sahi' ? 15_000 : 3_000, retry: 1 })
+  const host = useRef<HTMLDivElement>(null)
+  const chart = useRef<IChartApi | null>(null)
+  const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
+  const line = useRef<IPriceLine | null>(null)
+  const key = useRef('')
+  const d = q.data
+
+  useEffect(() => {
+    const el = host.current
+    if (!el) return
+    const css = getComputedStyle(document.documentElement)
+    const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f
+    const border = v('--border', '#dfe4ec'), muted = v('--text-muted', '#66748a'), up = v('--success', '#0a8a58'), down = v('--danger', '#d02d3c')
+    const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
+      crosshair: { mode: 0 }, grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 70 },
+      timeScale: { borderColor: border, timeVisible: true, secondsVisible: false, rightOffset: 4 } })
+    series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
+    chart.current = c
+    key.current = ''
+    return () => { c.remove(); chart.current = null; series.current = null; line.current = null }
+  }, [tf])
+
+  useEffect(() => {
+    const s = series.current
+    if (!s || !d) return
+    s.setData(d.candles.map((x) => ({ ...x, time: x.time as UTCTimestamp })))
+    const k = `${d.call?.symbol}|${tf}|${src}`
+    if (k !== key.current) { key.current = k; chart.current?.timeScale().fitContent() }
+    if (line.current) { s.removePriceLine(line.current); line.current = null }
+    if (d.entry != null) line.current = s.createPriceLine({ price: d.entry, color: '#2563eb', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'bought' })
+  }, [d, tf, src])
+
+  return (
+    <div className="card">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <h3 style={{ margin: 0 }}>{d?.call ? `${d.held ? 'Open call' : 'ATM call'} · ${d.call.symbol}` : 'ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}</h3>
+        <div className="row" style={{ gap: 6 }}>
+          {([1, 3] as const).map((x) => <button key={x} className={tf === x ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x} min</button>)}
+          {(['sahi', 'ticks'] as const).map((x) => <button key={x} className={src === x ? 'btn primary' : 'btn'} onClick={() => setSrc(x)}>{x === 'sahi' ? 'Sahi API' : 'Live ticks'}</button>)}
+        </div>
+      </div>
+      {d && !d.call && <p className="sub">The ATM call appears once NIFTY's option chain is live (market hours).</p>}
+      <div ref={host} style={{ height: 320, marginTop: 8 }} />
+      <div className="sub">{d?.source === 'sahi' ? 'Candles from Sahi\'s market-data API (the whole day, refreshed every 15 s).'
+        : 'Candles from the live ticks since the call was subscribed (after an app restart, from the restart).'}{d?.sahi_note ? ` ${d.sahi_note}.` : ''}</div>
+    </div>
+  )
+}
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
@@ -79,6 +139,8 @@ export default function OneRedPage() {
           </div>
         )}
       </div>
+
+      <CallChart />
 
       {p && (
         <div className="card">

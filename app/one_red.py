@@ -40,7 +40,7 @@ DELTA = 0.5                            # an ATM call moves about half of NIFTY's
 MIN_GREENS = 2
 RR = 2.0
 SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0), dt.time(15, 15), dt.time(15, 30)
-POLL_SECONDS = 2.0
+POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
 
 
 # ------------------------------------------------------------------------------------------------------------------ pure rules (tested)
@@ -100,6 +100,24 @@ def on_bar(sig: dict, bar: dict, flat: bool) -> str | None:
     return None
 
 
+def candles(minutes: list[tuple], day: dt.date, tf: int) -> list[dict]:
+    """1- or 3-minute candles of `day` for the chart, the forming one included; time = IST wall clock encoded as UTC seconds (as every chart here)."""
+    import calendar
+    out: dict[dt.datetime, list] = {}
+    for m in minutes:
+        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
+        if t.date() != day or not (SESSION_OPEN <= t.time() < SESSION_CLOSE):
+            continue
+        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // tf
+        start = dt.datetime.combine(day, SESSION_OPEN) + dt.timedelta(minutes=tf * k)
+        b = out.get(start)
+        if b is None:
+            out[start] = [m[1], m[2], m[3], m[4]]
+        else:
+            b[1], b[2], b[3] = max(b[1], m[2]), min(b[2], m[3]), m[4]
+    return [{"time": calendar.timegm(s.timetuple()), "open": b[0], "high": b[1], "low": b[2], "close": b[3]} for s, b in sorted(out.items())]
+
+
 def pick_expiry(expiries: list[dt.date], today: dt.date) -> dt.date | None:
     """The nearest weekly expiry; on the expiry day itself the next one."""
     fut = sorted(e for e in expiries if e > today)
@@ -153,7 +171,8 @@ class Runner:
         self.engine = engine            # the Angel One PaperEngine: its TickFeed gives NIFTY ticks / 1-minute bars and the calls' prices
         self.lock = asyncio.Lock()
         self.lot_size = DEFAULT_LOT
-        self.atm_now: dict | None = None    # the ATM call last read (for the page's premium estimate)
+        self.atm_now: dict | None = None    # the ATM call last read (for the page's premium estimate and chart)
+        self._atm_at = 0.0
 
     @property
     def feed(self):
@@ -186,9 +205,26 @@ class Runner:
         ce = (row or {}).get("CE") or {}
         if not ce.get("ltp") or ce.get("src") != "live":
             return None
+        self.calls = {"day": today.isoformat(), "at": time.monotonic(), "expiry": ex.isoformat(), "lot": lot,
+                      "strikes": {x["strike"]: {"token": str(x["CE"]["token"]), "symbol": next((c.symbol for c in info.contracts if str(c.token) == str(x["CE"]["token"])), str(x["CE"]["token"]))}
+                                  for x in r["rows"] if (x.get("CE") or {}).get("token") and abs(x["strike"] - r["atm"]) <= 500}}
         sym = next((c.symbol for c in info.contracts if str(c.token) == str(ce["token"])), str(ce["token"]))
         self.atm_now = {"strike": r["atm"], "token": str(ce["token"]), "symbol": sym, "expiry": ex.isoformat(), "ltp": float(ce["ltp"]), "lot": lot}
         return self.atm_now
+
+    def quick_call(self, today: dt.date, price: float) -> dict | None:
+        """At the break: the call of the strike nearest NIFTY from the chain read in the last 2 minutes, priced from its live tick
+        (no network call, so the entry is not delayed). None -> the full chain read is used instead."""
+        c = getattr(self, "calls", None)
+        if not c or c["day"] != today.isoformat() or time.monotonic() - c["at"] > 120 or not c["strikes"]:
+            return None
+        k = min(c["strikes"], key=lambda s: abs(s - price))
+        if abs(k - price) > 50:
+            return None
+        ltp = self.ltp(c["strikes"][k]["token"])
+        if not ltp:
+            return None
+        return {"strike": k, "token": c["strikes"][k]["token"], "symbol": c["strikes"][k]["symbol"], "expiry": c["expiry"], "ltp": float(ltp), "lot": c["lot"]}
 
     async def step(self, st: dict, now: dt.datetime, price: float | None, bars: list[dict]) -> bool:
         """One poll: exits, an entry at the live price, then any newly completed 3-minute candles. Returns True when the state changed."""
@@ -227,7 +263,7 @@ class Runner:
                 changed = True
             elif price > setup["high"]:
                 want = [u for u in users if u.get("enabled") and not u.get("position")]
-                call = await self.atm_call(now.date()) if want else None
+                call = (self.quick_call(now.date(), price) or await self.atm_call(now.date())) if want else None
                 if want and call is None:
                     signal_note(sig, f"NIFTY {price:,.2f} broke the red high {setup['high']:,.2f}: waiting for a live ATM call price", now)
                     return True                            # the setup stays: tried again at the next poll
@@ -289,6 +325,12 @@ class Runner:
             return
         self.feed.subscribe("NSE", TOKEN)
         bars = three_min_bars(self.feed.builder.minutes(TOKEN), now.date(), now)
+        if time.monotonic() - self._atm_at > 30:              # keep the ATM call (and the strikes near it) subscribed all day: its chart is built from ticks
+            self._atm_at = time.monotonic()
+            try:
+                await self.atm_call(now.date())
+            except Exception as exc:
+                log.debug("one red: ATM refresh failed: %s", exc)
         st = load_state()
         if await self.step(st, now, self.ltp(), bars):
             save_state(st)
@@ -305,7 +347,84 @@ class Runner:
             await asyncio.sleep(POLL_SECONDS)
 
 
+# ------------------------------------------------------------------------------------------------------------------ Sahi candles for the chart
+_SAHI_IDS: dict = {"day": None, "ids": {}}
+_SAHI_CACHE: dict[tuple, tuple[float, list]] = {}
+_SAHI_LOCK = asyncio.Lock()
+SAHI_REFRESH_SECONDS = 15
+
+
+def sahi_ids_from_csv(text: str) -> dict[str, int]:
+    """NIFTY index options in Sahi's instrument file: exchange token (the same number Angel One uses) -> Sahi instrument id."""
+    import csv
+    import io
+    out = {}
+    for r in csv.DictReader(io.StringIO(text)):
+        if (r.get("instrument_type") or "").strip().upper() == "OPTIDX" and (r.get("underlying_symbol") or "").strip().upper() == SYMBOL:
+            try:
+                out[str(int(r["token"]))] = int(r["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+async def sahi_candles(group, token: str, tf: int, today: dt.date) -> list[dict] | None:
+    """The call's candles straight from Sahi's market-data API (owner, 18 Dec 2026: "chart sahi application wali api se bhi dekhna"), asked at
+    most every SAHI_REFRESH_SECONDS per call and size. None when Sahi is not connected or does not answer (the page then uses the live ticks)."""
+    sahi = getattr(group, "sahi", None) if group is not None else None
+    if sahi is None:
+        return None
+    from app.providers import sahi_scrip_master
+    async with _SAHI_LOCK:
+        if _SAHI_IDS["day"] != today.isoformat():
+            try:
+                _SAHI_IDS["ids"] = await asyncio.to_thread(sahi_ids_from_csv, await sahi_scrip_master._download())
+                _SAHI_IDS["day"] = today.isoformat()
+            except Exception as exc:
+                log.warning("one red: Sahi instrument file unavailable: %s", str(exc)[:80])
+                return None
+        sid = _SAHI_IDS["ids"].get(str(token))
+        if sid is None:
+            return None
+        key = (sid, tf)
+        hit = _SAHI_CACHE.get(key)
+        if hit and time.monotonic() - hit[0] < SAHI_REFRESH_SECONDS:
+            return hit[1]
+        try:
+            df = await sahi.provider.get_intraday_ohlc("NFO", f"S{sid}", "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
+        except Exception as exc:
+            log.warning("one red: Sahi candles for %s refused: %s", token, str(exc)[:80])
+            return hit[1] if hit else None
+        rows = [(t.to_pydatetime(), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
+        out = candles(rows, today, tf)
+        _SAHI_CACHE[key] = (time.monotonic(), out)
+        if len(_SAHI_CACHE) > 50:
+            _SAHI_CACHE.pop(next(iter(_SAHI_CACHE)))
+        return out
+
+
 # ------------------------------------------------------------------------------------------------------------------ view
+def chart_call(u: dict, runner: Runner | None) -> dict | None:
+    p = u.get("position")
+    if p:
+        return {k: p[k] for k in ("symbol", "strike", "expiry", "token")}
+    if runner is not None and runner.atm_now:
+        return {k: runner.atm_now[k] for k in ("symbol", "strike", "expiry", "token")}
+    return None
+
+
+def chart(u: dict, runner: Runner | None, today: dt.date, tf: int) -> dict:
+    """The call to chart: the person's open call, else today's ATM call. Candles come from the live ticks since the call was subscribed
+    (the ATM is kept subscribed all day; after an app restart the chart starts again from the restart)."""
+    p = u.get("position")
+    c = ({k: p[k] for k in ("symbol", "strike", "expiry", "token")} if p else
+         ({k: runner.atm_now[k] for k in ("symbol", "strike", "expiry", "token")} if runner is not None and runner.atm_now else None))
+    if c is None or runner is None:
+        return {"call": None, "candles": [], "entry": None}
+    data = candles(runner.feed.builder.minutes(c["token"]), today, tf)
+    return {"call": c, "candles": data, "entry": p["entry"] if p else None, "ltp": runner.ltp(c["token"]), "held": bool(p)}
+
+
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
     sig = st.get("signal") or {}
     price = runner.ltp() if runner is not None else None
