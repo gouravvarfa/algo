@@ -19,6 +19,16 @@ interface Line { price: number; title: string; color: string }
 interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
   lots?: number | null; qty?: number | null; source?: string; lines?: Line[]; nifty?: { candles: Candle[]; lines: Line[] } }
 
+/** Time left in the forming 3-minute candle (candles start at 09:15 IST, which is on the 3-minute grid of the day), counting down every second. */
+function Countdown() {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => { const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id) }, [])
+  const left = 180 - (Math.floor(now / 1000 + 19_800) % 180)          // IST = UTC + 5:30
+  const mm = Math.floor(left / 60), ss = String(left % 60).padStart(2, '0')
+  return <span title="time left in this 3-minute candle" style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 700, fontSize: 14, padding: '2px 8px', borderRadius: 6,
+    background: left <= 10 ? 'var(--danger)' : 'var(--surface-2, #eef1f6)', color: left <= 10 ? '#fff' : 'inherit' }}>⏱ {mm}:{ss}</span>
+}
+
 /** A big coloured label, so the option chart and the index chart are told apart at a glance. */
 function Tag({ text, bg }: { text: string; bg: string }) {
   return <span style={{ background: bg, color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13, fontWeight: 700, letterSpacing: 0.5 }}>{text}</span>
@@ -80,7 +90,7 @@ function Charts() {
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <h3 style={{ margin: 0 }}><Tag text="OPTION · CALL PREMIUM" bg="#7c3aed" />{d?.call ? `Trade chart (entry, SL, levels) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
             {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
-          <span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span>
+          <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown /><span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span></span>
         </div>
         {d && !d.call && <p className="sub">The ATM call appears once NIFTY's option chain is live (market hours).</p>}
         <Candles candles={d?.candles ?? []} lines={callLines} fitKey={d?.call?.symbol ?? ''} height={320} />
@@ -88,7 +98,7 @@ function Charts() {
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <h3 style={{ margin: 0 }}><Tag text="INDEX · NIFTY" bg="#0f766e" />NIFTY 50 spot (only to look at: no entry from this chart)</h3>
-          <span className="sub">3 min · live</span>
+          <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown /><span className="sub">3 min · live</span></span>
         </div>
         <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey="nifty" height={320} />
       </div>
