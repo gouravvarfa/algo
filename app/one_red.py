@@ -9,6 +9,7 @@ Rules (as the owner gave them)
   * Exit, read on NIFTY: stop = the red candle's LOW. Trailing by R (R = NIFTY entry - stop; owner, 18 Dec 2026: "1:1 ka target hai shuru me,
     jaise hi 1:1 par aaye toh stop loss waha aajaye or fir 2 chal jaye or fir 3", "trail hoga"): when NIFTY reaches 1:1 the stop moves to
     the 1:1 level, at 1:2 to 1:2, at 1:3 to 1:3 and so on; no fixed target. Out at the stop or at 15:15. The call is sold at its live price.
+    Changed the same day: the first level is 1:1.5, then 1:2, 1:3, 1:4 ... (see level_mult()).
   * Size (owner: "1 crore capital hai ... 1 percent risk par kitne lots", "sab nahi use karna"): only risk% of the capital is put at risk
     (1% of Rs 1 crore = Rs 1 lakh). An ATM call moves about half as much as NIFTY, so the loss at the stop per lot is about
     DELTA x (entry - stop) x lot size; lots = floor(risk / that), and never more than the capital can pay for in premium.
@@ -40,7 +41,8 @@ DEFAULT_CAPITAL = 10_000_000
 DEFAULT_RISK_PCT = 1.0
 DELTA = 0.5                            # an ATM call moves about half of NIFTY's move: the loss at the stop is estimated with it
 MIN_GREENS = 1                         # owner, 18 Dec 2026: "ek green ke bad bhi one red bane toh usme bhi entry lena hai" (was 2)
-RR = 1.0                               # the first target is 1:1; then the stop trails (see trail())
+FIRST_LEVEL = 1.5                      # owner, 18 Dec 2026: "first 1.5 par hoga fir 2 par fir 3 fir age badhta jayega" (was 1:1)
+RR = FIRST_LEVEL                       # the first level (shown on a setup); then the stop trails (see trail())
 SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0), dt.time(15, 15), dt.time(15, 30)
 POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
 
@@ -120,18 +122,30 @@ def candles(minutes: list[tuple], day: dt.date, tf: int) -> list[dict]:
     return [{"time": calendar.timegm(s.timetuple()), "open": b[0], "high": b[1], "low": b[2], "close": b[3]} for s, b in sorted(out.items())]
 
 
+def level_mult(n: int) -> float:
+    """The R multiple of ladder step n: 1 -> 1.5, 2 -> 2, 3 -> 3, ... (0 -> 0, the entry)."""
+    return 0.0 if n <= 0 else FIRST_LEVEL if n == 1 else float(n)
+
+
+def rr_text(n: int) -> str:
+    m = level_mult(n)
+    return f"1:{m:g}"
+
+
 def trail(p: dict, price: float) -> list[int]:
-    """Moves the stop up the R ladder for every level NIFTY has reached: 1:1 -> stop at 1:1, 1:2 -> stop at 1:2, ...
-    Returns the levels reached now (for the log). p: nifty_entry, r_pts, level, stop, target."""
+    """Moves the stop up the R ladder for every level NIFTY has reached: 1:1.5 -> stop at 1:1.5, 1:2 -> stop at 1:2, 1:3 -> 1:3, ...
+    Returns the ladder steps reached now (for the log). p: nifty_entry, r_pts, level (step), stop, target (the next level); also lock / next texts."""
     r = p.get("r_pts") or 0
     if r <= 0:
         return []
     hit = []
-    while price >= p["nifty_entry"] + (p.get("level", 0) + 1) * r:
+    while price >= p["nifty_entry"] + level_mult(p.get("level", 0) + 1) * r:
         p["level"] = p.get("level", 0) + 1
-        p["stop"] = round(p["nifty_entry"] + p["level"] * r, 2)
+        p["stop"] = round(p["nifty_entry"] + level_mult(p["level"]) * r, 2)
         hit.append(p["level"])
-    p["target"] = round(p["nifty_entry"] + (p.get("level", 0) + 1) * r, 2)
+    lv = p.get("level", 0)
+    p["target"] = round(p["nifty_entry"] + level_mult(lv + 1) * r, 2)
+    p["lock"], p["next"] = (rr_text(lv) if lv else None), rr_text(lv + 1)
     return hit
 
 
@@ -269,10 +283,10 @@ class Runner:
                 hit = trail(p, price)
                 if hit:
                     lv = hit[-1]
-                    note(u, f"NIFTY {price:,.2f} reached 1:{lv}" + (f" (1:{hit[0]}..1:{lv} at once)" if len(hit) > 1 else "")
-                         + f": stop locked at {p['stop']:,.2f}, next 1:{lv + 1} at {p['target']:,.2f}", now)
+                    note(u, f"NIFTY {price:,.2f} reached {rr_text(lv)}" + (f" ({rr_text(hit[0])}..{rr_text(lv)} at once)" if len(hit) > 1 else "")
+                         + f": stop locked at {p['stop']:,.2f}, next {rr_text(lv + 1)} at {p['target']:,.2f}", now)
                     changed = True
-                why = (("STOP" if not p.get("level") else f"TRAIL 1:{p['level']}") if price <= p["stop"]
+                why = (("STOP" if not p.get("level") else f"TRAIL {rr_text(p['level'])}") if price <= p["stop"]
                        else "15:15" if now.time() >= EXIT_AT else None)
             if why is None and p["entered"][:10] != today:
                 why = "NEXT DAY"                           # never carried overnight (the app was down at 15:15)
@@ -332,7 +346,7 @@ class Runner:
             return
         self.pin(call["token"])
         u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "nifty_entry": round(price, 2),
-                         "stop": setup["low"], "target": z["target"], "r_pts": z["risk_pts"], "level": 0, "red": setup, "strike": call["strike"], "token": call["token"],
+                         "stop": setup["low"], "target": z["target"], "r_pts": z["risk_pts"], "level": 0, "lock": None, "next": rr_text(1), "red": setup, "strike": call["strike"], "token": call["token"],
                          "symbol": call["symbol"], "expiry": call["expiry"], "entry": call["ltp"], "lots": z["lots"], "lot_size": call["lot"],
                          "qty": z["qty"], "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"], "cash_capped": z["cash_capped"]}
         note(u, f"BUY {call['symbol']} {z['lots']} lots ({z['qty']}) @ {call['ltp']:,.2f} = Rs {z['premium_rs']:,.0f} premium; NIFTY {price:,.2f}, "
@@ -568,14 +582,14 @@ def nifty_lines(st: dict, u: dict, today: dt.date) -> list[dict]:
     if p:
         lv = p.get("level") or 0
         return [{"price": p["nifty_entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
-                {"price": p["stop"], "title": f"SL{' 1:' + str(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
-                {"price": p["target"], "title": f"1:{lv + 1}", "color": "#0a8a58"}]
+                {"price": p["stop"], "title": f"SL{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
+                {"price": p["target"], "title": rr_text(lv + 1), "color": "#0a8a58"}]
     sig = st.get("signal") or {}
     s = sig.get("setup") if sig.get("day") == today.isoformat() else None
     if s:
         r = s["high"] - s["low"]
         return [{"price": s["high"], "title": "BUY above", "color": "#2563eb"}, {"price": s["low"], "title": "SL", "color": "#d02d3c"},
-                {"price": round(s["high"] + RR * r, 2), "title": "1:1", "color": "#0a8a58"}]
+                {"price": round(s["high"] + RR * r, 2), "title": rr_text(1), "color": "#0a8a58"}]
     return []
 
 

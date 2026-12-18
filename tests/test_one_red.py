@@ -24,7 +24,7 @@ def test_three_min_bars_only_completed_and_aligned_to_0915():
 def test_sizing_one_percent_of_one_crore_with_the_atm_delta():
     z = R.sizing(10_000_000, 1.0, 26_050, 26_000, 65, 120.0)          # stop 50 pts -> 0.5 x 50 x 65 = Rs 1,625 a lot
     assert z["lots"] == 61 and z["qty"] == 61 * 65 and z["risk_rs"] == 99_125.0 and z["premium_rs"] == 61 * 65 * 120.0
-    assert z["target"] == 26_100 and not z["cash_capped"]              # the first level, 1:1
+    assert z["target"] == 26_125 and not z["cash_capped"]              # the first level, 1:1.5
 
 
 def test_sizing_never_more_than_the_capital_pays_for():
@@ -96,10 +96,11 @@ def test_full_trade_setup_entry_target():
     run(r, st, T(9, 25), 26101)                                             # breaks the red high 26100 -> BUY the ATM call
     p = u["position"]
     assert p["symbol"] == "NIFTY22DEC2626100CE" and p["entry"] == 120.0 and p["stop"] == 26050
-    assert p["lots"] == R.sizing(10_000_000, 1.0, 26101, 26050, 65, 120.0)["lots"] and p["target"] == 26101 + 51 and p["r_pts"] == 51
+    assert p["lots"] == R.sizing(10_000_000, 1.0, 26101, 26050, 65, 120.0)["lots"] and p["target"] == 26101 + 76.5 and p["r_pts"] == 51
     r.prices["111"] = 170.0
-    run(r, st, T(9, 40), 26205)                                             # 1:1 (26152) and 1:2 (26203) reached -> stop 26203, next 26254
+    run(r, st, T(9, 40), 26205)                                             # 1:1.5 (26177.5) and 1:2 (26203) reached -> stop 26203, next 1:3 26254
     assert u["position"]["level"] == 2 and u["position"]["stop"] == 26203 and u["position"]["target"] == 26254
+    assert (u["position"]["lock"], u["position"]["next"]) == ("1:2", "1:3")
     r.prices["111"] = 160.0
     run(r, st, T(9, 45), 26220)                                             # above the stop: held
     assert u["position"] is not None
@@ -107,11 +108,11 @@ def test_full_trade_setup_entry_target():
     assert u["position"] is None and u["trades"][0]["why"] == "TRAIL 1:2" and u["trades"][0]["pnl"] == 40.0 * p["qty"]
 
 
-def test_trail_ladder():
+def test_trail_ladder_starts_at_one_and_a_half_r():
     p = {"nifty_entry": 100.0, "r_pts": 10.0, "level": 0, "stop": 90.0}
-    assert R.trail(p, 109.9) == [] and p["stop"] == 90.0 and p["target"] == 110.0
-    assert R.trail(p, 110.0) == [1] and p["stop"] == 110.0 and p["target"] == 120.0
-    assert R.trail(p, 135.0) == [2, 3] and p["stop"] == 130.0 and p["target"] == 140.0
+    assert R.trail(p, 114.9) == [] and p["stop"] == 90.0 and p["target"] == 115.0 and p["next"] == "1:1.5"
+    assert R.trail(p, 115.0) == [1] and p["stop"] == 115.0 and p["target"] == 120.0 and p["lock"] == "1:1.5"
+    assert R.trail(p, 135.0) == [2, 3] and p["stop"] == 130.0 and p["target"] == 140.0 and (p["lock"], p["next"]) == ("1:3", "1:4")
 
 
 def test_stop_exit_waits_for_a_call_price_and_closes_at_1515():
@@ -210,9 +211,9 @@ def test_merge_live_keeps_the_day_and_moves_the_last_candle_with_the_ltp():
 def test_nifty_lines_for_a_setup_and_for_a_trade():
     st = {"users": {}, "signal": {"day": DAY.isoformat(), "setup": {"t": "2026-12-21 10:00", "high": 26100, "low": 26050}}}
     u = R.user_state(st, "u1")
-    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY above", 26100), ("SL", 26050), ("1:1", 26150)]
+    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY above", 26100), ("SL", 26050), ("1:1.5", 26175)]
     u["position"] = {"nifty_entry": 26101, "stop": 26152, "target": 26203, "level": 1, "lots": 61, "qty": 3965}
-    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY 61 lots (3965)", 26101), ("SL 1:1 locked", 26152), ("1:2", 26203)]
+    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY 61 lots (3965)", 26101), ("SL 1:1.5 locked", 26152), ("1:2", 26203)]
 
 
 def test_history_now_never_waits_and_fills_in_on_the_next_call():
