@@ -50,6 +50,7 @@ MIN_GREENS = 1                         # owner, 18 Dec 2026: "ek green ke bad bh
 FIRST_LEVEL = 1.5                      # owner, 18 Dec 2026: "first 1.5 par hoga fir 2 par fir 3 fir age badhta jayega" (was 1:1)
 RR = FIRST_LEVEL                       # the first level (shown on a setup); then the stop trails (see trail())
 SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0), dt.time(15, 15), dt.time(15, 30)
+SWITCH_POINTS = 40                     # the watched call moves to the new ATM only once NIFTY is this far from its strike (strikes are 50 apart)
 POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
 
 
@@ -286,8 +287,9 @@ class Runner:
         today = now.date().isoformat()
         if sig.get("day") != today:
             sig.update({"day": today, "greens": 0, "setup": None, "last_bar": None, "watch": None})
-        w, a = sig.get("watch"), self.atm_now
-        if a and a.get("token") and (w is None or (w["token"] != a["token"] and not sig.get("setup"))):
+        w, a, nifty = sig.get("watch"), self.atm_now, self.ltp()
+        far = w is not None and nifty is not None and abs(nifty - w["strike"]) >= SWITCH_POINTS   # no flip-flop at the half-way point
+        if a and a.get("token") and (w is None or (w["token"] != a["token"] and far and not sig.get("setup"))):
             sig["watch"] = w = {k: a[k] for k in ("strike", "token", "symbol", "expiry", "lot")}
             sig.update({"greens": 0, "last_bar": None, "replay": True})
             signal_note(sig, f"watching {w['symbol']} (the ATM call now): its 3-minute premium candles make the setups", now)

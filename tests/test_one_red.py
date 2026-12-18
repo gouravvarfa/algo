@@ -134,7 +134,11 @@ def test_the_watched_call_moves_to_the_new_atm_only_without_a_setup():
     r.watch(st, T(9, 25))
     assert st["signal"]["watch"]["token"] == "111"                          # a setup waits: the call stays
     st["signal"]["setup"] = None
+    r.prices[R.TOKEN] = 26130                                               # nearer 26150, but only 30 from 26100: no flip-flop
     r.watch(st, T(9, 26))
+    assert st["signal"]["watch"]["token"] == "111"
+    r.prices[R.TOKEN] = 26140
+    r.watch(st, T(9, 27))
     assert st["signal"]["watch"]["token"] == "333" and st["signal"]["greens"] == 0
 
 
