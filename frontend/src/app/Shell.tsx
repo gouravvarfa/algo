@@ -22,6 +22,7 @@ const MAIN: Item[] = [
   { to: '/real-trades', label: 'Real Trades', icon: 'money', tone: 'green' },
   { to: '/auto-stocks', label: 'Auto Stocks', icon: 'stack', tone: 'emerald' },
   { to: '/weekly-hedge', label: 'Weekly Hedge', icon: 'chain', tone: 'orange' },
+  { to: '/one-red', label: 'One Red', icon: 'chart', tone: 'violet' },
   { to: '/positions', label: 'Positions', icon: 'stack', tone: 'purple' },
   { to: '/simulator', label: 'Options Simulator', icon: 'sim', tone: 'sky' },
   { to: '/options-journal', label: 'Options Journal', icon: 'chain', tone: 'orange' },
