@@ -82,6 +82,8 @@ async def lifespan(_: FastAPI):
     from app import one_red
     one_red_runner = one_red.Runner(angel)
     asyncio.create_task(one_red_runner.loop())             # One Red: NIFTY 3-minute setups, ATM call entries and exits (paper only)
+    from app import one_red_study
+    asyncio.create_task(one_red_study.loop(engine, one_red_runner))   # One Red filter report (EMA / RSI 40-60 supports), once a day after 15:31
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -535,6 +537,14 @@ async def one_red_view(request: Request):
         st = one_red.load_state()
         u = one_red.user_state(st, me["id"])
     return one_red.view(st, u, one_red_runner, now_ist().date())
+
+
+@app.get("/api/one-red/study")
+async def one_red_study_report(request: Request):
+    """The latest One Red filter report: the day replayed, each trade tagged with the EMA 40/60 and RSI 40/60 supports at its red candle."""
+    from app import one_red_study
+    _logged_in(request)
+    return {"report": one_red_study.latest()}
 
 
 @app.get("/api/one-red/chart")
