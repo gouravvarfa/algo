@@ -112,37 +112,6 @@ const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)'
 
 /** One Red (owner, 18 Dec 2026): NIFTY 3-minute "2+ greens then one red" setups, BUY the NIFTY ATM call above the red high.
  * Lots = risk% of the capital / (ATM delta x stop points x lot), shown the moment a setup forms. PAPER only. */
-interface StudyTrade { strike: number; red: string; in: string; out: string; entry: number; stop0: number; exit: number; why: string; r: number; tags: Record<string, boolean> }
-interface StudyReport { day: string; made: string; source: string; expiry?: string; strikes: number[]; trades: StudyTrade[]
-  summary: { filter: string; trades: number; wins: number; total_r: number; avg_r: number | null }[] }
-
-const FILTER_NAME: Record<string, string> = { all: 'No filter (all trades)', prem_ema40: 'Premium near EMA 40', prem_ema60: 'Premium near EMA 60',
-  nifty_ema40: 'NIFTY near EMA 40', nifty_ema60: 'NIFTY near EMA 60', rsi40: 'RSI near 40 (35-45)', rsi60: 'RSI near 60 (55-65)', any_40_60: 'Any of the 40/60 supports' }
-
-/** The day replayed after the close with each trade tagged by the "40 / 60" supports at its red candle (owner, 18 Dec 2026). Research only. */
-function Study() {
-  const q = useQuery({ queryKey: ['one-red-study'], queryFn: () => get<{ report: StudyReport | null }>('/api/one-red/study'), refetchInterval: 300_000 })
-  const r = q.data?.report
-  const tone = (x: number) => (x > 0 ? 'var(--success)' : x < 0 ? 'var(--danger)' : undefined)
-  return (
-    <div className="card">
-      <h3 style={{ margin: 0 }}>Filter report · 40 / 60 support{r ? ` · ${r.day}` : ''}</h3>
-      <div className="sub">The day's One Red trades replayed on the 3-min candles after 15:31, each tagged by the support at its red candle.
-        1 R = the planned risk (1% of capital). One day is only a few trades: watch it over many days before keeping a filter.</div>
-      {!r ? <p className="sub">The first report is made today after 15:31.</p> : (<>
-        <table className="table" style={{ marginTop: 8 }}><thead><tr><th>Filter</th><th>Trades</th><th>Wins</th><th>Total R</th><th>Avg R</th></tr></thead>
-          <tbody>{r.summary.map((x) => <tr key={x.filter}><td>{FILTER_NAME[x.filter] ?? x.filter}</td><td>{x.trades}</td><td>{x.wins}</td>
-            <td style={{ color: tone(x.total_r), fontWeight: 600 }}>{x.total_r.toFixed(2)}</td><td>{x.avg_r == null ? '–' : x.avg_r.toFixed(2)}</td></tr>)}</tbody></table>
-        <table className="table" style={{ marginTop: 8 }}><thead><tr><th>Strike</th><th>Red</th><th>In</th><th>Out</th><th>Buy</th><th>Stop</th><th>Sell</th><th>Result</th><th>R</th><th>Supports</th></tr></thead>
-          <tbody>{r.trades.map((t, i) => <tr key={i}><td>{t.strike} CE</td><td>{t.red}</td><td>{t.in}</td><td>{t.out}</td><td>{t.entry.toFixed(2)}</td><td>{t.stop0.toFixed(2)}</td>
-            <td>{t.exit.toFixed(2)}</td><td>{t.why}</td><td style={{ color: tone(t.r), fontWeight: 600 }}>{t.r.toFixed(2)}</td>
-            <td className="sub">{Object.entries(t.tags).filter(([k, v]) => v && k !== 'any_40_60').map(([k]) => FILTER_NAME[k]).join(', ') || '–'}</td></tr>)}</tbody></table>
-        <div className="sub">Data: {r.source} · calls {r.strikes.join(', ')} · made {r.made}</div>
-      </>)}
-    </div>
-  )
-}
-
 export default function OneRedPage() {
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['one-red'], queryFn: () => get<Data>('/api/one-red'), refetchInterval: 3_000, retry: false })
@@ -230,7 +199,6 @@ export default function OneRedPage() {
           .sort((a, b) => (a.t < b.t ? 1 : -1)).slice(0, 80)
           .map((x, i) => <div key={i} className="sub" style={{ fontWeight: x.me ? 600 : 400 }}>{x.t.slice(5, 16)} · {x.msg}</div>)}
       </div>
-      <Study />
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <h3 style={{ margin: 0 }}>History (paper)</h3>
