@@ -15,19 +15,17 @@ interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: 
   rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number } }
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
+interface Line { price: number; title: string; color: string }
 interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
-  source?: string }
+  lots?: number | null; qty?: number | null; source?: string; nifty?: { candles: Candle[]; lines: Line[] } }
 
-/** The ATM call's candles (the open call while a trade is held), 1 or 3 minutes, from the live ticks; the buy price as a line. */
-function CallChart() {
-  // the whole day from the person's data source (Sahi or Angel One) with the live ticks moving the newest candle every 2 seconds
-  const q = useQuery({ queryKey: ['one-red-chart'], queryFn: () => get<ChartData>('/api/one-red/chart?tf=3'), refetchInterval: 2_000, retry: 1 })
+/** One live candle chart with price lines (the lines are redrawn on every refresh; the view is fitted when `fitKey` changes). */
+function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
-  const line = useRef<IPriceLine | null>(null)
+  const pls = useRef<IPriceLine[]>([])
   const key = useRef('')
-  const d = q.data
 
   useEffect(() => {
     const el = host.current
@@ -41,28 +39,46 @@ function CallChart() {
     series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
     chart.current = c
     key.current = ''
-    return () => { c.remove(); chart.current = null; series.current = null; line.current = null }
+    return () => { c.remove(); chart.current = null; series.current = null; pls.current = [] }
   }, [])
 
   useEffect(() => {
     const s = series.current
-    if (!s || !d) return
-    s.setData(d.candles.map((x) => ({ ...x, time: x.time as UTCTimestamp })))
-    const k = `${d.call?.symbol}`
-    if (k !== key.current) { key.current = k; chart.current?.timeScale().fitContent() }
-    if (line.current) { s.removePriceLine(line.current); line.current = null }
-    if (d.entry != null) line.current = s.createPriceLine({ price: d.entry, color: '#2563eb', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'bought' })
-  }, [d])
+    if (!s) return
+    s.setData(candles.map((x) => ({ ...x, time: x.time as UTCTimestamp })))
+    if (fitKey !== key.current && candles.length) { key.current = fitKey; chart.current?.timeScale().fitContent() }
+    pls.current.forEach((pl) => s.removePriceLine(pl))
+    pls.current = lines.map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: l.title }))
+  }, [candles, lines, fitKey])
 
+  return <div ref={host} style={{ height, marginTop: 8 }} />
+}
+
+/** The ATM call (the open call while a trade is held) and NIFTY, 3-minute, live: the day's candles from the person's data source (Sahi or
+ * Angel One) with the ticks moving the newest candle every 2 seconds; the lots, the buy price, the stop and the next level drawn as lines. */
+function Charts() {
+  const q = useQuery({ queryKey: ['one-red-chart'], queryFn: () => get<ChartData>('/api/one-red/chart?tf=3'), refetchInterval: 2_000, retry: 1 })
+  const d = q.data
+  const callLines: Line[] = d?.entry != null ? [{ price: d.entry, title: `BUY ${d.lots} lots (${d.qty})`, color: '#2563eb' }] : []
   return (
-    <div className="card">
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <h3 style={{ margin: 0 }}>{d?.call ? `${d.held ? 'Open call' : 'ATM call'} · ${d.call.symbol}` : 'ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}</h3>
-        <span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span>
+    <>
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <h3 style={{ margin: 0 }}>{d?.call ? `${d.held ? 'Open call' : 'ATM call'} · ${d.call.symbol}` : 'ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
+            {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
+          <span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span>
+        </div>
+        {d && !d.call && <p className="sub">The ATM call appears once NIFTY's option chain is live (market hours).</p>}
+        <Candles candles={d?.candles ?? []} lines={callLines} fitKey={d?.call?.symbol ?? ''} height={320} />
       </div>
-      {d && !d.call && <p className="sub">The ATM call appears once NIFTY's option chain is live (market hours).</p>}
-      <div ref={host} style={{ height: 320, marginTop: 8 }} />
-    </div>
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <h3 style={{ margin: 0 }}>NIFTY · entry, stop-loss and next level</h3>
+          <span className="sub">3 min · live</span>
+        </div>
+        <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey="nifty" height={320} />
+      </div>
+    </>
   )
 }
 
@@ -133,7 +149,7 @@ export default function OneRedPage() {
         )}
       </div>
 
-      <CallChart />
+      <Charts />
 
       {p && (
         <div className="card">

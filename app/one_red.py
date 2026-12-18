@@ -262,8 +262,11 @@ class Runner:
             if why is None and price is not None:
                 if p.get("r_pts") is None:                     # a trade opened before the trailing rule: its ladder starts now
                     p["r_pts"], p["level"] = round(p["nifty_entry"] - p["stop"], 2), 0
-                for lv in trail(p, price):
-                    note(u, f"NIFTY {price:,.2f} reached 1:{lv}: stop moved to {p['stop']:,.2f}, next 1:{lv + 1} at {p['target']:,.2f}", now)
+                hit = trail(p, price)
+                if hit:
+                    lv = hit[-1]
+                    note(u, f"NIFTY {price:,.2f} reached 1:{lv}" + (f" (1:{hit[0]}..1:{lv} at once)" if len(hit) > 1 else "")
+                         + f": stop locked at {p['stop']:,.2f}, next 1:{lv + 1} at {p['target']:,.2f}", now)
                     changed = True
                 why = (("STOP" if not p.get("level") else f"TRAIL 1:{p['level']}") if price <= p["stop"]
                        else "15:15" if now.time() >= EXIT_AT else None)
@@ -423,29 +426,49 @@ async def sahi_candles(group, token: str, tf: int, today: dt.date) -> list[dict]
         if sid is None:
             _why(f"token {token} is not in Sahi's file ({len(_SAHI_IDS['ids'])} NIFTY options read)")
             return None
-        key = (sid, tf)
-        hit = _SAHI_CACHE.get(key)
-        if hit and time.monotonic() - hit[0] < SAHI_REFRESH_SECONDS:
-            return hit[1]
-        try:
-            df = await sahi.provider.get_intraday_ohlc("NFO", f"S{sid}", "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
-        except Exception as exc:
-            log.warning("one red: Sahi candles for %s refused: %s", token, str(exc)[:80])
-            return hit[1] if hit else None
-        rows = [(t.to_pydatetime(), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
-        out = candles(rows, today, tf)
-        _why(f"Sahi id {sid}: {len(df)} rows from the API, {len(out)} candles today" + (f" ({rows[0][0]} .. {rows[-1][0]})" if rows else ""))
-        _SAHI_CACHE[key] = (time.monotonic(), out)
-        if len(_SAHI_CACHE) > 50:
-            _SAHI_CACHE.pop(next(iter(_SAHI_CACHE)))
-        return out
+    return await _sahi_fetch(sahi, "NFO", f"S{sid}", tf, today)
+
+
+async def sahi_index_candles(group, tf: int, today: dt.date) -> list[dict] | None:
+    """NIFTY's own candles from Sahi (for the NIFTY chart of a person on Sahi)."""
+    sahi = getattr(group, "sahi", None) if group is not None else None
+    if sahi is None:
+        return None
+    from app.providers import sahi_scrip_master
+    try:
+        m = await sahi_scrip_master.resolve_index(SYMBOL)
+    except Exception:
+        m = None
+    if m is None:
+        _why("NIFTY index not found in Sahi's list")
+        return None
+    return await _sahi_fetch(sahi, "NSE", m.token, tf, today)
+
+
+async def _sahi_fetch(sahi, exch: str, stoken: str, tf: int, today: dt.date) -> list[dict] | None:
+    key = (stoken, tf)
+    hit = _SAHI_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < SAHI_REFRESH_SECONDS:
+        return hit[1]
+    try:
+        df = await sahi.provider.get_intraday_ohlc(exch, stoken, "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
+    except Exception as exc:
+        log.warning("one red: Sahi candles for %s refused: %s", stoken, str(exc)[:80])
+        return hit[1] if hit else None
+    rows = [(t.to_pydatetime(), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
+    out = candles(rows, today, tf)
+    _why(f"Sahi {stoken}: {len(df)} rows from the API, {len(out)} candles today" + (f" ({rows[0][0]} .. {rows[-1][0]})" if rows else ""))
+    _SAHI_CACHE[key] = (time.monotonic(), out)
+    if len(_SAHI_CACHE) > 50:
+        _SAHI_CACHE.pop(next(iter(_SAHI_CACHE)))
+    return out
 
 
 _ANGEL_CACHE: dict[tuple, tuple[float, list]] = {}
 ANGEL_REFRESH_SECONDS = 120          # Angel One's candle API is shared with every strategy (and refuses often): the day's history is asked rarely
 
 
-async def angel_candles(angel, token: str, tf: int, today: dt.date) -> list[dict] | None:
+async def angel_candles(angel, token: str, tf: int, today: dt.date, exch: str = "NFO") -> list[dict] | None:
     """The call's candles from Angel One's candle API (for a person whose data source is Angel One), through the engine's shared, throttled
     candle queue, at most every ANGEL_REFRESH_SECONDS per call; the live ticks keep the newest candle moving in between."""
     if angel is None:
@@ -455,7 +478,7 @@ async def angel_candles(angel, token: str, tf: int, today: dt.date) -> list[dict
     if hit and time.monotonic() - hit[0] < ANGEL_REFRESH_SECONDS:
         return hit[1]
     try:
-        df = await angel._candles("NFO", str(token), "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
+        df = await angel._candles(exch, str(token), "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
     except Exception as exc:
         _why(f"Angel One candles for {token} refused: {str(exc)[:60]}")
         if hit:
@@ -507,7 +530,26 @@ def chart(u: dict, runner: Runner | None, today: dt.date, tf: int) -> dict:
     if c is None or runner is None:
         return {"call": None, "candles": [], "entry": None}
     data = candles(runner.feed.builder.minutes(c["token"]), today, tf)
-    return {"call": c, "candles": data, "entry": p["entry"] if p else None, "ltp": runner.ltp(c["token"]), "held": bool(p)}
+    return {"call": c, "candles": data, "entry": p["entry"] if p else None, "ltp": runner.ltp(c["token"]), "held": bool(p),
+            "lots": p["lots"] if p else None, "qty": p["qty"] if p else None}
+
+
+def nifty_lines(st: dict, u: dict, today: dt.date) -> list[dict]:
+    """The lines drawn on the NIFTY chart: the open trade's entry, its stop (as it trails) and the next level; else the setup's BUY-above,
+    stop and 1:1 (owner, 18 Dec 2026: "dikhna bhi chahiye stop loss ki line or kitne lots liya hai")."""
+    p = u.get("position")
+    if p:
+        lv = p.get("level") or 0
+        return [{"price": p["nifty_entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
+                {"price": p["stop"], "title": f"SL{' 1:' + str(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
+                {"price": p["target"], "title": f"1:{lv + 1}", "color": "#0a8a58"}]
+    sig = st.get("signal") or {}
+    s = sig.get("setup") if sig.get("day") == today.isoformat() else None
+    if s:
+        r = s["high"] - s["low"]
+        return [{"price": s["high"], "title": "BUY above", "color": "#2563eb"}, {"price": s["low"], "title": "SL", "color": "#d02d3c"},
+                {"price": round(s["high"] + RR * r, 2), "title": "1:1", "color": "#0a8a58"}]
+    return []
 
 
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:

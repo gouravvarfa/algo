@@ -205,3 +205,11 @@ def test_merge_live_keeps_the_day_and_moves_the_last_candle_with_the_ltp():
     assert out[1] == {"time": 280, "open": 11, "high": 14, "low": 10, "close": 13.5}
     assert out[2]["close"] == 14.6 and out[2]["high"] == 14.6
     assert R.merge_live([], [], 5.0) == []
+
+
+def test_nifty_lines_for_a_setup_and_for_a_trade():
+    st = {"users": {}, "signal": {"day": DAY.isoformat(), "setup": {"t": "2026-12-21 10:00", "high": 26100, "low": 26050}}}
+    u = R.user_state(st, "u1")
+    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY above", 26100), ("SL", 26050), ("1:1", 26150)]
+    u["position"] = {"nifty_entry": 26101, "stop": 26152, "target": 26203, "level": 1, "lots": 61, "qty": 3965}
+    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY 61 lots (3965)", 26101), ("SL 1:1 locked", 26152), ("1:2", 26203)]

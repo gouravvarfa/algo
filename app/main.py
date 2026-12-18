@@ -559,6 +559,14 @@ async def one_red_chart(request: Request, tf: int = 3):
                else await one_red.angel_candles(getattr(engine, "angel", None), out["call"]["token"], tf, today))
         out["source"] = "Sahi" if sahi else "Angel One"
         out["candles"] = one_red.merge_live(got or [], out["candles"], out.get("ltp"))
+    # NIFTY's own 3-minute chart with the trade's lines (entry with lots, the trailing stop, the next level) or the setup's lines
+    from app import data_source
+    sahi = data_source.source_of(me["id"]) == data_source.SAHI
+    live_n = one_red.candles(one_red_runner.feed.builder.minutes(one_red.TOKEN), today, tf) if one_red_runner is not None else []
+    hist = (await one_red.sahi_index_candles(engine, tf, today) if sahi
+            else await one_red.angel_candles(getattr(engine, "angel", None), one_red.TOKEN, tf, today, exch="NSE"))
+    out["nifty"] = {"candles": one_red.merge_live(hist or [], live_n, one_red_runner.ltp() if one_red_runner is not None else None),
+                    "lines": one_red.nifty_lines(st, u, today)}
     return out
 
 
