@@ -213,3 +213,21 @@ def test_nifty_lines_for_a_setup_and_for_a_trade():
     assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY above", 26100), ("SL", 26050), ("1:1", 26150)]
     u["position"] = {"nifty_entry": 26101, "stop": 26152, "target": 26203, "level": 1, "lots": 61, "qty": 3965}
     assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY 61 lots (3965)", 26101), ("SL 1:1 locked", 26152), ("1:2", 26203)]
+
+
+def test_history_now_never_waits_and_fills_in_on_the_next_call():
+    calls = []
+
+    async def load():
+        calls.append(1)
+        await asyncio.sleep(0)
+        return [{"time": 1, "open": 1, "high": 1, "low": 1, "close": 1}]
+
+    async def go():
+        first = R.history_now(("t", 1), load)
+        await asyncio.sleep(0.01)
+        second = R.history_now(("t", 1), load)
+        return first, second
+
+    first, second = asyncio.run(go())
+    assert first is None and second == [{"time": 1, "open": 1, "high": 1, "low": 1, "close": 1}]

@@ -220,12 +220,16 @@ class Runner:
         self.lot_size = lot
         row = next((x for x in r["rows"] if x["strike"] == r["atm"]), None)
         ce = (row or {}).get("CE") or {}
-        if not ce.get("ltp") or ce.get("src") != "live":
+        if not ce.get("token"):
             return None
         self.calls = {"day": today.isoformat(), "at": time.monotonic(), "expiry": ex.isoformat(), "lot": lot,
                       "strikes": {x["strike"]: {"token": str(x["CE"]["token"]), "symbol": next((c.symbol for c in info.contracts if str(c.token) == str(x["CE"]["token"])), str(x["CE"]["token"]))}
                                   for x in r["rows"] if (x.get("CE") or {}).get("token") and abs(x["strike"] - r["atm"]) <= 500}}
         sym = next((c.symbol for c in info.contracts if str(c.token) == str(ce["token"])), str(ce["token"]))
+        if not ce.get("ltp") or ce.get("src") != "live":
+            # no live tick yet (just subscribed): the chart already knows its call; an entry still waits for a live price
+            self.atm_now = {"strike": r["atm"], "token": str(ce["token"]), "symbol": sym, "expiry": ex.isoformat(), "ltp": None, "lot": lot}
+            return None
         self.atm_now = {"strike": r["atm"], "token": str(ce["token"]), "symbol": sym, "expiry": ex.isoformat(), "ltp": float(ce["ltp"]), "lot": lot}
         return self.atm_now
 
@@ -352,7 +356,8 @@ class Runner:
             return
         self.feed.subscribe("NSE", TOKEN)
         bars = three_min_bars(self.feed.builder.minutes(TOKEN), now.date(), now)
-        if time.monotonic() - self._atm_at > 30:              # keep the ATM call (and the strikes near it) subscribed all day: its chart is built from ticks
+        fast = self.atm_now is None or not self.atm_now.get("ltp")    # after a restart: found within seconds, not after 30 s
+        if time.monotonic() - self._atm_at > (5 if fast else 30):              # keep the ATM call (and the strikes near it) subscribed all day: its chart is built from ticks
             self._atm_at = time.monotonic()
             try:
                 await self.atm_call(now.date())
@@ -377,6 +382,28 @@ class Runner:
 # ------------------------------------------------------------------------------------------------------------------ Sahi candles for the chart
 _SAHI_IDS: dict = {"day": None, "ids": {}}
 _SAHI_CACHE: dict[tuple, tuple[float, list]] = {}
+_HIST: dict[tuple, dict] = {}
+
+
+def history_now(key: tuple, load) -> list[dict] | None:
+    """The day's candles for a chart WITHOUT waiting (owner, 18 Dec 2026: "chart turant nhi dikhta"): the last answer at once, and a refresh
+    started in the background (the loaders keep their own caches and throttles). The first request of a call shows the live ticks only;
+    the day's history fills in at the next refresh, 2 seconds later."""
+    ent = _HIST.setdefault(key, {"data": None, "task": None})
+    t = ent["task"]
+    if t is None or t.done():
+        async def run():
+            try:
+                got = await load()
+                if got:
+                    ent["data"] = got
+            except Exception as exc:
+                log.debug("one red history %s: %s", key, exc)
+        ent["task"] = asyncio.create_task(run())
+    if len(_HIST) > 60:
+        for k in [k for k in list(_HIST) if k != key][:20]:
+            _HIST.pop(k, None)
+    return ent["data"]
 _SAHI_LOCK = asyncio.Lock()
 SAHI_REFRESH_SECONDS = 15
 
