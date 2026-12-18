@@ -16,6 +16,12 @@ Rules (as the owner gave them)
     The page shows the lots, the premium it uses and the rupee risk the moment a setup forms; at the entry they are worked out again.
   * Defaults added (owner did not object): no new entry after 15:00, an open trade is closed at 15:15, one trade at a time.
 
+CHANGED 18 Dec 2026 (owner: "hame order option me lena hai", "entry wagera hame primium ke chart par lena hai"): from then on the
+setup, the entry, the stop and the R ladder are read on the ATM CALL's own 3-minute premium chart, not on NIFTY. The call watched is the
+ATM call; it changes to the new ATM only when no setup is waiting. Entry = the call trading above its red candle's high; stop = its red
+low; levels 1:1.5, 1:2, 1:3 ... in premium; lots = risk / (stop points x lot) (no delta: the points are the call's own). Trades opened
+before the change (basis missing) finish on the NIFTY rules.
+
 The signal is the market's (one for everybody); each person has their own switch, capital, risk % and paper trades.
 PAPER ONLY: fills are the call's live tick price; nothing here sends an order to any broker.
 Candles are built from the live tick feed: after an app restart the green run counts again from the restart (no candle is guessed).
@@ -67,11 +73,12 @@ def three_min_bars(minutes: list[tuple], day: dt.date, now: dt.datetime) -> list
     return [b for s, b in sorted(out.items()) if s + dt.timedelta(minutes=3) <= now]
 
 
-def sizing(capital: float, risk_pct: float, entry: float, stop: float, lot: int, premium: float | None) -> dict:
-    """Lots for one trade: risk% of the capital / (DELTA x stop distance x lot), never more than the capital pays for in premium."""
+def sizing(capital: float, risk_pct: float, entry: float, stop: float, lot: int, premium: float | None, delta: float = DELTA) -> dict:
+    """Lots for one trade: risk% of the capital / (delta x stop distance x lot), never more than the capital pays for in premium.
+    delta = 1 when the stop is in the call's own premium (the option basis)."""
     pts = round(entry - stop, 2)
     budget = capital * risk_pct / 100.0
-    per_lot = DELTA * pts * lot
+    per_lot = delta * pts * lot
     by_risk = math.floor(budget / per_lot) if per_lot > 0 else 0
     by_cash = math.floor(capital / (premium * lot)) if premium and lot else by_risk
     lots = max(0, min(by_risk, by_cash))
@@ -132,19 +139,29 @@ def rr_text(n: int) -> str:
     return f"1:{m:g}"
 
 
+def is_option(p: dict) -> bool:
+    return p.get("basis") == "option"
+
+
+def ref_entry(p: dict) -> float:
+    """The price the stop and levels are measured from: the call's fill (option basis) or NIFTY at the entry (older trades)."""
+    return p["entry"] if is_option(p) else p["nifty_entry"]
+
+
 def trail(p: dict, price: float) -> list[int]:
     """Moves the stop up the R ladder for every level NIFTY has reached: 1:1.5 -> stop at 1:1.5, 1:2 -> stop at 1:2, 1:3 -> 1:3, ...
     Returns the ladder steps reached now (for the log). p: nifty_entry, r_pts, level (step), stop, target (the next level); also lock / next texts."""
     r = p.get("r_pts") or 0
     if r <= 0:
         return []
+    e = ref_entry(p)
     hit = []
-    while price >= p["nifty_entry"] + level_mult(p.get("level", 0) + 1) * r:
+    while price >= e + level_mult(p.get("level", 0) + 1) * r:
         p["level"] = p.get("level", 0) + 1
-        p["stop"] = round(p["nifty_entry"] + level_mult(p["level"]) * r, 2)
+        p["stop"] = round(e + level_mult(p["level"]) * r, 2)
         hit.append(p["level"])
     lv = p.get("level", 0)
-    p["target"] = round(p["nifty_entry"] + level_mult(lv + 1) * r, 2)
+    p["target"] = round(e + level_mult(lv + 1) * r, 2)
     p["lock"], p["next"] = (rr_text(lv) if lv else None), rr_text(lv + 1)
     return hit
 
@@ -203,6 +220,7 @@ class Runner:
         self.lock = asyncio.Lock()
         self.lot_size = DEFAULT_LOT
         self.atm_now: dict | None = None    # the ATM call last read (for the page's premium estimate and chart)
+        self.watch_now: dict | None = None  # the call whose premium candles make the setups (see watch())
         self._atm_at = 0.0
 
     @property
@@ -261,14 +279,31 @@ class Runner:
             return None
         return {"strike": k, "token": c["strikes"][k]["token"], "symbol": c["strikes"][k]["symbol"], "expiry": c["expiry"], "ltp": float(ltp), "lot": c["lot"]}
 
+    def watch(self, st: dict, now: dt.datetime) -> dict | None:
+        """The call whose premium chart makes the setups: the ATM call; it moves to a new ATM strike only while no setup waits.
+        A switch counts the green run again from that call's candles (an older setup on it is not taken)."""
+        sig = st.setdefault("signal", {})
+        today = now.date().isoformat()
+        if sig.get("day") != today:
+            sig.update({"day": today, "greens": 0, "setup": None, "last_bar": None, "watch": None})
+        w, a = sig.get("watch"), self.atm_now
+        if a and a.get("token") and (w is None or (w["token"] != a["token"] and not sig.get("setup"))):
+            sig["watch"] = w = {k: a[k] for k in ("strike", "token", "symbol", "expiry", "lot")}
+            sig.update({"greens": 0, "last_bar": None, "replay": True})
+            signal_note(sig, f"watching {w['symbol']} (the ATM call now): its 3-minute premium candles make the setups", now)
+        self.watch_now = w
+        return w
+
     async def step(self, st: dict, now: dt.datetime, price: float | None, bars: list[dict]) -> bool:
-        """One poll: exits, an entry at the live price, then any newly completed 3-minute candles. Returns True when the state changed."""
+        """One poll: exits, an entry at the live price, then any newly completed 3-minute candles. price / bars = the watched call's
+        premium and candles (signal["watch"]). Returns True when the state changed."""
         sig = st.setdefault("signal", {})
         today = now.date().isoformat()
         changed = False
         if sig.get("day") != today:
-            sig.update({"day": today, "greens": 0, "setup": None, "last_bar": None})
+            sig.update({"day": today, "greens": 0, "setup": None, "last_bar": None, "watch": None})
             changed = True
+        nifty = self.ltp()
         users = [user_state(st, uid) for uid in list(st.get("users", {}))]
         # ---- exits, read on NIFTY (every open paper trade, also when its owner switched off)
         for u in users:
@@ -277,16 +312,18 @@ class Runner:
                 continue
             self.pin(p["token"])
             why = p.get("exit_due")
-            if why is None and price is not None:
+            px = self.ltp(p["token"]) if is_option(p) else nifty      # option basis: the call's own premium; older trades: NIFTY
+            name = "premium" if is_option(p) else "NIFTY"
+            if why is None and px is not None:
                 if p.get("r_pts") is None:                     # a trade opened before the trailing rule: its ladder starts now
-                    p["r_pts"], p["level"] = round(p["nifty_entry"] - p["stop"], 2), 0
-                hit = trail(p, price)
+                    p["r_pts"], p["level"] = round(ref_entry(p) - p["stop"], 2), 0
+                hit = trail(p, px)
                 if hit:
                     lv = hit[-1]
-                    note(u, f"NIFTY {price:,.2f} reached {rr_text(lv)}" + (f" ({rr_text(hit[0])}..{rr_text(lv)} at once)" if len(hit) > 1 else "")
+                    note(u, f"{name} {px:,.2f} reached {rr_text(lv)}" + (f" ({rr_text(hit[0])}..{rr_text(lv)} at once)" if len(hit) > 1 else "")
                          + f": stop locked at {p['stop']:,.2f}, next {rr_text(lv + 1)} at {p['target']:,.2f}", now)
                     changed = True
-                why = (("STOP" if not p.get("level") else f"TRAIL {rr_text(p['level'])}") if price <= p["stop"]
+                why = (("STOP" if not p.get("level") else f"TRAIL {rr_text(p['level'])}") if px <= p["stop"]
                        else "15:15" if now.time() >= EXIT_AT else None)
             if why is None and p["entered"][:10] != today:
                 why = "NEXT DAY"                           # never carried overnight (the app was down at 15:15)
@@ -296,7 +333,7 @@ class Runner:
                     p["exit_due"] = why
                     note(u, f"exit ({why}) waits for a live price of {p['symbol']}", now)
                 else:
-                    self._close(u, now, fill, why, price)
+                    self._close(u, now, fill, why, nifty)
                 changed = True
         # ---- entry at the live price
         setup = sig.get("setup")
@@ -305,17 +342,14 @@ class Runner:
                 sig["setup"] = None
                 signal_note(sig, f"setup {setup['t'][11:]} cancelled: no entry after 15:00", now)
                 changed = True
-            elif price > setup["high"]:
+            elif price > setup["high"] and sig.get("watch"):
                 want = [u for u in users if u.get("enabled") and not u.get("position")]
-                call = (self.quick_call(now.date(), price) or await self.atm_call(now.date())) if want else None
-                if want and call is None:
-                    signal_note(sig, f"NIFTY {price:,.2f} broke the red high {setup['high']:,.2f}: waiting for a live ATM call price", now)
-                    return True                            # the setup stays: tried again at the next poll
+                call = {**sig["watch"], "ltp": float(price)}  # the very call whose chart made the setup, at its live premium
                 for u in want:
-                    self._open(u, now, price, setup, call)
+                    self._open(u, now, nifty, setup, call)
                 sig["setup"], sig["greens"] = None, 0
-                signal_note(sig, f"entry: NIFTY {price:,.2f} broke the red high {setup['high']:,.2f} (red candle {setup['t'][11:]})"
-                                 + (f": BUY {call['symbol']} @ {call['ltp']:,.2f}" if call else ""), now)
+                signal_note(sig, f"entry: {call['symbol']} {price:,.2f} broke its red high {setup['high']:,.2f} (red candle {setup['t'][11:]})"
+                                 + (f": BUY @ {price:,.2f}" if want else ""), now)
                 changed = True
         # ---- newly completed 3-minute candles
         flat = not any(u.get("position") for u in users)
@@ -329,28 +363,31 @@ class Runner:
             changed = True
             if ev == "setup":
                 s = sig["setup"]
-                signal_note(sig, f"setup: red candle {key[11:]} high {s['high']:,.2f} low {s['low']:,.2f} after {MIN_GREENS}+ greens: "
-                                 f"BUY the ATM call when NIFTY trades above {s['high']:,.2f}", now)
-                try:
-                    await self.atm_call(now.date())        # subscribe the chain now, so the call has a live price at the break
-                except Exception:
-                    pass
+                s["symbol"] = (sig.get("watch") or {}).get("symbol")
+                if sig.get("replay") and b is not bars[-1]:
+                    sig["setup"] = None                    # an older red candle of a call just switched to: not taken
+                    continue
+                signal_note(sig, f"setup: {s['symbol']} red candle {key[11:]} high {s['high']:,.2f} low {s['low']:,.2f} after {MIN_GREENS}+ greens: "
+                                 f"BUY it when its premium trades above {s['high']:,.2f}", now)
             elif ev == "cancel":
                 signal_note(sig, f"setup {had['t'][11:]} cancelled: a second red candle closed at {key[11:]}", now)
+        if bars:
+            sig.pop("replay", None)
         return changed
 
-    def _open(self, u: dict, now: dt.datetime, price: float, setup: dict, call: dict) -> None:
-        z = sizing(u["capital"], u["risk_pct"], price, setup["low"], call["lot"], call["ltp"])
+    def _open(self, u: dict, now: dt.datetime, nifty: float | None, setup: dict, call: dict) -> None:
+        z = sizing(u["capital"], u["risk_pct"], call["ltp"], setup["low"], call["lot"], call["ltp"], delta=1.0)
         if z["lots"] < 1:
-            note(u, f"entry skipped at NIFTY {price:,.2f}: a stop {z['risk_pts']:,.2f} points away needs more than {u['risk_pct']:g}% for even 1 lot", now)
+            note(u, f"entry skipped at {call['symbol']} {call['ltp']:,.2f}: a stop {z['risk_pts']:,.2f} points away needs more than {u['risk_pct']:g}% for even 1 lot", now)
             return
         self.pin(call["token"])
-        u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "nifty_entry": round(price, 2),
+        u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "basis": "option",
+                         "nifty_entry": round(nifty, 2) if nifty else None,
                          "stop": setup["low"], "target": z["target"], "r_pts": z["risk_pts"], "level": 0, "lock": None, "next": rr_text(1), "red": setup, "strike": call["strike"], "token": call["token"],
                          "symbol": call["symbol"], "expiry": call["expiry"], "entry": call["ltp"], "lots": z["lots"], "lot_size": call["lot"],
                          "qty": z["qty"], "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"], "cash_capped": z["cash_capped"]}
-        note(u, f"BUY {call['symbol']} {z['lots']} lots ({z['qty']}) @ {call['ltp']:,.2f} = Rs {z['premium_rs']:,.0f} premium; NIFTY {price:,.2f}, "
-                f"stop {setup['low']:,.2f} ({z['risk_pts']:,.2f} pts, about Rs {z['risk_rs']:,.0f} at risk), target {z['target']:,.2f}"
+        note(u, f"BUY {call['symbol']} {z['lots']} lots ({z['qty']}) @ {call['ltp']:,.2f} = Rs {z['premium_rs']:,.0f} premium; "
+                f"stop {setup['low']:,.2f} ({z['risk_pts']:,.2f} premium pts, Rs {z['risk_rs']:,.0f} at risk), first level {rr_text(1)} at {z['target']:,.2f}"
                 + (" - lots cut to what the capital pays for" if z["cash_capped"] else ""), now)
 
     def _close(self, u: dict, now: dt.datetime, fill: float, why: str, nifty: float | None) -> None:
@@ -369,7 +406,6 @@ class Runner:
         if not market_open(now, NSE):
             return
         self.feed.subscribe("NSE", TOKEN)
-        bars = three_min_bars(self.feed.builder.minutes(TOKEN), now.date(), now)
         fast = self.atm_now is None or not self.atm_now.get("ltp")    # after a restart: found within seconds, not after 30 s
         if time.monotonic() - self._atm_at > (5 if fast else 30):              # keep the ATM call (and the strikes near it) subscribed all day: its chart is built from ticks
             self._atm_at = time.monotonic()
@@ -378,7 +414,13 @@ class Runner:
             except Exception as exc:
                 log.debug("one red: ATM refresh failed: %s", exc)
         st = load_state()
-        if await self.step(st, now, self.ltp(), bars):
+        before = ((st.get("signal") or {}).get("watch") or {}).get("token"), (st.get("signal") or {}).get("day")
+        w = self.watch(st, now)
+        moved = ((w or {}).get("token"), st["signal"].get("day")) != before
+        if w is not None:
+            self.pin(w["token"])
+        bars = three_min_bars(self.feed.builder.minutes(w["token"]), now.date(), now) if w else []
+        if await self.step(st, now, self.ltp(w["token"]) if w else None, bars) or moved:
             save_state(st)
 
     async def loop(self) -> None:
@@ -567,7 +609,8 @@ def chart(u: dict, runner: Runner | None, today: dt.date, tf: int) -> dict:
     (the ATM is kept subscribed all day; after an app restart the chart starts again from the restart)."""
     p = u.get("position")
     c = ({k: p[k] for k in ("symbol", "strike", "expiry", "token")} if p else
-         ({k: runner.atm_now[k] for k in ("symbol", "strike", "expiry", "token")} if runner is not None and runner.atm_now else None))
+         ({k: (runner.watch_now or runner.atm_now)[k] for k in ("symbol", "strike", "expiry", "token")}
+          if runner is not None and (runner.watch_now or runner.atm_now) else None))
     if c is None or runner is None:
         return {"call": None, "candles": [], "entry": None}
     data = candles(runner.feed.builder.minutes(c["token"]), today, tf)
@@ -579,11 +622,31 @@ def nifty_lines(st: dict, u: dict, today: dt.date) -> list[dict]:
     """The lines drawn on the NIFTY chart: the open trade's entry, its stop (as it trails) and the next level; else the setup's BUY-above,
     stop and 1:1 (owner, 18 Dec 2026: "dikhna bhi chahiye stop loss ki line or kitne lots liya hai")."""
     p = u.get("position")
+    if p and is_option(p):
+        return [{"price": p["nifty_entry"], "title": f"BUY {p['lots']} lots (NIFTY then)", "color": "#2563eb"}] if p.get("nifty_entry") else []
     if p:
         lv = p.get("level") or 0
         return [{"price": p["nifty_entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
                 {"price": p["stop"], "title": f"SL{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
                 {"price": p["target"], "title": rr_text(lv + 1), "color": "#0a8a58"}]
+    return []                                              # setups are on the call's premium chart now (call_lines)
+
+
+def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date) -> list[dict]:
+    """The same lines on the call's own chart, in premium (owner, 18 Dec 2026: "option chart me entry chahiye ... usme stop loss or target
+    ana chahiye"). The rules run on NIFTY, so the call's stop and level are estimates: premium = entry +/- DELTA x NIFTY points (marked ~)."""
+    p = u.get("position")
+    if p and is_option(p):
+        lv = p.get("level") or 0
+        return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
+                {"price": p["stop"], "title": f"SL{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
+                {"price": p["target"], "title": rr_text(lv + 1), "color": "#0a8a58"}]
+    if p:
+        lv = p.get("level") or 0
+        at = lambda n: round(max(p["entry"] + DELTA * (n - p["nifty_entry"]), 0.05), 2)
+        return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
+                {"price": at(p["stop"]), "title": f"SL ~{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
+                {"price": at(p["target"]), "title": f"{rr_text(lv + 1)} ~", "color": "#0a8a58"}]
     sig = st.get("signal") or {}
     s = sig.get("setup") if sig.get("day") == today.isoformat() else None
     if s:
@@ -593,35 +656,15 @@ def nifty_lines(st: dict, u: dict, today: dt.date) -> list[dict]:
     return []
 
 
-def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date) -> list[dict]:
-    """The same lines on the call's own chart, in premium (owner, 18 Dec 2026: "option chart me entry chahiye ... usme stop loss or target
-    ana chahiye"). The rules run on NIFTY, so the call's stop and level are estimates: premium = entry +/- DELTA x NIFTY points (marked ~)."""
-    p = u.get("position")
-    if p:
-        lv = p.get("level") or 0
-        at = lambda n: round(max(p["entry"] + DELTA * (n - p["nifty_entry"]), 0.05), 2)
-        return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
-                {"price": at(p["stop"]), "title": f"SL ~{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
-                {"price": at(p["target"]), "title": f"{rr_text(lv + 1)} ~", "color": "#0a8a58"}]
-    sig = st.get("signal") or {}
-    s = sig.get("setup") if sig.get("day") == today.isoformat() else None
-    if s and ltp:
-        r = DELTA * (s["high"] - s["low"])
-        return [{"price": round(ltp, 2), "title": "BUY ~", "color": "#2563eb"},
-                {"price": round(max(ltp - r, 0.05), 2), "title": "SL ~", "color": "#d02d3c"},
-                {"price": round(ltp + RR * r, 2), "title": f"{rr_text(1)} ~", "color": "#0a8a58"}]
-    return []
-
-
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
     sig = st.get("signal") or {}
     price = runner.ltp() if runner is not None else None
     lot = runner.lot_size if runner is not None else DEFAULT_LOT
-    atm = runner.atm_now if runner is not None else None
+    atm = (runner.watch_now or runner.atm_now) if runner is not None else None
     setup = sig.get("setup") if sig.get("day") == today.isoformat() else None
-    plan = {**setup, **sizing(u["capital"], u["risk_pct"], setup["high"], setup["low"], lot, (atm or {}).get("ltp"))} if setup else None
+    plan = {**setup, **sizing(u["capital"], u["risk_pct"], setup["high"], setup["low"], lot, setup["high"], delta=1.0)} if setup else None
     if plan is not None and atm:
-        plan["call"] = {k: atm[k] for k in ("symbol", "strike", "expiry", "ltp")}
+        plan["call"] = {**{k: atm[k] for k in ("symbol", "strike", "expiry")}, "ltp": runner.ltp(atm["token"])}
     p = u.get("position")
     pos = None
     if p:
@@ -632,4 +675,5 @@ def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
             "greens": sig.get("greens", 0) if sig.get("day") == today.isoformat() else 0, "setup": plan, "position": pos,
             "trades": trades[:200], "booked": round(sum(t["pnl"] for t in trades), 2), "wins": sum(1 for t in trades if t["pnl"] > 0), "count": len(trades),
             "signal_log": (sig.get("log") or [])[:60], "log": u.get("log", [])[:100],
-            "rules": {"min_greens": MIN_GREENS, "rr": RR, "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA}}
+            "rules": {"min_greens": MIN_GREENS, "rr": RR, "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M"), "delta": 1.0},
+            "watch": (sig.get("watch") or {}).get("symbol") if sig.get("day") == today.isoformat() else None}

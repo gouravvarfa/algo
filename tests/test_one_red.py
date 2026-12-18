@@ -80,32 +80,69 @@ class FakeRunner(R.Runner):
         return dict(self.call)
 
 
-def run(r, st, now, nifty, bars=()):
-    r.prices[R.TOKEN] = nifty
-    return asyncio.run(r.step(st, now, nifty, list(bars)))
+def run(r, st, now, prem, bars=(), nifty=26100.0):
+    """One poll with the watched call (token 111) at premium `prem`."""
+    r.prices["111"], r.prices[R.TOKEN] = prem, nifty
+    r.atm_now = dict(r.call)
+    r.watch(st, now)
+    return asyncio.run(r.step(st, now, prem, list(bars)))
 
 
-def test_full_trade_setup_entry_target():
+WATCH = {"strike": 26100, "token": "111", "symbol": "NIFTY22DEC2626100CE", "expiry": "2026-12-22", "lot": 65}
+
+
+def test_full_trade_on_the_call_premium():
     r, st = FakeRunner(), {"users": {}}
     u = R.user_state(st, "u1")
     u["enabled"] = True
-    bars = [bar(9, 15, 26000, 26040, 25990, 26030), bar(9, 18, 26030, 26080, 26020, 26070), bar(9, 21, 26070, 26100, 26050, 26060)]
-    run(r, st, T(9, 24, 1), 26060, bars)
-    assert st["signal"]["setup"]["high"] == 26100 and u["position"] is None
-    r.prices["111"] = 120.0
-    run(r, st, T(9, 25), 26101)                                             # breaks the red high 26100 -> BUY the ATM call
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 103, 110, 102, 109), bar(9, 21, 109, 110, 100, 105)]
+    run(r, st, T(9, 24, 1), 105, bars)
+    assert st["signal"]["setup"]["high"] == 110 and st["signal"]["setup"]["symbol"] == "NIFTY22DEC2626100CE" and u["position"] is None
+    run(r, st, T(9, 25), 110.5)                                             # the call breaks its red high 110 -> BUY it at 110.5
     p = u["position"]
-    assert p["symbol"] == "NIFTY22DEC2626100CE" and p["entry"] == 120.0 and p["stop"] == 26050
-    assert p["lots"] == R.sizing(10_000_000, 1.0, 26101, 26050, 65, 120.0)["lots"] and p["target"] == 26101 + 76.5 and p["r_pts"] == 51
-    r.prices["111"] = 170.0
-    run(r, st, T(9, 40), 26205)                                             # 1:1.5 (26177.5) and 1:2 (26203) reached -> stop 26203, next 1:3 26254
-    assert u["position"]["level"] == 2 and u["position"]["stop"] == 26203 and u["position"]["target"] == 26254
-    assert (u["position"]["lock"], u["position"]["next"]) == ("1:2", "1:3")
-    r.prices["111"] = 160.0
-    run(r, st, T(9, 45), 26220)                                             # above the stop: held
+    assert p["basis"] == "option" and p["entry"] == 110.5 and p["stop"] == 100 and p["r_pts"] == 10.5
+    assert p["lots"] == R.sizing(10_000_000, 1.0, 110.5, 100, 65, 110.5, delta=1.0)["lots"] and p["target"] == 110.5 + 15.75
+    run(r, st, T(9, 40), 132)                                               # 1:1.5 (126.25) and 1:2 (131.5) -> stop 131.5, next 1:3 142
+    assert p["level"] == 2 and p["stop"] == 131.5 and p["target"] == 142 and (p["lock"], p["next"]) == ("1:2", "1:3")
+    run(r, st, T(9, 45), 135)
     assert u["position"] is not None
-    run(r, st, T(9, 46), 26202)                                             # back through 26203: out, 1:2 locked
-    assert u["position"] is None and u["trades"][0]["why"] == "TRAIL 1:2" and u["trades"][0]["pnl"] == 40.0 * p["qty"]
+    run(r, st, T(9, 46), 131)                                               # back through 131.5: out, 1:2 locked
+    t = u["trades"][0]
+    assert u["position"] is None and t["why"] == "TRAIL 1:2" and t["pnl"] == round((131 - 110.5) * p["qty"], 2)
+
+
+def test_an_older_nifty_trade_still_exits_on_nifty():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["position"] = {"id": "x", "entered": "2026-12-21 09:50:00", "nifty_entry": 26100.0, "stop": 26050.0, "target": 26175.0, "r_pts": 50.0,
+                     "level": 0, "token": "222", "symbol": "OLD", "strike": 26100, "expiry": "2026-12-22", "entry": 120.0, "lots": 1, "qty": 65,
+                     "risk_rs": 0, "premium_rs": 0}
+    r.prices["222"] = 90.0
+    run(r, st, T(10, 0), 150, nifty=26060)
+    assert u["position"] is not None
+    run(r, st, T(10, 1), 150, nifty=26049)
+    assert u["position"] is None and u["trades"][0]["why"] == "STOP" and u["trades"][0]["exit"] == 90.0
+
+
+def test_the_watched_call_moves_to_the_new_atm_only_without_a_setup():
+    r, st = FakeRunner(), {"users": {}}
+    run(r, st, T(9, 20), 100)
+    assert st["signal"]["watch"]["token"] == "111"
+    st["signal"]["setup"] = {"t": "2026-12-21 09:21", "high": 110, "low": 100}
+    r.call = {**r.call, "strike": 26150, "token": "333", "symbol": "NIFTY22DEC2626150CE"}
+    r.atm_now = dict(r.call)
+    r.watch(st, T(9, 25))
+    assert st["signal"]["watch"]["token"] == "111"                          # a setup waits: the call stays
+    st["signal"]["setup"] = None
+    r.watch(st, T(9, 26))
+    assert st["signal"]["watch"]["token"] == "333" and st["signal"]["greens"] == 0
+
+
+def test_an_old_red_candle_of_a_call_just_switched_to_is_not_taken():
+    r, st = FakeRunner(), {"users": {}}
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 106, 110, 100, 103), bar(9, 21, 103, 112, 102, 111)]
+    run(r, st, T(9, 24, 1), 111, bars)
+    assert st["signal"]["setup"] is None and st["signal"]["greens"] == 1
 
 
 def test_trail_ladder_starts_at_one_and_a_half_r():
@@ -119,27 +156,31 @@ def test_stop_exit_waits_for_a_call_price_and_closes_at_1515():
     r, st = FakeRunner(), {"users": {}}
     u = R.user_state(st, "u1")
     u["enabled"] = True
-    st["signal"] = {"day": DAY.isoformat(), "greens": 0, "setup": {"t": "2026-12-21 10:00", "high": 26100, "low": 26050}, "last_bar": "2026-12-21 10:00"}
-    r.prices["111"] = 100.0
-    run(r, st, T(10, 5), 26101)
+    st["signal"] = {"day": DAY.isoformat(), "greens": 0, "setup": {"t": "2026-12-21 10:00", "high": 110, "low": 100}, "last_bar": "2026-12-21 10:00",
+                    "watch": dict(WATCH)}
+    run(r, st, T(10, 5), 111)
     assert u["position"] is not None
     r.prices.pop("111")
-    run(r, st, T(10, 30), 26040)                                            # stop hit, no call price yet
-    assert u["position"]["exit_due"] == "STOP"
-    r.prices["111"] = 70.0
-    run(r, st, T(10, 31), 26080)                                            # NIFTY back up: the due stop still exits
-    assert u["position"] is None and u["trades"][0]["why"] == "STOP" and u["trades"][0]["exit"] == 70.0
+    u["position"]["exit_due"] = "STOP"                                      # stop seen, no call price at that moment
+    asyncio.run(r.step(st, T(10, 30), None, []))
+    assert u["position"] is not None
+    run(r, st, T(10, 31), 99)
+    assert u["position"] is None and u["trades"][0]["why"] == "STOP" and u["trades"][0]["exit"] == 99
+    u["position"] = {**u["trades"][0], "basis": "option", "token": "111", "level": 0, "r_pts": 11.0, "stop": 100.0}
+    run(r, st, T(15, 15), 105)
+    assert u["position"] is None and u["trades"][0]["why"] == "15:15"
 
 
 def test_switched_off_user_gets_no_entry_and_no_entry_after_1500():
     r, st = FakeRunner(), {"users": {}}
     u = R.user_state(st, "u1")
-    st["signal"] = {"day": DAY.isoformat(), "greens": 0, "setup": {"t": "2026-12-21 10:00", "high": 26100, "low": 26050}, "last_bar": "2026-12-21 10:00"}
-    run(r, st, T(10, 5), 26101)
+    st["signal"] = {"day": DAY.isoformat(), "greens": 0, "setup": {"t": "2026-12-21 10:00", "high": 110, "low": 100}, "last_bar": "2026-12-21 10:00",
+                    "watch": dict(WATCH)}
+    run(r, st, T(10, 5), 111)
     assert u["position"] is None and st["signal"]["setup"] is None
     u["enabled"] = True
-    st["signal"]["setup"] = {"t": "2026-12-21 14:57", "high": 26100, "low": 26050}
-    run(r, st, T(15, 1), 26101)
+    st["signal"]["setup"] = {"t": "2026-12-21 14:57", "high": 110, "low": 100}
+    run(r, st, T(15, 1), 111)
     assert u["position"] is None and st["signal"]["setup"] is None
 
 
@@ -149,7 +190,7 @@ def test_view_shows_the_lots_the_moment_a_setup_forms():
     st["signal"] = {"day": DAY.isoformat(), "greens": 0, "setup": {"t": "2026-12-21 10:00", "high": 26100, "low": 26050}}
     r.atm_now = dict(r.call)
     v = R.view(st, u, r, DAY)
-    assert v["setup"]["lots"] == R.sizing(10_000_000, 1.0, 26100, 26050, 65, 120.0)["lots"] and v["setup"]["call"]["strike"] == 26100
+    assert v["setup"]["lots"] == R.sizing(10_000_000, 1.0, 26100, 26050, 65, 26100, delta=1.0)["lots"] and v["setup"]["call"]["strike"] == 26100
     assert v["setup"]["budget"] == 100_000
 
 
@@ -208,10 +249,10 @@ def test_merge_live_keeps_the_day_and_moves_the_last_candle_with_the_ltp():
     assert R.merge_live([], [], 5.0) == []
 
 
-def test_nifty_lines_for_a_setup_and_for_a_trade():
-    st = {"users": {}, "signal": {"day": DAY.isoformat(), "setup": {"t": "2026-12-21 10:00", "high": 26100, "low": 26050}}}
+def test_nifty_lines_only_for_older_nifty_trades():
+    st = {"users": {}, "signal": {"day": DAY.isoformat(), "setup": {"t": "2026-12-21 10:00", "high": 110, "low": 100}}}
     u = R.user_state(st, "u1")
-    assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY above", 26100), ("SL", 26050), ("1:1.5", 26175)]
+    assert R.nifty_lines(st, u, DAY) == []                                  # setups are on the premium chart
     u["position"] = {"nifty_entry": 26101, "stop": 26152, "target": 26203, "level": 1, "lots": 61, "qty": 3965}
     assert [(x["title"], x["price"]) for x in R.nifty_lines(st, u, DAY)] == [("BUY 61 lots (3965)", 26101), ("SL 1:1.5 locked", 26152), ("1:2", 26203)]
 
@@ -235,8 +276,7 @@ def test_history_now_never_waits_and_fills_in_on_the_next_call():
 
 
 def test_call_lines_in_premium():
-    u = {"position": {"entry": 136.55, "nifty_entry": 25746.65, "stop": 25714.15, "target": 25795.4, "level": 0, "lots": 94, "qty": 6110}}
-    got = [(x["title"], x["price"]) for x in R.call_lines({}, u, 146.0, DAY)]
-    assert got == [("BUY 94 lots (6110)", 136.55), ("SL ~", 120.3), ("1:1.5 ~", 160.93)]
-    st = {"signal": {"day": DAY.isoformat(), "setup": {"high": 26100.0, "low": 26050.0}}}
-    assert [x["price"] for x in R.call_lines(st, {}, 150.0, DAY)] == [150.0, 125.0, 187.5]
+    u = {"position": {"basis": "option", "entry": 110.5, "stop": 131.5, "target": 142.0, "level": 2, "lots": 94, "qty": 6110}}
+    assert [(x["title"], x["price"]) for x in R.call_lines({}, u, 135.0, DAY)] == [("BUY 94 lots (6110)", 110.5), ("SL 1:2 locked", 131.5), ("1:3", 142.0)]
+    st = {"signal": {"day": DAY.isoformat(), "setup": {"high": 110.0, "low": 100.0}}}
+    assert [(x["title"], x["price"]) for x in R.call_lines(st, {}, 105.0, DAY)] == [("BUY above", 110.0), ("SL", 100.0), ("1:1.5", 125.0)]

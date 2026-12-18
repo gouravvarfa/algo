@@ -12,7 +12,7 @@ interface Trade { id: string; entered: string; exited: string; symbol: string; e
   lots: number; qty: number; why: string; pnl: number; premium_rs: number; risk_rs: number; stop: number; level?: number }
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; nifty: number | null; greens: number; setup: Plan | null
   position: Pos | null; trades: Trade[]; booked: number; wins: number; count: number; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]
-  rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number } }
+  rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number }; watch?: string | null }
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 interface Line { price: number; title: string; color: string }
@@ -64,7 +64,7 @@ function Charts() {
     <>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>{d?.call ? `Option chart · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
+          <h3 style={{ margin: 0 }}>{d?.call ? `Option chart (entry, SL, levels) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
             {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
           <span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span>
         </div>
@@ -73,7 +73,7 @@ function Charts() {
       </div>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>Index chart · NIFTY · entry, stop-loss and next level</h3>
+          <h3 style={{ margin: 0 }}>Index chart · NIFTY</h3>
           <span className="sub">3 min · live</span>
         </div>
         <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey="nifty" height={320} />
@@ -106,9 +106,9 @@ export default function OneRedPage() {
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
             <h2 style={{ margin: 0 }}>One Red · NIFTY ATM Call · PAPER</h2>
-            <div className="sub">3-min NIFTY: {d.rules.min_greens}+ green candles, then one red → BUY the ATM call when NIFTY trades above the red high ·
-              stop = red low · trailing: at 1:1.5 the stop locks at 1:1.5, then 1:2, 1:3, 1:4 … · a second red before the entry cancels · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
-              lots = {d.risk_pct}% of capital ÷ ({d.rules.delta} × stop points × lot)</div>
+            <div className="sub">Read on the ATM call's own 3-min premium chart{d.watch ? ` (${d.watch})` : ''}: {d.rules.min_greens}+ green candles, then one red → BUY that ATM call when its premium trades above the red high ·
+              stop = red low (premium) · trailing: at 1:1.5 the stop locks at 1:1.5, then 1:2, 1:3, 1:4 … · a second red before the entry cancels · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
+              lots = {d.risk_pct}% of capital ÷ (stop premium points × lot) · only the ATM call is bought, never a future</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
@@ -136,8 +136,8 @@ export default function OneRedPage() {
         {!s ? <p className="sub">No setup: waiting for {d.rules.min_greens}+ green 3-minute candles followed by one red.</p> : (
           <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
             <div><div className="sub">Red candle</div><b>{s.t.slice(11)}</b></div>
-            <div><div className="sub">BUY above (NIFTY)</div><b style={{ color: 'var(--success)' }}>{num(s.high)}</b></div>
-            <div><div className="sub">Stop (NIFTY)</div><b style={{ color: 'var(--danger)' }}>{num(s.low)}</b></div>
+            <div><div className="sub">BUY above (premium)</div><b style={{ color: 'var(--success)' }}>{num(s.high)}</b></div>
+            <div><div className="sub">Stop (premium)</div><b style={{ color: 'var(--danger)' }}>{num(s.low)}</b></div>
             <div><div className="sub">1:1.5 (stop locks here)</div><b>{num(s.target)}</b></div>
             <div><div className="sub">Stop points</div><b>{num(s.risk_pts)}</b></div>
             <div><div className="sub">ATM call</div><b>{s.call ? `${s.call.symbol} @ ${num(s.call.ltp)}` : '–'}</b></div>
@@ -161,7 +161,7 @@ export default function OneRedPage() {
             <div><div className="sub">Lots (qty)</div><b>{p.lots} ({p.qty})</b></div>
             <div><div className="sub">Premium</div><b>{rs(p.premium_rs)}</b></div>
             <div><div className="sub">NIFTY entry / now</div><b>{num(p.nifty_entry)} / {num(p.nifty)}</b></div>
-            <div><div className="sub">Stop now (NIFTY)</div><b style={{ color: 'var(--danger)' }}>{num(p.stop)}{p.lock ? ` (${p.lock} locked)` : ''}</b></div>
+            <div><div className="sub">Stop now (premium)</div><b style={{ color: 'var(--danger)' }}>{num(p.stop)}{p.lock ? ` (${p.lock} locked)` : ''}</b></div>
             <div><div className="sub">Next level {p.next ?? '1:1.5'}</div><b>{num(p.target)}</b></div>
             <div><div className="sub">Open P&amp;L</div><b style={{ fontSize: 20, color: tone(p.open_pnl) }}>{rs(p.open_pnl)}</b></div>
             {p.exit_due && <div className="sub" style={{ color: 'var(--danger)' }}>Exit ({p.exit_due}) waits for a call price</div>}
