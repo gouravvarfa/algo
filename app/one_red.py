@@ -368,11 +368,23 @@ def sahi_ids_from_csv(text: str) -> dict[str, int]:
     return out
 
 
+_WHY: dict[str, float] = {}
+
+
+def _why(msg: str) -> None:
+    """What the Sahi chart path did, written to the log at most once every 5 minutes per message kind."""
+    k = msg.split(":")[0][:40]
+    if time.monotonic() - _WHY.get(k, -1e9) > 300:
+        _WHY[k] = time.monotonic()
+        log.info("one red chart: %s", msg)
+
+
 async def sahi_candles(group, token: str, tf: int, today: dt.date) -> list[dict] | None:
     """The call's candles straight from Sahi's market-data API (owner, 18 Dec 2026: "chart sahi application wali api se bhi dekhna"), asked at
     most every SAHI_REFRESH_SECONDS per call and size. None when Sahi is not connected or does not answer (the page then uses the live ticks)."""
     sahi = getattr(group, "sahi", None) if group is not None else None
     if sahi is None:
+        _why("no Sahi engine is running")
         return None
     from app.providers import sahi_scrip_master
     async with _SAHI_LOCK:
@@ -385,6 +397,7 @@ async def sahi_candles(group, token: str, tf: int, today: dt.date) -> list[dict]
                 return None
         sid = _SAHI_IDS["ids"].get(str(token))
         if sid is None:
+            _why(f"token {token} is not in Sahi's file ({len(_SAHI_IDS['ids'])} NIFTY options read)")
             return None
         key = (sid, tf)
         hit = _SAHI_CACHE.get(key)
@@ -397,10 +410,58 @@ async def sahi_candles(group, token: str, tf: int, today: dt.date) -> list[dict]
             return hit[1] if hit else None
         rows = [(t.to_pydatetime(), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
         out = candles(rows, today, tf)
+        _why(f"Sahi id {sid}: {len(df)} rows from the API, {len(out)} candles today" + (f" ({rows[0][0]} .. {rows[-1][0]})" if rows else ""))
         _SAHI_CACHE[key] = (time.monotonic(), out)
         if len(_SAHI_CACHE) > 50:
             _SAHI_CACHE.pop(next(iter(_SAHI_CACHE)))
         return out
+
+
+_ANGEL_CACHE: dict[tuple, tuple[float, list]] = {}
+ANGEL_REFRESH_SECONDS = 120          # Angel One's candle API is shared with every strategy (and refuses often): the day's history is asked rarely
+
+
+async def angel_candles(angel, token: str, tf: int, today: dt.date) -> list[dict] | None:
+    """The call's candles from Angel One's candle API (for a person whose data source is Angel One), through the engine's shared, throttled
+    candle queue, at most every ANGEL_REFRESH_SECONDS per call; the live ticks keep the newest candle moving in between."""
+    if angel is None:
+        return None
+    key = (str(token), tf)
+    hit = _ANGEL_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < ANGEL_REFRESH_SECONDS:
+        return hit[1]
+    try:
+        df = await angel._candles("NFO", str(token), "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
+    except Exception as exc:
+        _why(f"Angel One candles for {token} refused: {str(exc)[:60]}")
+        if hit:
+            _ANGEL_CACHE[key] = (time.monotonic() - ANGEL_REFRESH_SECONDS + 30, hit[1])     # try again in 30 s
+            return hit[1]
+        _ANGEL_CACHE[key] = (time.monotonic() - ANGEL_REFRESH_SECONDS + 30, [])
+        return None
+    rows = [(t.to_pydatetime(), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
+    out = candles(rows, today, tf)
+    _why(f"Angel One {token}: {len(out)} candles today")
+    _ANGEL_CACHE[key] = (time.monotonic(), out)
+    if len(_ANGEL_CACHE) > 50:
+        _ANGEL_CACHE.pop(next(iter(_ANGEL_CACHE)))
+    return out
+
+
+def merge_live(base: list[dict], live: list[dict], ltp: float | None) -> list[dict]:
+    """The day's candles (Sahi) with the live ticks laid over the newest ones: a tick-built candle at or after Sahi's last one replaces it /
+    is added, and the last traded price moves the last candle at once (owner: "turant chart par price aani chahiye")."""
+    out = {c["time"]: dict(c) for c in base}
+    last = max(out) if out else None
+    for c in live:
+        if last is None or c["time"] >= last:
+            prev = out.get(c["time"])
+            out[c["time"]] = ({**c, "open": prev["open"], "high": max(prev["high"], c["high"]), "low": min(prev["low"], c["low"])} if prev else dict(c))
+    rows = [out[k] for k in sorted(out)]
+    if rows and ltp:
+        r = rows[-1]
+        r["close"], r["high"], r["low"] = ltp, max(r["high"], ltp), min(r["low"], ltp)
+    return rows
 
 
 # ------------------------------------------------------------------------------------------------------------------ view

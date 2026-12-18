@@ -538,7 +538,7 @@ async def one_red_view(request: Request):
 
 
 @app.get("/api/one-red/chart")
-async def one_red_chart(request: Request, tf: int = 3, source: str = "sahi"):
+async def one_red_chart(request: Request, tf: int = 3):
     """One Red: the ATM call's chart (the person's open call, else today's ATM), 1- or 3-minute candles from the live ticks."""
     from app import one_red
     from app.paper_trading.engine import now_ist
@@ -550,12 +550,15 @@ async def one_red_chart(request: Request, tf: int = 3, source: str = "sahi"):
     today = now_ist().date()
     out = one_red.chart(u, one_red_runner, today, tf)
     out["source"] = "ticks"
-    if source == "sahi" and out["call"]:
-        got = await one_red.sahi_candles(engine, out["call"]["token"], tf, today)
-        if got is not None:
-            out["candles"], out["source"] = got, "sahi"
-        else:
-            out["sahi_note"] = "Sahi did not answer (or is not connected): candles from the live ticks"
+    if out["call"]:
+        # the person's own data source (owner: "jab angel one karu toh angel one ka aye"): the day's candles from Sahi or Angel One,
+        # with the live ticks moving the newest candle
+        from app import data_source
+        sahi = data_source.source_of(me["id"]) == data_source.SAHI
+        got = (await one_red.sahi_candles(engine, out["call"]["token"], tf, today) if sahi
+               else await one_red.angel_candles(getattr(engine, "angel", None), out["call"]["token"], tf, today))
+        out["source"] = "Sahi" if sahi else "Angel One"
+        out["candles"] = one_red.merge_live(got or [], out["candles"], out.get("ltp"))
     return out
 
 

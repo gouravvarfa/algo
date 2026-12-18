@@ -179,3 +179,13 @@ def test_sahi_ids_map_the_exchange_token_of_nifty_options():
 def test_sahi_candles_none_without_a_sahi_engine():
     from types import SimpleNamespace
     assert asyncio.run(R.sahi_candles(SimpleNamespace(sahi=None), "35036", 3, DAY)) is None
+
+
+def test_merge_live_keeps_the_day_and_moves_the_last_candle_with_the_ltp():
+    base = [{"time": 100, "open": 10, "high": 12, "low": 9, "close": 11}, {"time": 280, "open": 11, "high": 13, "low": 10, "close": 12}]
+    live = [{"time": 280, "open": 11.5, "high": 14, "low": 11, "close": 13.5}, {"time": 460, "open": 13.5, "high": 14, "low": 13, "close": 13.8}]
+    out = R.merge_live(base, live, 14.6)
+    assert [c["time"] for c in out] == [100, 280, 460]
+    assert out[1] == {"time": 280, "open": 11, "high": 14, "low": 10, "close": 13.5}
+    assert out[2]["close"] == 14.6 and out[2]["high"] == 14.6
+    assert R.merge_live([], [], 5.0) == []
