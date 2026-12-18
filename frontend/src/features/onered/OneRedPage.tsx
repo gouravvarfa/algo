@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
+import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
 
@@ -19,6 +19,11 @@ interface Line { price: number; title: string; color: string }
 interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
   lots?: number | null; qty?: number | null; source?: string; lines?: Line[]; nifty?: { candles: Candle[]; lines: Line[] } }
 
+/** A big coloured label, so the option chart and the index chart are told apart at a glance. */
+function Tag({ text, bg }: { text: string; bg: string }) {
+  return <span style={{ background: bg, color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13, fontWeight: 700, letterSpacing: 0.5 }}>{text}</span>
+}
+
 /** One live candle chart with price lines (the lines are redrawn on every refresh; the view is fitted when `fitKey` changes). */
 function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number }) {
   const host = useRef<HTMLDivElement>(null)
@@ -26,6 +31,7 @@ function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines:
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const pls = useRef<IPriceLine[]>([])
   const key = useRef('')
+  const prices = useRef<number[]>([])
 
   useEffect(() => {
     const el = host.current
@@ -36,7 +42,14 @@ function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines:
     const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
       crosshair: { mode: 0 }, grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 70 },
       timeScale: { borderColor: border, timeVisible: true, secondsVisible: false, rightOffset: 4 } })
-    series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
+    series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false,
+      // the price scale also takes in the lines (entry, stop, next level): a line outside the candles' range is still on screen
+      autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => {
+        const r = base()
+        const ps = prices.current
+        if (!r || !r.priceRange || !ps.length) return r
+        return { ...r, priceRange: { minValue: Math.min(r.priceRange.minValue, ...ps), maxValue: Math.max(r.priceRange.maxValue, ...ps) } }
+      } })
     chart.current = c
     key.current = ''
     return () => { c.remove(); chart.current = null; series.current = null; pls.current = [] }
@@ -47,6 +60,7 @@ function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines:
     if (!s) return
     s.setData(candles.map((x) => ({ ...x, time: x.time as UTCTimestamp })))
     if (fitKey !== key.current && candles.length) { key.current = fitKey; chart.current?.timeScale().fitContent() }
+    prices.current = lines.map((l) => l.price)
     pls.current.forEach((pl) => s.removePriceLine(pl))
     pls.current = lines.map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: l.title }))
   }, [candles, lines, fitKey])
@@ -64,7 +78,7 @@ function Charts() {
     <>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>{d?.call ? `Option chart (entry, SL, levels) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
+          <h3 style={{ margin: 0 }}><Tag text="OPTION · CALL PREMIUM" bg="#7c3aed" />{d?.call ? `Trade chart (entry, SL, levels) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
             {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
           <span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span>
         </div>
@@ -73,7 +87,7 @@ function Charts() {
       </div>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>Index chart · NIFTY</h3>
+          <h3 style={{ margin: 0 }}><Tag text="INDEX · NIFTY" bg="#0f766e" />NIFTY 50 spot (only to look at: no entry from this chart)</h3>
           <span className="sub">3 min · live</span>
         </div>
         <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey="nifty" height={320} />
