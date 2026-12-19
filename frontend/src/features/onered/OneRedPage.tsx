@@ -88,8 +88,7 @@ function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines:
 
 /** The ATM call (the open call while a trade is held) and NIFTY, 3-minute, live: the day's candles from the person's data source (Sahi or
  * Angel One) with the ticks moving the newest candle every 2 seconds; the lots, the buy price, the stop and the next level drawn as lines. */
-function Charts({ compare }: { compare?: Compare }) {
-  const [tf, setTf] = useState(3)
+function Charts({ tf, setTf, compare }: { tf: number; setTf: (x: number) => void; compare?: Compare }) {
   const q = useQuery({ queryKey: ['one-red-chart', tf], queryFn: () => get<ChartData>(`/api/one-red/chart?tf=${tf}`), refetchInterval: 2_000, retry: 1 })
   const d = q.data
   const row = compare?.rows.find((r) => r.tf === tf)
@@ -131,57 +130,30 @@ const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
 const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
 
-/** 3, 5 and 15-minute One Red side by side, no filter, from the day they started (owner, 19 Dec 2026: "sab ek sath chalenge taki end of the
- * month pata chalega kaise result deta hai"). Net = paper P&L minus the estimated charges and slippage (the paper P&L is before charges). */
-function TimeframeCompare({ c }: { c: Compare }) {
-  const [tf, setTf] = useState(5)
-  const sel = c.rows.find((r) => r.tf === tf)
-  const best = Math.max(...c.rows.map((r) => r.net))
+const why = (w: string) => (w === 'STOP' ? 'Stop-loss' : w.startsWith('TRAIL') ? `Trail ${w.slice(6)} locked` : w === '15:15' ? '15:15 exit' : w)
+
+/** The 5- or 15-minute book's own trades (owner, 19 Dec 2026: "trade sab ke alag alag hone, ek me nhi"). Net = paper P&L minus the
+ * estimated charges and slippage. */
+function BookHistory({ row, tf }: { row?: CmpRow; tf: number }) {
+  if (!row) return <p className="sub">No {tf}-minute book yet.</p>
   return (
-    <div className="card" style={{ borderLeft: '4px solid #7c3aed' }}>
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <h3 style={{ margin: 0 }}>3 vs 5 vs 15 minute · same rules, no filter · PAPER</h3>
-        <span className="sub">from {c.since} · each timeframe has its own setup and trade · same switch, capital and risk</span>
-      </div>
-      <div style={{ overflowX: 'auto', marginTop: 8 }}>
-        <table className="table">
-          <thead><tr><th>Candle</th><th>Now</th><th>Trades / wins</th><th>Win %</th><th>P&amp;L (paper)</th><th>Charges (est.)</th><th>Slippage (est.)</th><th>Net after costs</th></tr></thead>
-          <tbody>{c.rows.map((r) => (
-            <tr key={r.tf} style={r.count && r.net === best ? { background: 'rgba(10,138,88,0.08)' } : undefined}>
-              <td><b>{r.tf} min</b></td>
-              <td>{r.position ? <span>OPEN {r.position.symbol} {r.position.lots} lots @ {num(r.position.entry)} · now {num(r.position.ltp)} · SL {num(r.position.stop)}
-                {r.position.lock ? ` (${r.position.lock} locked)` : ''} · <b style={{ color: tone(r.position.open_pnl) }}>{rs(r.position.open_pnl)}</b></span>
-                : r.setup ? <span>Setup {r.setup.t.slice(11)}: BUY above {num(r.setup.high)}, SL {num(r.setup.low)}</span>
-                : <span className="sub">waiting · green run {r.greens}</span>}</td>
-              <td>{r.count} / {r.wins}</td>
-              <td>{r.count ? `${Math.round((100 * r.wins) / r.count)}%` : '–'}</td>
-              <td style={{ color: tone(r.gross), fontWeight: 600 }}>{rs(r.gross)}</td>
-              <td>{rs(-r.charges)}</td>
-              <td>{rs(-r.slippage)}</td>
-              <td style={{ color: tone(r.net), fontWeight: 700, fontSize: 15 }}>{rs(r.net)}</td></tr>))}</tbody>
-        </table>
-      </div>
-      <p className="sub" style={{ marginTop: 6 }}>Charges = STT 0.1% on the sell, exchange 0.035%, ₹40 brokerage, GST 18%, stamp 0.003%. Slippage = 1 point a unit (0.5 in, 0.5 out). Estimates, as in the backtests.</p>
-      <div className="row" style={{ gap: 8, marginTop: 10, alignItems: 'center' }}>
-        <b>Trades of:</b>
-        {[5, 15].map((x) => <button key={x} className={x === tf ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x} min</button>)}
-        <span className="sub">(3-minute trades are in the History below)</span>
-      </div>
-      {!sel || sel.trades.length === 0 ? <p className="sub">No {tf}-minute trade yet.</p> : (
+    <>
+      <p className="sub" style={{ margin: '6px 0 0' }}>{row.count} trades · {row.wins} wins · P&amp;L <b style={{ color: tone(row.gross) }}>{rs(row.gross)}</b>
+        {' '}· costs (est.) {rs(-(row.charges + row.slippage))} · net <b style={{ color: tone(row.net) }}>{rs(row.net)}</b></p>
+      {row.trades.length === 0 ? <p className="sub">No {tf}-minute trade yet.</p> : (
         <div style={{ overflowX: 'auto', marginTop: 8 }}>
           <table className="table">
             <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Call</th><th>Lots (qty)</th><th>Buy @</th><th>Sell @</th><th>Result</th><th>P&amp;L</th><th>Costs (est.)</th><th>Net</th></tr></thead>
-            <tbody>{sel.trades.map((t) => (
+            <tbody>{row.trades.map((t) => (
               <tr key={t.id}>
                 <td>{t.entered.slice(5, 10)}</td><td>{t.entered.slice(11, 19)}</td><td>{t.exited.slice(11, 19)}</td><td>{t.symbol}</td>
-                <td>{t.lots} ({t.qty})</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td>
-                <td>{t.why === 'STOP' ? 'Stop-loss' : t.why.startsWith('TRAIL') ? `Trail ${t.why.slice(6)} locked` : t.why === '15:15' ? '15:15 exit' : t.why}</td>
+                <td>{t.lots} ({t.qty})</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td><td>{why(t.why)}</td>
                 <td style={{ color: tone(t.pnl), fontWeight: 600 }}>{rs(t.pnl)}</td><td>{rs(-(t.charges + t.slippage))}</td>
                 <td style={{ color: tone(t.pnl - t.charges - t.slippage), fontWeight: 700 }}>{rs(t.pnl - t.charges - t.slippage)}</td></tr>))}</tbody>
           </table>
         </div>
       )}
-    </div>
+    </>
   )
 }
 
@@ -194,6 +166,7 @@ export default function OneRedPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['one-red'] }) })
   const [cap, setCap] = useState('')
   const [risk, setRisk] = useState('')
+  const [tf, setTf] = useState(3)
   const d = q.data
   if (q.isError) return <div className="page"><div className="card"><h2>One Red</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
@@ -230,8 +203,6 @@ export default function OneRedPage() {
         </div>
       </div>
 
-      {d.compare && <TimeframeCompare c={d.compare} />}
-
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Setup now (3 min)</h3>
         {!s ? <p className="sub">No setup: waiting for {d.rules.min_greens}+ green 3-minute candles followed by one red.</p> : (
@@ -250,7 +221,7 @@ export default function OneRedPage() {
         )}
       </div>
 
-      <Charts compare={d.compare} />
+      <Charts tf={tf} setTf={setTf} compare={d.compare} />
 
       {p && (
         <div className="card">
@@ -271,31 +242,30 @@ export default function OneRedPage() {
       )}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Log</h3>
-        {[...d.log.map((x) => ({ ...x, me: true })), ...d.signal_log.map((x) => ({ ...x, me: false }))]
-          .sort((a, b) => (a.t < b.t ? 1 : -1)).slice(0, 80)
-          .map((x, i) => <div key={i} className="sub" style={{ fontWeight: x.me ? 600 : 400 }}>{x.t.slice(5, 16)} · {x.msg}</div>)}
-      </div>
-      <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>History (paper)</h3>
-          <span className="sub">{d.count} trades · {d.wins} wins · booked <b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></span>
+          <h3 style={{ margin: 0 }}>History (paper) · {tf} min</h3>
+          <span className="row" style={{ gap: 8, alignItems: 'center' }}>
+            {[3, 5, 15].map((x) => <button key={x} className={x === tf ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x} min</button>)}
+          </span>
         </div>
-        {d.trades.length === 0 ? <p className="sub">No trade yet.</p> : (
-          <div style={{ overflowX: 'auto', marginTop: 8 }}>
-            <table className="table">
-              <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Call</th><th>Lots (qty)</th><th>Buy @</th><th>Sell @</th><th>Premium</th><th>Risk</th>
-                <th>NIFTY in → out</th><th>Stop at exit</th><th>Result</th><th>P&amp;L</th></tr></thead>
-              <tbody>{d.trades.map((t) => (
-                <tr key={t.id}>
-                  <td>{t.entered.slice(5, 10)}</td><td>{t.entered.slice(11, 19)}</td><td>{t.exited.slice(11, 19)}</td><td>{t.symbol}</td>
-                  <td>{t.lots} ({t.qty})</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td><td>{rs(t.premium_rs)}</td><td>{rs(t.risk_rs)}</td>
-                  <td>{num(t.nifty_entry)} → {num(t.nifty_exit)}</td><td>{num(t.stop)}</td>
-                  <td>{t.why === 'STOP' ? 'Stop-loss' : t.why.startsWith('TRAIL') ? `Trail ${t.why.slice(6)} locked` : t.why === '15:15' ? '15:15 exit' : t.why}</td>
-                  <td style={{ color: tone(t.pnl), fontWeight: 600 }}>{rs(t.pnl)}</td></tr>))}</tbody>
-            </table>
-          </div>
-        )}
+        {tf === 3 ? <>
+          <p className="sub" style={{ margin: '6px 0 0' }}>{d.count} trades · {d.wins} wins · booked <b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></p>
+          {d.trades.length === 0 ? <p className="sub">No 3-minute trade yet.</p> : (
+            <div style={{ overflowX: 'auto', marginTop: 8 }}>
+              <table className="table">
+                <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Call</th><th>Lots (qty)</th><th>Buy @</th><th>Sell @</th><th>Premium</th><th>Risk</th>
+                  <th>NIFTY in → out</th><th>Stop at exit</th><th>Result</th><th>P&amp;L</th></tr></thead>
+                <tbody>{d.trades.map((t) => (
+                  <tr key={t.id}>
+                    <td>{t.entered.slice(5, 10)}</td><td>{t.entered.slice(11, 19)}</td><td>{t.exited.slice(11, 19)}</td><td>{t.symbol}</td>
+                    <td>{t.lots} ({t.qty})</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td><td>{rs(t.premium_rs)}</td><td>{rs(t.risk_rs)}</td>
+                    <td>{num(t.nifty_entry)} → {num(t.nifty_exit)}</td><td>{num(t.stop)}</td>
+                    <td>{why(t.why)}</td>
+                    <td style={{ color: tone(t.pnl), fontWeight: 600 }}>{rs(t.pnl)}</td></tr>))}</tbody>
+              </table>
+            </div>
+          )}
+        </> : <BookHistory row={d.compare?.rows.find((r) => r.tf === tf)} tf={tf} />}
       </div>
     </div>
   )
