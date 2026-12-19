@@ -132,6 +132,29 @@ def on_bar(sig: dict, bar: dict, flat: bool, tf: int = 3) -> str | None:
     return None
 
 
+def nft_arm(setup: dict, red_t: dt.datetime, tf: int, price: float | None, now: dt.datetime) -> None:
+    """No follow-through: only the candle right after the red (it ends at `until`) may enter; the price as the red closes is its open."""
+    setup["until"] = (red_t + dt.timedelta(minutes=2 * tf)).strftime("%Y-%m-%d %H:%M")
+    if price is not None and now < red_t + dt.timedelta(minutes=2 * tf):
+        setup["open"] = setup["min"] = float(price)
+
+
+def nft_check(setup: dict, price: float | None, now: dt.datetime) -> str | None:
+    """Why a waiting setup must be dropped under the no follow-through rule, or None (also for setups made before the rule)."""
+    if not NO_FOLLOW or not setup.get("until") or price is None:
+        return None
+    if now.strftime("%Y-%m-%d %H:%M") >= setup["until"]:
+        return "the next candle did not cross the red high"
+    if setup.get("open") is None:
+        setup["open"] = float(price)
+    setup["min"] = min(setup.get("min", float(price)), float(price))
+    if setup["open"] <= setup["low"]:
+        return f"the next candle opened at {setup['open']:,.2f}, not above the red low {setup['low']:,.2f}"
+    if setup["min"] < setup["low"] - NFT_POINTS:
+        return f"follow-through: {setup['min']:,.2f} is more than {NFT_POINTS:g} point below the red low {setup['low']:,.2f}"
+    return None
+
+
 def candles(minutes: list[tuple], day: dt.date, tf: int) -> list[dict]:
     """1- or 3-minute candles of `day` for the chart, the forming one included; time = IST wall clock encoded as UTC seconds (as every chart here)."""
     import calendar
@@ -389,23 +412,12 @@ class Runner:
                 changed = True
         # ---- no follow-through: the candle right after the red must open above the red low, stay within NFT_POINTS of it and break the high
         setup = sig.get("setup")
-        if NO_FOLLOW and setup and setup.get("until") and price is not None:
-            why = None
-            if now.strftime("%Y-%m-%d %H:%M") >= setup["until"]:
-                why = "the next candle did not cross the red high"
-            else:
-                if setup.get("open") is None:
-                    setup["open"] = float(price)
-                setup["min"] = min(setup.get("min", float(price)), float(price))
-                if setup["open"] <= setup["low"]:
-                    why = f"the next candle opened at {setup['open']:,.2f}, not above the red low {setup['low']:,.2f}"
-                elif setup["min"] < setup["low"] - NFT_POINTS:
-                    why = f"follow-through: {setup['min']:,.2f} is more than {NFT_POINTS:g} point below the red low {setup['low']:,.2f}"
-            if why:
-                sig["setup"], sig["greens"] = None, 0
-                signal_note(sig, f"setup {setup['t'][11:]} dropped (no follow-through rule): {why}", now)
-                setup = None
-                changed = True
+        why = nft_check(setup, price, now) if setup else None
+        if why:
+            sig["setup"], sig["greens"] = None, 0
+            signal_note(sig, f"setup {setup['t'][11:]} dropped (no follow-through rule): {why}", now)
+            setup = None
+            changed = True
         # ---- entry at the live price
         if setup and price is not None:
             if now.time() > LAST_ENTRY:
@@ -434,9 +446,7 @@ class Runner:
             if ev == "setup":
                 s = sig["setup"]
                 s["symbol"] = (sig.get("watch") or {}).get("symbol")
-                s["until"] = (b["t"] + dt.timedelta(minutes=2 * tf)).strftime("%Y-%m-%d %H:%M")   # the end of the candle after the red
-                if price is not None and now < b["t"] + dt.timedelta(minutes=2 * tf):
-                    s["open"] = s["min"] = float(price)       # the next candle's price as the red closes (its open)
+                nft_arm(s, b["t"], tf, price, now)
                 if sig.get("replay") and b is not bars[-1]:
                     sig["setup"] = None                    # an older red candle of a call just switched to: not taken
                     continue

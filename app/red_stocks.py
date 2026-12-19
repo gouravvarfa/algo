@@ -20,7 +20,9 @@ Rules (values the owner gave; the rest chosen here and shown on the page)
      ATH_PCT of the all-time high; volume shocker = today's volume so far >= VOL_X x the 20-day average for the same part of the session.
   5. Trade (One Red on the stock future's own 5-minute candles): 1+ green then one red -> taken only if the stock is on the live list and its
      5-minute RSI is in one of RSI5_ZONES (38-45 or 58-65) at that red candle. BUY the future above the red high; stop = red low; the stop locks
-     at 1:1.5, then 1:2, 1:3 ...; a second red before the entry cancels; no entry after 15:00; out at 15:15.
+     at 1:1.5, then 1:2, 1:3 ...; no entry after 15:00; out at 15:15.
+     No follow-through (owner, 19 Dec 2026, as in One Red): only the 5-minute candle right after the red may enter; it must open above the
+     red low and never go more than 1 point (R.NFT_POINTS) below it, else the setup is dropped.
   6. Size: risk% of the capital / (stop points x lot); the margin (MARGIN_PCT of the contract value) of one trade is at most capital / MAX_OPEN;
      at most MAX_OPEN trades open at once; one trade per stock.
 PAPER ONLY: nothing here sends an order to a broker.
@@ -448,6 +450,12 @@ class Runner:
             holders = [u for u in users.values() if sym in u["positions"]]
             px = pipe.ltp(c["fut"])
             st_ = sig.get("setup")
+            why = R.nft_check(st_, px, now) if st_ else None
+            if why:                                               # no follow-through rule (owner, 19 Dec 2026: "stocks me bhi yahi kar")
+                R.signal_note(s, f"{sym}: setup {st_['t'][11:]} dropped (no follow-through rule): {why}", now)
+                sig["setup"], sig["greens"] = None, 0
+                st_ = None
+                changed = True
             if st_ and px is not None:
                 if now.time() > R.LAST_ENTRY:
                     sig["setup"] = None
@@ -477,6 +485,7 @@ class Runner:
                         sig["setup"] = None
                         continue
                     sig["setup"]["rsi5"] = row["rsi_5"]
+                    R.nft_arm(sig["setup"], b["t"], TF, px, now)
                     R.signal_note(s, f"{sym}: setup red {key[11:]} on {c['fut_symbol']} high {b['high']:,.2f} low {b['low']:,.2f}, 5m RSI {row['rsi_5']:.1f}: BUY above {b['high']:,.2f}", now)
         return changed
 

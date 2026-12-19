@@ -200,3 +200,20 @@ def test_chart_of_one_stock_shows_its_setup_lines_then_its_trade_lines_and_never
 def test_the_5_minute_rsi_takes_38_to_45_and_also_58_to_65():
     assert [S.rsi5_in_zone(v) for v in (37.9, 38, 41, 45, 50, 57.9, 58, 61, 65, 65.1, None)] == \
         [False, True, True, True, False, False, True, True, True, False, False]
+
+
+def test_no_follow_through_on_stock_futures_too(monkeypatch):
+    r = runner(monkeypatch, {"u": "sahi"})
+    st = {"users": {}}
+    S.user_state(st, "u")["enabled"] = True
+    pipe, feed = pipe_with("sahi")
+    feed.mins["F1"] = minutes([(T(9, 15), 1800, 1806, 1799, 1805), (T(9, 20), 1805, 1810, 1801, 1803)])      # green, then red 09:20-09:25
+    feed.prices["F1"] = 1803
+    r.step(st, pipe, T(9, 25))
+    sig = st["sources"]["sahi"]["sig"]["SUNPHARMA"]
+    assert sig["setup"]["until"] == "2026-12-21 09:30"
+    feed.prices["F1"] = 1799.9                                                  # 1.1 below the red low 1801: follow-through
+    r.step(st, pipe, T(9, 26))
+    feed.prices["F1"] = 1811
+    r.step(st, pipe, T(9, 27))
+    assert sig["setup"] is None and st["users"]["u"]["positions"] == {}
