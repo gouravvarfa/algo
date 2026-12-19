@@ -356,3 +356,22 @@ def test_compare_counts_each_book_from_the_start_day_after_costs():
     c = R.est_costs(100, 110, 650)
     assert r3["net"] == round(6500 - c["charges"] - c["slippage"], 2)
     assert r15["gross"] == -6500.0 and r15["net"] < r15["gross"] and r15["trades"][0]["slippage"] == 1300
+
+
+def test_chart_of_a_5_minute_book_shows_its_own_call_and_setup_lines():
+    from types import SimpleNamespace
+    r = FakeRunner()
+    r.engine = SimpleNamespace(feed=SimpleNamespace(builder=SimpleNamespace(minutes=lambda tok: [(T(9, 15) + dt.timedelta(minutes=i), 1, 2, 0.5, 1.5) for i in range(10)] if tok == "555" else [])))
+    r.atm_now = dict(r.call)                                                # the 3-minute call is 111
+    st = {"users": {}}
+    b = R.book(st, "u1", 5)
+    w = {"strike": 26150, "token": "555", "symbol": "NIFTY22DEC2626150CE", "expiry": "2026-12-22", "lot": 65}
+    out = R.chart(b, r, DAY, 5, w)
+    assert out["call"]["token"] == "555" and len(out["candles"]) == 2       # two 5-minute candles from ten minutes
+    sig = {"day": DAY.isoformat(), "setup": {"high": 120.0, "low": 110.0}}
+    assert [(x["title"], x["price"]) for x in R.call_lines(st, b, None, DAY, sig)] == [("BUY above", 120.0), ("SL", 110.0), ("1:1.5", 135.0)]
+    assert R.call_lines(st, b, None, DAY, {}) == []                          # the 3-minute setup is not drawn on the 5-minute chart
+
+
+def test_chart_candle_sizes_asked_from_the_data_source():
+    assert [R.INTERVALS[t] for t in (1, 3, 5, 15)] == ["ONE_MINUTE", "THREE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE"]

@@ -545,16 +545,23 @@ async def one_red_view(request: Request):
 
 @app.get("/api/one-red/chart")
 async def one_red_chart(request: Request, tf: int = 3):
-    """One Red: the ATM call's chart (the person's open call, else today's ATM), 1- or 3-minute candles from the live ticks."""
+    """One Red: the ATM call's chart (the person's open call, else today's watched ATM call) and NIFTY's, in 1, 3, 5 or 15-minute candles. 5 and 15
+    show that timeframe's own book: its call, its trade's lines or its setup (owner, 19 Dec 2026: "5 minute rahe toh waha par uska atm ka chart or index")."""
     from app import one_red
     from app.paper_trading.engine import now_ist
     me = _logged_in(request)
     async with _one_red_lock():
         st = one_red.load_state()
         u = one_red.user_state(st, me["id"])
-    tf = 1 if tf == 1 else 3
-    today = now_ist().date()
-    out = one_red.chart(u, one_red_runner, today, tf)
+        tf = tf if tf in (1, 3, 5, 15) else 3
+        today = now_ist().date()
+        if tf in (5, 15):
+            sig = one_red.signal_of(st, tf)
+            u = one_red.book(st, me["id"], tf)                # that timeframe's own trade and setup
+            watch = sig.get("watch") if sig.get("day") == today.isoformat() else None
+        else:
+            sig, watch = None, None
+    out = one_red.chart(u, one_red_runner, today, tf, watch)
     out["source"] = "ticks"
     if out["call"]:
         # the person's own data source (owner: "jab angel one karu toh angel one ka aye"): the day's candles from Sahi or Angel One,
@@ -574,7 +581,8 @@ async def one_red_chart(request: Request, tf: int = 3):
                                else (lambda: one_red.angel_candles(getattr(engine, "angel", None), one_red.TOKEN, tf, today, exch="NSE")))
     out["nifty"] = {"candles": one_red.merge_live(hist or [], live_n, one_red_runner.ltp() if one_red_runner is not None else None),
                     "lines": one_red.nifty_lines(st, u, today)}
-    out["lines"] = one_red.call_lines(st, u, out.get("ltp"), today)
+    out["lines"] = one_red.call_lines(st, u, out.get("ltp"), today, sig)
+    out["tf"] = tf
     return out
 
 

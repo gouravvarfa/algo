@@ -26,13 +26,14 @@ interface Line { price: number; title: string; color: string }
 interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
   lots?: number | null; qty?: number | null; source?: string; lines?: Line[]; nifty?: { candles: Candle[]; lines: Line[] } }
 
-/** Time left in the forming 3-minute candle (candles start at 09:15 IST, which is on the 3-minute grid of the day), counting down every second. */
-function Countdown() {
+/** Time left in the forming candle of `tf` minutes (candles start at 09:15 IST, which is on the 3, 5 and 15-minute grid of the day), every second. */
+function Countdown({ tf = 3 }: { tf?: number }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id) }, [])
-  const left = 180 - (Math.floor(now / 1000 + 19_800) % 180)          // IST = UTC + 5:30
+  const len = tf * 60
+  const left = len - (Math.floor(now / 1000 + 19_800) % len)          // IST = UTC + 5:30
   const mm = Math.floor(left / 60), ss = String(left % 60).padStart(2, '0')
-  return <span title="time left in this 3-minute candle" style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 700, fontSize: 14, padding: '2px 8px', borderRadius: 6,
+  return <span title={`time left in this ${tf}-minute candle`} style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 700, fontSize: 14, padding: '2px 8px', borderRadius: 6,
     background: left <= 10 ? 'var(--danger)' : 'var(--surface-2, #eef1f6)', color: left <= 10 ? '#fff' : 'inherit' }}>⏱ {mm}:{ss}</span>
 }
 
@@ -87,27 +88,40 @@ function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines:
 
 /** The ATM call (the open call while a trade is held) and NIFTY, 3-minute, live: the day's candles from the person's data source (Sahi or
  * Angel One) with the ticks moving the newest candle every 2 seconds; the lots, the buy price, the stop and the next level drawn as lines. */
-function Charts() {
-  const q = useQuery({ queryKey: ['one-red-chart'], queryFn: () => get<ChartData>('/api/one-red/chart?tf=3'), refetchInterval: 2_000, retry: 1 })
+function Charts({ compare }: { compare?: Compare }) {
+  const [tf, setTf] = useState(3)
+  const q = useQuery({ queryKey: ['one-red-chart', tf], queryFn: () => get<ChartData>(`/api/one-red/chart?tf=${tf}`), refetchInterval: 2_000, retry: 1 })
   const d = q.data
+  const row = compare?.rows.find((r) => r.tf === tf)
   const callLines: Line[] = d?.lines ?? (d?.entry != null ? [{ price: d.entry, title: `BUY ${d.lots} lots (${d.qty})`, color: '#2563eb' }] : [])
   return (
     <>
-      <div className="card">
-        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}><Tag text="OPTION · CALL PREMIUM" bg="#7c3aed" />{d?.call ? `Trade chart (entry, SL, levels) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
-            {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
-          <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown /><span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span></span>
+      <div className="card" style={{ paddingBottom: 10 }}>
+        <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <b>Charts of:</b>
+          {[3, 5, 15].map((x) => <button key={x} className={x === tf ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x} min</button>)}
+          {row && <span className="sub">
+            {row.position ? <>OPEN {row.position.symbol} {row.position.lots} lots @ {num(row.position.entry)} · SL {num(row.position.stop)}{row.position.lock ? ` (${row.position.lock} locked)` : ''} · <b style={{ color: tone(row.position.open_pnl) }}>{rs(row.position.open_pnl)}</b></>
+              : row.setup ? <>Setup {row.setup.t.slice(11)}: BUY above {num(row.setup.high)}, SL {num(row.setup.low)}</>
+              : <>waiting · green run {row.greens}</>}
+            {` · ${row.count} trades · net ${rs(row.net)}`}</span>}
         </div>
-        {d && !d.call && <p className="sub">The ATM call appears once NIFTY's option chain is live (market hours).</p>}
-        <Candles candles={d?.candles ?? []} lines={callLines} fitKey={d?.call?.symbol ?? ''} height={320} />
       </div>
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}><Tag text="INDEX · NIFTY" bg="#0f766e" />NIFTY 50 spot (only to look at: no entry from this chart)</h3>
-          <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown /><span className="sub">3 min · live</span></span>
+          <h3 style={{ margin: 0 }}><Tag text={`OPTION · CALL PREMIUM · ${tf} MIN`} bg="#7c3aed" />{d?.call ? `Trade chart (entry, SL, levels) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
+            {d?.held && d.lots ? ` · ${d.lots} lots (${d.qty})` : ''}</h3>
+          <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown tf={tf} /><span className="sub">{tf} min · live{d?.source ? ` · ${d.source}` : ''}</span></span>
         </div>
-        <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey="nifty" height={320} />
+        {d && !d.call && <p className="sub">The ATM call appears once NIFTY's option chain is live (market hours).</p>}
+        <Candles candles={d?.candles ?? []} lines={callLines} fitKey={`${d?.call?.symbol ?? ''}-${tf}`} height={320} />
+      </div>
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <h3 style={{ margin: 0 }}><Tag text={`INDEX · NIFTY · ${tf} MIN`} bg="#0f766e" />NIFTY 50 spot (only to look at: no entry from this chart)</h3>
+          <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown tf={tf} /><span className="sub">{tf} min · live</span></span>
+        </div>
+        <Candles candles={d?.nifty?.candles ?? []} lines={d?.nifty?.lines ?? []} fitKey={`nifty-${tf}`} height={320} />
       </div>
     </>
   )
@@ -236,7 +250,7 @@ export default function OneRedPage() {
         )}
       </div>
 
-      <Charts />
+      <Charts compare={d.compare} />
 
       {p && (
         <div className="card">

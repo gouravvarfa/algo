@@ -60,6 +60,7 @@ SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0
 SWITCH_POINTS = 40                     # the watched call moves to the new ATM only once NIFTY is this far from its strike (strikes are 50 apart)
 POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
 TIMEFRAMES = (3, 5, 15)                # candle sizes run side by side (owner, 19 Dec 2026); 3 is the original one
+INTERVALS = {1: "ONE_MINUTE", 3: "THREE_MINUTE", 5: "FIVE_MINUTE", 15: "FIFTEEN_MINUTE"}   # chart candles asked from Sahi / Angel One
 
 
 # ------------------------------------------------------------------------------------------------------------------ pure rules (tested)
@@ -584,7 +585,7 @@ async def _sahi_fetch(sahi, exch: str, stoken: str, tf: int, today: dt.date) -> 
     if hit and time.monotonic() - hit[0] < SAHI_REFRESH_SECONDS:
         return hit[1]
     try:
-        df = await sahi.provider.get_intraday_ohlc(exch, stoken, "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
+        df = await sahi.provider.get_intraday_ohlc(exch, stoken, INTERVALS.get(tf, "THREE_MINUTE"), 1, include_partial=True)
     except Exception as exc:
         log.warning("one red: Sahi candles for %s refused: %s", stoken, str(exc)[:80])
         return hit[1] if hit else None
@@ -611,7 +612,7 @@ async def angel_candles(angel, token: str, tf: int, today: dt.date, exch: str = 
     if hit and time.monotonic() - hit[0] < ANGEL_REFRESH_SECONDS:
         return hit[1]
     try:
-        df = await angel._candles(exch, str(token), "ONE_MINUTE" if tf == 1 else "THREE_MINUTE", 1, include_partial=True)
+        df = await angel._candles(exch, str(token), INTERVALS.get(tf, "THREE_MINUTE"), 1, include_partial=True)
     except Exception as exc:
         _why(f"Angel One candles for {token} refused: {str(exc)[:60]}")
         if hit:
@@ -654,13 +655,13 @@ def chart_call(u: dict, runner: Runner | None) -> dict | None:
     return None
 
 
-def chart(u: dict, runner: Runner | None, today: dt.date, tf: int) -> dict:
+def chart(u: dict, runner: Runner | None, today: dt.date, tf: int, watch: dict | None = None) -> dict:
     """The call to chart: the person's open call, else today's ATM call. Candles come from the live ticks since the call was subscribed
     (the ATM is kept subscribed all day; after an app restart the chart starts again from the restart)."""
     p = u.get("position")
+    w = watch or ((runner.watch_now or runner.atm_now) if runner is not None else None)     # watch: the call of a 5 / 15-minute book
     c = ({k: p[k] for k in ("symbol", "strike", "expiry", "token")} if p else
-         ({k: (runner.watch_now or runner.atm_now)[k] for k in ("symbol", "strike", "expiry", "token")}
-          if runner is not None and (runner.watch_now or runner.atm_now) else None))
+         ({k: w[k] for k in ("symbol", "strike", "expiry", "token")} if runner is not None and w else None))
     if c is None or runner is None:
         return {"call": None, "candles": [], "entry": None}
     data = candles(runner.feed.builder.minutes(c["token"]), today, tf)
@@ -682,7 +683,7 @@ def nifty_lines(st: dict, u: dict, today: dt.date) -> list[dict]:
     return []                                              # setups are on the call's premium chart now (call_lines)
 
 
-def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date) -> list[dict]:
+def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date, sig: dict | None = None) -> list[dict]:
     """The same lines on the call's own chart, in premium (owner, 18 Dec 2026: "option chart me entry chahiye ... usme stop loss or target
     ana chahiye"). The rules run on NIFTY, so the call's stop and level are estimates: premium = entry +/- DELTA x NIFTY points (marked ~)."""
     p = u.get("position")
@@ -697,7 +698,7 @@ def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date) -> list[dic
         return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
                 {"price": at(p["stop"]), "title": f"SL ~{' ' + rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
                 {"price": at(p["target"]), "title": f"{rr_text(lv + 1)} ~", "color": "#0a8a58"}]
-    sig = st.get("signal") or {}
+    sig = sig if sig is not None else (st.get("signal") or {})            # sig: the setup state of the timeframe charted
     s = sig.get("setup") if sig.get("day") == today.isoformat() else None
     if s:
         r = s["high"] - s["low"]
