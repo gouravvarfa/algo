@@ -14,7 +14,9 @@ Rules (as the owner decided them; the weekly cycle as changed on 16 Dec 2026)
     fresh Rs 15.5 put + Rs 4 hedge is sold. Every further break does the same. There is no stop-loss: only the lines move the position.
   * The weekly roll keeps the week's direction (owner, 18 Dec 2026: "jis side market hai uss side karna hai ... tuesday ko call hi sqaure off
     karenge koi nayi non directional entry nhi banayenge", option b): a week that ended with both sides open enters both sides again; a week
-    in which a line was broken (only the rolled side open) enters ONLY that side in the new week.
+    in which a line was broken (only the rolled side open) enters ONLY that side in the new week. A one-side week in which no line breaks
+    goes back to both sides (non-directional) at the next weekly roll (owner, 19 Dec 2026: "agar one side entry hai or agle weekly tak wah
+    hata nhi toh hmm non directional banayenge"): the choice is made by that week's own breaks.
   * Size: the most lots whose worst case on one side (hedge distance, at least 100 points, minus the credit, times the lot) stays within
     2% of the capital.
 
@@ -510,4 +512,6 @@ def view(u: dict, runner: Runner | None) -> dict:
     booked = sum(c.get("realized") or 0.0 for c in u.get("cycles", []))
     return {"enabled": u.get("enabled", False), "capital": u.get("capital", DEFAULT_CAPITAL), "lines": u.get("lines", []), "position": out_pos,
             "cycles": u.get("cycles", [])[:52], "booked": round(booked, 2), "log": u.get("log", [])[:100],
-            "rules": {"sell": SELL_TARGET, "hedge": HEDGE_TARGET, "vix_cut": VIX_CUT, "risk": RISK_SHARE}}
+            "rules": {"sell": SELL_TARGET, "hedge": HEDGE_TARGET, "vix_cut": VIX_CUT, "risk": RISK_SHARE, "sell_band": list(SELL_BAND),
+                      "hedge_band": list(HEDGE_BAND), "max_lots": MAX_LOTS, "min_width": MIN_WIDTH, "entry": ENTRY_BAR.strftime("%H:%M"),
+                      "last_entry": LAST_ENTRY.strftime("%H:%M")}}

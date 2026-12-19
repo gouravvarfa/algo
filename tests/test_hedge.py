@@ -192,3 +192,15 @@ def test_roll_after_a_support_break_enters_only_the_call_side():
 def test_roll_after_a_quiet_week_enters_both_sides_again():
     u = _week(FakeRunner(), [])
     assert set(u["position"]["sides"]) == {"CE", "PE"}
+
+
+def test_a_one_side_week_with_no_new_break_goes_back_to_both_sides():
+    # owner, 19 Dec 2026: "agar one side entry hai or agle weekly tak wah hata nhi toh hmm non directional banayenge"
+    r = FakeRunner()
+    u = _week(r, [("support", 25750)])                                     # 29 Dec: only the call side is entered
+    assert set(u["position"]["sides"]) == {"CE"}
+    close_on = dt.date.fromisoformat(u["position"].get("close_on") or u["position"]["expiry"])
+    r.expiries = lambda: [dt.date(2027, 1, 5), dt.date(2027, 1, 12), dt.date(2027, 1, 19), dt.date(2027, 1, 26)]
+    bars = {dt.datetime.combine(close_on, dt.time(9, 30)): 25900.0}
+    asyncio.run(r._user_step(u, dt.datetime.combine(close_on, dt.time(9, 30, 5)), list(bars), bars, True))   # no break that week
+    assert u["cycles"][0]["breaks"] == 0 and set(u["position"]["sides"]) == {"CE", "PE"}

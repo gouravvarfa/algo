@@ -10,12 +10,54 @@ interface Position { id: string; expiry: string; hedge_expiry?: string; close_on
   rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
 interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
 export interface HedgeData { enabled: boolean; capital: number; lines: HLine[]; position: Position | null; cycles: Cycle[]; booked: number
-  log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number } }
+  log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number; sell_band?: [number, number]; hedge_band?: [number, number]
+    max_lots?: number; min_width?: number; entry?: string; last_entry?: string } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
 const newId = () => Math.random().toString(36).slice(2, 10)
+
+/** The rules, step by step, with the values the server runs (owner, 19 Dec 2026: "weekly hedge ke rules bhi show karo ki kaise kya kam karenge"). */
+function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
+  const [open, setOpen] = useState(true)
+  const entry = r.entry ?? '09:30', last = r.last_entry ?? '15:00'
+  const step = (n: number, title: string, body: React.ReactNode) => (
+    <div className="row" style={{ gap: 12, alignItems: 'flex-start', marginTop: 10 }}>
+      <b style={{ minWidth: 26, height: 26, borderRadius: 13, background: 'var(--accent)', color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 13 }}>{n}</b>
+      <div><b>{title}</b><div className="sub" style={{ marginTop: 2 }}>{body}</div></div>
+    </div>)
+  return (
+    <div className="card">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+        <h3 style={{ margin: 0 }}>Rules · how it works</h3>
+        <button className="btn" onClick={() => setOpen(!open)}>{open ? 'Hide' : 'Show'}</button>
+      </div>
+      {open && <>
+        {step(1, `Weekly entry: every expiry day (Tuesday; Monday if Tuesday is a holiday) at ${entry}`,
+          <>At the close of the first 15-minute candle the old week is squared off at live prices and the new week is entered at once. One position at a time. If the app was down at {entry}, the entry is still taken until {last} that day.</>)}
+        {step(2, `Which expiry: decided by India VIX`,
+          <>VIX below {r.vix_cut}: SELL in the week after (about 14 days) and the HEDGE in the current week (about 7 days). VIX {r.vix_cut} or above: sell and hedge both in the current week.
+            The contract expiring today is never used, and the hedge never outlives the position: everything is closed on the morning the hedge expires.</>)}
+        {step(3, 'What is sold and bought: both sides, call and put',
+          <>SELL the out-of-the-money option priced closest to ₹{r.sell} (refused if it is not between ₹{r.sell_band?.[0] ?? 8} and ₹{r.sell_band?.[1] ?? 30}).
+            BUY a hedge priced closest to ₹{r.hedge} (₹{r.hedge_band?.[0] ?? 1}–₹{r.hedge_band?.[1] ?? 9}) at the sold strike or further out (strictly further when both are the same expiry).</>)}
+        {step(4, 'Your lines decide the moves (you draw them, the system only reads them)',
+          <>Every 15-minute candle CLOSE is checked against your support / resistance lines (daily and weekly charts).
+            <br />• Close BELOW a line (support broken): the PUT side is closed; the CALL side is closed and a fresh ₹{r.sell} call + ₹{r.hedge} hedge is sold (same expiry).
+            <br />• Close ABOVE a line (resistance broken): the CALL side is closed; the PUT side is closed and a fresh ₹{r.sell} put + ₹{r.hedge} hedge is sold.
+            <br />• Every further break does the same. There is no stop-loss: only your lines move the position.</>)}
+        {step(5, 'Next week keeps the direction',
+          <>A week in which a line broke (only one side open) → ONLY that side next week. A week with no line break → both sides next week (non-directional),
+            also when that week had only one side (the one-side entry stayed till the next weekly expiry).</>)}
+        {step(6, `Size: ${r.risk * 100}% of the capital`,
+          <>Lots = the most whose worst loss on one side (hedge distance, at least {r.min_width ?? 100} points, minus the credit, × lot) stays within {r.risk * 100}% of the capital
+            (₹{Math.round(capital * r.risk).toLocaleString('en-IN')} on {rs(capital)}); at most {r.max_lots ?? 60} lots.</>)}
+        {step(7, 'Paper only', <>Fills are the live price of each leg; no order is sent to any broker.</>)}
+      </>}
+    </div>
+  )
+}
 
 /** Weekly Hedge (owner, 16 Dec 2026): NIFTY weekly option selling, both sides, with the person's own support / resistance lines.
  * The person draws and drags the lines; the server checks every 15-minute close against them. PAPER only. */
@@ -67,6 +109,8 @@ export default function HedgePage() {
           </div>
         </div>
       </div>
+
+      <Rules r={d.rules} capital={d.capital} />
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
