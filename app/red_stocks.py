@@ -557,3 +557,94 @@ def view(st: dict, uid: str, runner: Runner | None, today: dt.date) -> dict:
             "log": u["log"][:80], "signal_log": s.get("log", [])[:80],
             "rules": {"big_rsi": BIG_RSI, "rsi5": [RSI5_LO, RSI5_HI], "ath_pct": ATH_PCT, "vol_x": VOL_X, "max_open": MAX_OPEN, "margin_pct": MARGIN_PCT,
                       "tf": TF, "last_entry": R.LAST_ENTRY.strftime("%H:%M"), "exit_at": R.EXIT_AT.strftime("%H:%M")}}
+
+
+# ---------------------------------------------------------------- chart of one stock's future (owner, 19 Dec 2026: "alag alag stock dikhe ... or chart bhi dikhe")
+CHART_REFRESH = 60.0                 # seconds between candle requests per future; the live ticks move the newest candle in between
+_CHART: dict[tuple, tuple] = {}      # (source, token) -> (monotonic time, candles, day)
+
+
+async def _fut_candles(pipe: Pipe, token: str) -> tuple[list[dict], str] | None:
+    """The future's 5-minute candles of its last session (today's while the market is open, else the last trading day's), through the
+    source's own shared, throttled candle queue, at most every CHART_REFRESH seconds per future."""
+    key = (pipe.name, str(token))
+    hit = _CHART.get(key)
+    if hit and time.monotonic() - hit[0] < CHART_REFRESH:
+        return hit[1], hit[2]
+    e = pipe.engine
+    if e is None:
+        return (hit[1], hit[2]) if hit else None
+    try:
+        df = await e._candles("NFO", str(token), R.INTERVALS[TF], 5, include_partial=True)
+    except Exception as exc:
+        log.debug("red stocks chart %s %s: %s", pipe.name, token, exc)
+        if hit:
+            _CHART[key] = (time.monotonic() - CHART_REFRESH + 20, hit[1], hit[2])     # try again in 20 s
+        return (hit[1], hit[2]) if hit else None
+    rows = [(t.to_pydatetime().replace(tzinfo=None), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
+    day = max((x[0].date() for x in rows), default=None)
+    out = R.candles(rows, day, TF) if day else []
+    _CHART[key] = (time.monotonic(), out, day.isoformat() if day else "")
+    if len(_CHART) > 80:
+        for k in sorted(_CHART, key=lambda k: _CHART[k][0])[:20]:
+            _CHART.pop(k, None)
+    return out, (day.isoformat() if day else "")
+
+
+_TASKS: dict[tuple, asyncio.Task] = {}
+
+
+def _fut_candles_now(pipe: Pipe, token: str) -> tuple[list[dict], str] | None:
+    """The last candles at once (the page never waits on the candle queue); a refresh starts in the background when they are stale."""
+    key = (pipe.name, str(token))
+    hit = _CHART.get(key)
+    t = _TASKS.get(key)
+    if (hit is None or time.monotonic() - hit[0] >= CHART_REFRESH) and (t is None or t.done()):
+        _TASKS[key] = asyncio.create_task(_fut_candles(pipe, token))
+        if len(_TASKS) > 80:
+            for k in [k for k, v in _TASKS.items() if v.done()]:
+                _TASKS.pop(k, None)
+    return (hit[1], hit[2]) if hit else None
+
+
+def chart_lines(u: dict, sig: dict | None, sym: str) -> list[dict]:
+    """The open trade's entry (lots), trailing stop and next level; else today's setup: BUY above, SL and 1:1.5."""
+    p = u["positions"].get(sym)
+    if p:
+        lv = p.get("level") or 0
+        return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
+                {"price": p["stop"], "title": f"SL{' ' + R.rr_text(lv) + ' locked' if lv else ''}", "color": "#d02d3c"},
+                {"price": p["target"], "title": R.rr_text(lv + 1), "color": "#0a8a58"}]
+    s = (sig or {}).get("setup")
+    if s:
+        r = s["high"] - s["low"]
+        return [{"price": s["high"], "title": "BUY above", "color": "#2563eb"}, {"price": s["low"], "title": "SL", "color": "#d02d3c"},
+                {"price": round(s["high"] + R.RR * r, 2), "title": R.rr_text(1), "color": "#0a8a58"}]
+    return []
+
+
+def chart(st: dict, uid: str, runner: Runner | None, stock: str, today: dt.date) -> dict:
+    """One stock's future on the person's own data source: its 5-minute candles with the trade's or the setup's lines."""
+    u = user_state(st, uid)
+    name = Runner.source_of(uid)
+    p = u["positions"].get(stock)
+    if p:
+        name = p.get("source") or name
+    pipe = runner.pipes.get(name) if runner is not None else None
+    c = pipe.contracts.get(stock) if pipe is not None else None
+    token, symbol = (p["token"], p["symbol"]) if p else ((c["fut"], c["fut_symbol"]) if c else (None, None))
+    s = src_state(st, name)
+    sig = s.get("sig", {}).get(stock) if s.get("day") == today.isoformat() else None
+    out = {"stock": stock, "symbol": symbol, "source": "Sahi" if name == "sahi" else "Angel One", "candles": [], "day": None,
+           "ltp": None, "lines": chart_lines(u, sig, stock), "tf": TF}
+    if pipe is None or token is None:
+        return out
+    got = _fut_candles_now(pipe, token)
+    base, day = got if got else ([], "")
+    ltp = pipe.ltp(token)
+    live = R.candles(pipe.engine.feed.builder.minutes(token), today, TF) if pipe.engine is not None else []
+    if live or day == today.isoformat():
+        base = R.merge_live(base if day == today.isoformat() else [], live, ltp)
+        day = today.isoformat()
+    out.update(candles=base, day=day or None, ltp=ltp)
+    return out

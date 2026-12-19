@@ -163,3 +163,35 @@ def test_view_shows_only_the_persons_own_source(monkeypatch):
     r.pipes["sahi"].rows = {"X": {"live": True}}
     v = S.view(st, "u", r, DAY)
     assert v["source"] == "angel" and v["rows"] == [] and v["enabled"] is False and v["capital"] == 10_000_000
+
+
+def test_chart_of_one_stock_shows_its_setup_lines_then_its_trade_lines_and_never_waits(monkeypatch):
+    import asyncio
+    r = runner(monkeypatch, {"u": "sahi"})
+    p, feed = pipe_with("sahi")
+    r.pipes["sahi"] = p
+    feed.mins["F1"] = minutes([(T(9, 15), 100, 102, 99, 101), (T(9, 20), 101, 103, 100, 102)])
+    feed.prices["F1"] = 102.5
+    asked = []
+
+    async def fake(pipe, token):
+        asked.append(token)
+        return [], ""
+    monkeypatch.setattr(S, "_fut_candles", fake)
+    monkeypatch.setattr(S, "_CHART", {})
+    monkeypatch.setattr(S, "_TASKS", {})
+    st = {"users": {}, "sources": {"sahi": {"day": DAY.isoformat(), "sig": {"SUNPHARMA": {"setup": {"t": "x", "high": 110.0, "low": 100.0}}}}}}
+
+    async def run():
+        c = S.chart(st, "u", r, "SUNPHARMA", DAY)
+        await asyncio.sleep(0)
+        return c
+    c = asyncio.run(run())
+    assert c["symbol"] == "SUNPHARMA30DEC26FUT" and c["source"] == "Sahi" and asked == ["F1"]
+    assert [l["title"] for l in c["lines"]] == ["BUY above", "SL", S.R.rr_text(1)] and c["lines"][2]["price"] == 125.0
+    assert len(c["candles"]) == 2 and c["candles"][-1]["close"] == 102.5 and c["day"] == DAY.isoformat()
+    u = S.user_state(st, "u")
+    u["positions"]["SUNPHARMA"] = {"token": "F1", "symbol": "SUNPHARMA30DEC26FUT", "source": "sahi", "entry": 110.0, "stop": 100.0, "target": 125.0,
+                                   "lots": 2, "qty": 700, "level": 0}
+    titles = [l["title"] for l in S.chart_lines(u, None, "SUNPHARMA")]
+    assert titles[0] == "BUY 2 lots (700)" and titles[1] == "SL"

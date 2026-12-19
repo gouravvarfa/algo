@@ -21,13 +21,13 @@ interface CmpRow { tf: number; count: number; wins: number; gross: number; charg
   trades: CmpTrade[] }
 interface Compare { since: string; rows: CmpRow[] }
 
-interface Candle { time: number; open: number; high: number; low: number; close: number }
-interface Line { price: number; title: string; color: string }
+export interface Candle { time: number; open: number; high: number; low: number; close: number }
+export interface Line { price: number; title: string; color: string }
 interface ChartData { call: { symbol: string; strike: number; expiry: string } | null; candles: Candle[]; entry: number | null; ltp?: number | null; held?: boolean
   lots?: number | null; qty?: number | null; source?: string; lines?: Line[]; nifty?: { candles: Candle[]; lines: Line[] } }
 
 /** Time left in the forming candle of `tf` minutes (candles start at 09:15 IST, which is on the 3, 5 and 15-minute grid of the day), every second. */
-function Countdown({ tf = 3 }: { tf?: number }) {
+export function Countdown({ tf = 3 }: { tf?: number }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id) }, [])
   const len = tf * 60
@@ -38,12 +38,12 @@ function Countdown({ tf = 3 }: { tf?: number }) {
 }
 
 /** A big coloured label, so the option chart and the index chart are told apart at a glance. */
-function Tag({ text, bg }: { text: string; bg: string }) {
+export function Tag({ text, bg }: { text: string; bg: string }) {
   return <span style={{ background: bg, color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13, fontWeight: 700, letterSpacing: 0.5 }}>{text}</span>
 }
 
 /** One live candle chart with price lines (the lines are redrawn on every refresh; the view is fitted when `fitKey` changes). */
-function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number }) {
+export function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)

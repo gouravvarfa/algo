@@ -629,6 +629,18 @@ async def red_stocks_view(request: Request):
         return red_stocks.view(st, me["id"], red_stocks_runner, now_ist().date())
 
 
+@app.get("/api/red-stocks/chart")
+async def red_stocks_chart(request: Request, stock: str):
+    """One Red Stocks: one stock's future, 5-minute candles from the person's own data source, with its trade's or setup's lines
+    (owner, 19 Dec 2026: "alag alag stock dikhe ... or chart bhi dikhe")."""
+    from app import red_stocks
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _red_stocks_lock():
+        st = red_stocks.load_state()
+        return red_stocks.chart(st, me["id"], red_stocks_runner, stock.strip().upper()[:40], now_ist().date())
+
+
 @app.post("/api/red-stocks/settings")
 async def red_stocks_settings(body: OneRedSettings, request: Request):
     from app import one_red, red_stocks
