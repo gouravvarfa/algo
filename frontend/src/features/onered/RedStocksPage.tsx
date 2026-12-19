@@ -13,7 +13,7 @@ interface Trade { id: string; stock: string; symbol: string; entered: string; ex
 interface Data { source: string; source_running: boolean; status: { phase?: string; error?: string | null; daily_done?: number; daily_total?: number; last_scan?: string | null }
   pool: number; enabled: boolean; capital: number; risk_pct: number; rows: Row[]; positions: Pos[]; trades: Trade[]; count: number; wins: number
   gross: number; charges: number; slippage: number; net: number; log: { t: string; msg: string }[]; signal_log: { t: string; msg: string }[]
-  rules: { big_rsi: number; rsi5: [number, number]; ath_pct: number; vol_x: number; max_open: number; margin_pct: number; tf: number; last_entry: string; exit_at: string } }
+  rules: { big_rsi: number; rsi5: [number, number][]; ath_pct: number; vol_x: number; max_open: number; margin_pct: number; tf: number; last_entry: string; exit_at: string } }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const num = (v: number | null | undefined, d = 2) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: d }))
@@ -54,7 +54,7 @@ export default function RedStocksPage() {
             <h2 style={{ margin: 0 }}>One Red Stocks · Stock Futures · PAPER</h2>
             <div className="sub">Live list: RSI &gt; {d.rules.big_rsi} on 15 min, 1 hour, daily, weekly and monthly · within {d.rules.ath_pct}% of the all-time high ·
               volume shocker (today ≥ {d.rules.vol_x}× the 20-day average for this time of day). Trade: One Red on the future's {d.rules.tf}-min candles when the {d.rules.tf}-min RSI
-              is {d.rules.rsi5[0]}–{d.rules.rsi5[1]} → BUY the future above the red high, stop = red low, trail 1:1.5, 1:2, 1:3 … · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
+              is {d.rules.rsi5.map(([a, b]) => `${a}–${b}`).join(' or ')} → BUY the future above the red high, stop = red low, trail 1:1.5, 1:2, 1:3 … · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
               lots = {d.risk_pct}% of capital ÷ (stop × lot), margin ≤ capital ÷ {d.rules.max_open} · at most {d.rules.max_open} trades open</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>

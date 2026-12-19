@@ -93,7 +93,7 @@ def pipe_with(name, live=True, rsi5=41.0):
     feed = FakeFeed()
     p = S.Pipe(name, lambda: SimpleNamespace(feed=feed))
     p.contracts = {"SUNPHARMA": {"eq": "E1", "fut": "F1", "fut_symbol": "SUNPHARMA30DEC26FUT", "lot": 350, "expiry": "2026-12-29"}}
-    p.rows = {"SUNPHARMA": {"live": live, "rsi5_ok": 38 <= rsi5 <= 45, "rsi_5": rsi5}}
+    p.rows = {"SUNPHARMA": {"live": live, "rsi5_ok": S.rsi5_in_zone(rsi5), "rsi_5": rsi5}}
     return p, feed
 
 
@@ -195,3 +195,8 @@ def test_chart_of_one_stock_shows_its_setup_lines_then_its_trade_lines_and_never
                                    "lots": 2, "qty": 700, "level": 0}
     titles = [l["title"] for l in S.chart_lines(u, None, "SUNPHARMA")]
     assert titles[0] == "BUY 2 lots (700)" and titles[1] == "SL"
+
+
+def test_the_5_minute_rsi_takes_38_to_45_and_also_58_to_65():
+    assert [S.rsi5_in_zone(v) for v in (37.9, 38, 41, 45, 50, 57.9, 58, 61, 65, 65.1, None)] == \
+        [False, True, True, True, False, False, True, True, True, False, False]

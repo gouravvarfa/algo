@@ -19,7 +19,7 @@ Rules (values the owner gave; the rest chosen here and shown on the page)
   4. LIVE list (re-checked every few seconds with the live price): RSI(14) > BIG_RSI on 15m, 1h, daily, weekly AND monthly; price within
      ATH_PCT of the all-time high; volume shocker = today's volume so far >= VOL_X x the 20-day average for the same part of the session.
   5. Trade (One Red on the stock future's own 5-minute candles): 1+ green then one red -> taken only if the stock is on the live list and its
-     5-minute RSI is RSI5_LO..RSI5_HI (40 ke aas paas) at that red candle. BUY the future above the red high; stop = red low; the stop locks
+     5-minute RSI is in one of RSI5_ZONES (38-45 or 58-65) at that red candle. BUY the future above the red high; stop = red low; the stop locks
      at 1:1.5, then 1:2, 1:3 ...; a second red before the entry cancels; no entry after 15:00; out at 15:15.
   6. Size: risk% of the capital / (stop points x lot); the margin (MARGIN_PCT of the contract value) of one trade is at most capital / MAX_OPEN;
      at most MAX_OPEN trades open at once; one trade per stock.
@@ -45,7 +45,8 @@ STATE_PATH = Path("data/red_stocks/state.json")
 SOURCES = ("sahi", "angel")
 TF = 5
 BIG_RSI = 60.0                       # 15m, 1h, daily, weekly, monthly
-RSI5_LO, RSI5_HI = 38.0, 45.0        # "40 ke aas paas" on 5 minutes
+RSI5_ZONES = ((38.0, 45.0), (58.0, 65.0))   # 5-minute RSI at the red candle: "40 ke aas paas", and also 58-65 (owner, 19 Dec 2026:
+                                            # "rsi 38 45 par le hi le par wah 58 65 par bhi lele")
 ATH_PCT = 5.0                        # within 5% of the all-time high
 VOL_X = 2.0                          # volume shocker
 POOL_RSI, POOL_ATH_PCT = 50.0, 12.0  # the wide pool the intraday scan watches
@@ -107,6 +108,10 @@ def rsi_live(closes: list[float], price: float | None, same_period: bool) -> flo
     return rsi_wilder(cl)
 
 
+def rsi5_in_zone(v: float | None) -> bool:
+    return v is not None and any(lo <= v <= hi for lo, hi in RSI5_ZONES)
+
+
 def evaluate(h: dict, price: float, now: dt.datetime) -> dict:
     """One stock's live check (memory only). h: see history(); bars5 = the 5-minute rows (t, o, h, l, c, v) of the last days."""
     today = now.date()
@@ -131,7 +136,7 @@ def evaluate(h: dict, price: float, now: dt.datetime) -> dict:
     out["ath_ok"] = out["ath_gap"] is not None and out["ath_gap"] <= ATH_PCT
     out["vol_ok"] = out["vol_x"] is not None and out["vol_x"] >= VOL_X
     out["live"] = out["big_ok"] and out["ath_ok"] and out["vol_ok"]
-    out["rsi5_ok"] = out["rsi_5"] is not None and RSI5_LO <= out["rsi_5"] <= RSI5_HI
+    out["rsi5_ok"] = rsi5_in_zone(out["rsi_5"])
     return out
 
 
@@ -555,7 +560,7 @@ def view(st: dict, uid: str, runner: Runner | None, today: dt.date) -> dict:
             "rows": rows, "positions": pos, "trades": trades, "count": len(u["trades"]), "wins": sum(1 for t in u["trades"] if t["pnl"] > 0),
             "gross": round(gross, 2), "charges": round(ch, 2), "slippage": round(sl, 2), "net": round(gross - ch - sl, 2),
             "log": u["log"][:80], "signal_log": s.get("log", [])[:80],
-            "rules": {"big_rsi": BIG_RSI, "rsi5": [RSI5_LO, RSI5_HI], "ath_pct": ATH_PCT, "vol_x": VOL_X, "max_open": MAX_OPEN, "margin_pct": MARGIN_PCT,
+            "rules": {"big_rsi": BIG_RSI, "rsi5": [list(z) for z in RSI5_ZONES], "ath_pct": ATH_PCT, "vol_x": VOL_X, "max_open": MAX_OPEN, "margin_pct": MARGIN_PCT,
                       "tf": TF, "last_entry": R.LAST_ENTRY.strftime("%H:%M"), "exit_at": R.EXIT_AT.strftime("%H:%M")}}
 
 
