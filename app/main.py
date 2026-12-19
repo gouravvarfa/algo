@@ -34,11 +34,12 @@ engine: "data_source.EngineGroup | None" = None     # the Angel One engine (+ th
 hub: live_stream.StreamHub | None = None
 hedge_runner = None                                   # Weekly Hedge (app/hedge.py): paper only
 one_red_runner = None                                 # One Red (app/one_red.py): NIFTY ATM call, paper only
+red_stocks_runner = None                              # One Red Stocks (app/red_stocks.py): live-picked F&O stock futures, paper only
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine, hub, hedge_runner, one_red_runner
+    global engine, hub, hedge_runner, one_red_runner, red_stocks_runner
     from app.ops import logbuffer
     logbuffer.install()                   # the developer's Live logs page reads this copy (the server's logs go to the journal)
     provider = AngelOneProvider()
@@ -82,6 +83,9 @@ async def lifespan(_: FastAPI):
     from app import one_red
     one_red_runner = one_red.Runner(angel)
     asyncio.create_task(one_red_runner.loop())             # One Red: NIFTY 3-minute setups, ATM call entries and exits (paper only)
+    from app import red_stocks
+    red_stocks_runner = red_stocks.Runner(engine)
+    asyncio.create_task(red_stocks_runner.loop())          # One Red Stocks: live-picked F&O stocks, their futures (paper only)
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -599,6 +603,48 @@ async def one_red_settings(body: OneRedSettings, request: Request):
         one_red.save_state(st)
         cmp = one_red.compare(st, me["id"], one_red_runner, now.date())
     return {**one_red.view(st, u, one_red_runner, now.date()), "compare": cmp}
+
+
+def _red_stocks_lock():
+    return red_stocks_runner.lock if red_stocks_runner is not None else asyncio.Lock()
+
+
+@app.get("/api/red-stocks")
+async def red_stocks_view(request: Request):
+    """One Red Stocks (owner, 19 Dec 2026): the live list of bullish F&O stocks, their 5-minute setups and the person's paper futures trades,
+    on the person's own data source (Sahi or Angel One)."""
+    from app import red_stocks
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _red_stocks_lock():
+        st = red_stocks.load_state()
+        return red_stocks.view(st, me["id"], red_stocks_runner, now_ist().date())
+
+
+@app.post("/api/red-stocks/settings")
+async def red_stocks_settings(body: OneRedSettings, request: Request):
+    from app import one_red, red_stocks
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _red_stocks_lock():
+        st = red_stocks.load_state()
+        u = red_stocks.user_state(st, me["id"])
+        now = now_ist()
+        if body.capital is not None:
+            if not 100_000 <= body.capital <= 1_000_000_000:
+                raise HTTPException(400, "capital must be between Rs 1 lakh and Rs 100 crore")
+            u["capital"] = round(body.capital)
+            one_red.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
+        if body.risk_pct is not None:
+            if not 0.1 <= body.risk_pct <= 5:
+                raise HTTPException(400, "risk must be between 0.1% and 5% of the capital")
+            u["risk_pct"] = round(body.risk_pct, 2)
+            one_red.note(u, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade)", now)
+        if body.enabled is not None and body.enabled != u["enabled"]:
+            u["enabled"] = body.enabled
+            one_red.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
+        red_stocks.save_state(st)
+        return red_stocks.view(st, me["id"], red_stocks_runner, now.date())
 
 
 @app.get("/api/auto-picks")
