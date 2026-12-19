@@ -179,7 +179,7 @@ export default function OneRedPage() {
           <div>
             <h2 style={{ margin: 0 }}>One Red · NIFTY ATM Call · PAPER</h2>
             <div className="sub">Read on the ATM call's own 3-min premium chart{d.watch ? ` (${d.watch})` : ''}: {d.rules.min_greens}+ green candles, then one red → BUY that ATM call when its premium trades above the red high ·
-              stop = red low (premium) · trailing: at 1:1.5 the stop locks at 1:1.5, then 1:2, 1:3, 1:4 … · a second red before the entry cancels · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
+              stop = red low (premium) · trailing: at 1:1.5 the stop locks at 1:1.5, then 1:2, 1:3, 1:4 … · no follow-through: only the candle right after the red may enter, and it must open above the red low and not go more than 1 point below it · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
               lots = {d.risk_pct}% of capital ÷ (stop premium points × lot) · only the ATM call is bought, never a future</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>

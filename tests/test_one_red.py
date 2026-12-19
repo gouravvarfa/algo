@@ -375,3 +375,49 @@ def test_chart_of_a_5_minute_book_shows_its_own_call_and_setup_lines():
 
 def test_chart_candle_sizes_asked_from_the_data_source():
     assert [R.INTERVALS[t] for t in (1, 3, 5, 15)] == ["ONE_MINUTE", "THREE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE"]
+
+
+def test_no_follow_through_only_the_next_candle_can_break_the_high():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 108, 110, 100, 105)]                 # green, then red 09:18-09:21 (high 110, low 100)
+    run(r, st, T(9, 21, 1), 105, bars)
+    assert st["signal"]["setup"]["until"] == "2026-12-21 09:24"
+    run(r, st, T(9, 23), 108)
+    run(r, st, T(9, 24), 111)                                                             # the next candle is over: too late
+    assert u["position"] is None and st["signal"]["setup"] is None
+
+
+def test_no_follow_through_drops_a_setup_that_goes_more_than_1_point_below_the_red_low():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 108, 110, 100, 105)]
+    run(r, st, T(9, 21, 1), 105, bars)
+    run(r, st, T(9, 22), 99.5)                                                            # 0.5 below the low: still fine
+    assert st["signal"]["setup"] is not None
+    run(r, st, T(9, 22, 30), 98.9)                                                        # 1.1 below: follow-through, dropped
+    run(r, st, T(9, 23), 111)
+    assert u["position"] is None and st["signal"]["setup"] is None
+
+
+def test_no_follow_through_needs_the_next_candle_to_open_above_the_red_low():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 108, 110, 100, 105)]
+    run(r, st, T(9, 21, 1), 100, bars)                                                    # opens at the red low itself
+    run(r, st, T(9, 22), 111)
+    assert u["position"] is None and st["signal"]["setup"] is None
+
+
+def test_no_follow_through_entry_inside_the_next_candle():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 108, 110, 100, 105)]
+    run(r, st, T(9, 21, 1), 104, bars)
+    run(r, st, T(9, 22), 99.2)
+    run(r, st, T(9, 23, 30), 110.5)
+    assert u["position"]["entry"] == 110.5 and u["position"]["stop"] == 100

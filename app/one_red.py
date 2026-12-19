@@ -29,6 +29,11 @@ person's own position / trades, as before; 5 and 15: st["signals"]["5" / "15"] a
 capital and risk % apply to all three. No filter on any of them. The page compares them from the day they started, with the estimated
 charges (est_costs) taken off, since the paper P&L itself is before charges.
 
+ADDED 19 Dec 2026 (owner: "jo no follow de wahi one red le"): NO FOLLOW-THROUGH, on every timeframe. A setup is taken only if the
+candle right after the red one does the work: it opens above the red low, never trades more than NFT_POINTS below the red low, and
+crosses the red high before it closes. Otherwise the setup is dropped (a later candle no longer counts). The 2026 backtest of this rule
+on the real call premium: 3 min -180 L -> -111 L, 5 min -108 L -> -70 L, 15 min -3 L -> -13 L (Rs 1 crore, 1% risk, after costs).
+
 The signal is the market's (one for everybody); each person has their own switch, capital, risk % and paper trades.
 PAPER ONLY: fills are the call's live tick price; nothing here sends an order to any broker.
 Candles are built from the live tick feed: after an app restart the green run counts again from the restart (no candle is guessed).
@@ -59,6 +64,8 @@ RR = FIRST_LEVEL                       # the first level (shown on a setup); the
 SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0), dt.time(15, 15), dt.time(15, 30)
 SWITCH_POINTS = 40                     # the watched call moves to the new ATM only once NIFTY is this far from its strike (strikes are 50 apart)
 POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
+NO_FOLLOW = True                       # owner, 19 Dec 2026: only One Reds with no follow-through (see the module note)
+NFT_POINTS = 1.0                       # the next candle may dip at most this many premium points below the red low
 TIMEFRAMES = (3, 5, 15)                # candle sizes run side by side (owner, 19 Dec 2026); 3 is the original one
 INTERVALS = {1: "ONE_MINUTE", 3: "THREE_MINUTE", 5: "FIVE_MINUTE", 15: "FIFTEEN_MINUTE"}   # chart candles asked from Sahi / Angel One
 
@@ -380,8 +387,26 @@ class Runner:
                 else:
                     self._close(u, now, fill, why, nifty)
                 changed = True
-        # ---- entry at the live price
+        # ---- no follow-through: the candle right after the red must open above the red low, stay within NFT_POINTS of it and break the high
         setup = sig.get("setup")
+        if NO_FOLLOW and setup and setup.get("until") and price is not None:
+            why = None
+            if now.strftime("%Y-%m-%d %H:%M") >= setup["until"]:
+                why = "the next candle did not cross the red high"
+            else:
+                if setup.get("open") is None:
+                    setup["open"] = float(price)
+                setup["min"] = min(setup.get("min", float(price)), float(price))
+                if setup["open"] <= setup["low"]:
+                    why = f"the next candle opened at {setup['open']:,.2f}, not above the red low {setup['low']:,.2f}"
+                elif setup["min"] < setup["low"] - NFT_POINTS:
+                    why = f"follow-through: {setup['min']:,.2f} is more than {NFT_POINTS:g} point below the red low {setup['low']:,.2f}"
+            if why:
+                sig["setup"], sig["greens"] = None, 0
+                signal_note(sig, f"setup {setup['t'][11:]} dropped (no follow-through rule): {why}", now)
+                setup = None
+                changed = True
+        # ---- entry at the live price
         if setup and price is not None:
             if now.time() > LAST_ENTRY:
                 sig["setup"] = None
@@ -409,6 +434,9 @@ class Runner:
             if ev == "setup":
                 s = sig["setup"]
                 s["symbol"] = (sig.get("watch") or {}).get("symbol")
+                s["until"] = (b["t"] + dt.timedelta(minutes=2 * tf)).strftime("%Y-%m-%d %H:%M")   # the end of the candle after the red
+                if price is not None and now < b["t"] + dt.timedelta(minutes=2 * tf):
+                    s["open"] = s["min"] = float(price)       # the next candle's price as the red closes (its open)
                 if sig.get("replay") and b is not bars[-1]:
                     sig["setup"] = None                    # an older red candle of a call just switched to: not taken
                     continue
