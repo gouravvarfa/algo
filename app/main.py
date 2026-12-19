@@ -534,7 +534,9 @@ async def one_red_view(request: Request):
     async with _one_red_lock():
         st = one_red.load_state()
         u = one_red.user_state(st, me["id"])
-    return one_red.view(st, u, one_red_runner, now_ist().date())
+        today = now_ist().date()
+        cmp = one_red.compare(st, me["id"], one_red_runner, today)     # the 3 / 5 / 15-minute books side by side (owner, 19 Dec 2026)
+    return {**one_red.view(st, u, one_red_runner, today), "compare": cmp}
 
 
 @app.get("/api/one-red/chart")
@@ -595,7 +597,8 @@ async def one_red_settings(body: OneRedSettings, request: Request):
             u["enabled"] = body.enabled
             one_red.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
         one_red.save_state(st)
-    return one_red.view(st, u, one_red_runner, now.date())
+        cmp = one_red.compare(st, me["id"], one_red_runner, now.date())
+    return {**one_red.view(st, u, one_red_runner, now.date()), "compare": cmp}
 
 
 @app.get("/api/auto-picks")

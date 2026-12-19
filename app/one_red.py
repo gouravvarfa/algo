@@ -22,6 +22,13 @@ ATM call; it changes to the new ATM only when no setup is waiting. Entry = the c
 low; levels 1:1.5, 1:2, 1:3 ... in premium; lots = risk / (stop points x lot) (no delta: the points are the call's own). Trades opened
 before the change (basis missing) finish on the NIFTY rules.
 
+ADDED 19 Dec 2026 (owner: "3 minute ka toh chal raha hai abb 5 minute 15 minute bhi add kardo tool me sab ek sath chalenge taki end of the
+month pata chalga ... bina kisi filter ke"): the same rules also run, side by side and independently, on the ATM call's 5-minute and
+15-minute premium candles (TIMEFRAMES). Each timeframe has its own setup, watched call and paper trades (3-minute: st["signal"] and the
+person's own position / trades, as before; 5 and 15: st["signals"]["5" / "15"] and the person's books["5" / "15"]). The person's switch,
+capital and risk % apply to all three. No filter on any of them. The page compares them from the day they started, with the estimated
+charges (est_costs) taken off, since the paper P&L itself is before charges.
+
 The signal is the market's (one for everybody); each person has their own switch, capital, risk % and paper trades.
 PAPER ONLY: fills are the call's live tick price; nothing here sends an order to any broker.
 Candles are built from the live tick feed: after an app restart the green run counts again from the restart (no candle is guessed).
@@ -52,26 +59,31 @@ RR = FIRST_LEVEL                       # the first level (shown on a setup); the
 SESSION_OPEN, LAST_ENTRY, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 0), dt.time(15, 15), dt.time(15, 30)
 SWITCH_POINTS = 40                     # the watched call moves to the new ATM only once NIFTY is this far from its strike (strikes are 50 apart)
 POLL_SECONDS = 1.0                    # the break of the red high is looked for every second
+TIMEFRAMES = (3, 5, 15)                # candle sizes run side by side (owner, 19 Dec 2026); 3 is the original one
 
 
 # ------------------------------------------------------------------------------------------------------------------ pure rules (tested)
 def three_min_bars(minutes: list[tuple], day: dt.date, now: dt.datetime) -> list[dict]:
-    """Completed 3-minute candles of `day` (09:15, 09:18, ...) from 1-minute bars (t, o, h, l, c). A candle counts only once its 3 minutes are
-    over (its end <= now)."""
+    return tf_bars(minutes, day, now, 3)
+
+
+def tf_bars(minutes: list[tuple], day: dt.date, now: dt.datetime, tf: int) -> list[dict]:
+    """Completed tf-minute candles of `day` (09:15, 09:15 + tf, ...) from 1-minute bars (t, o, h, l, c). A candle counts only once its tf minutes
+    are over (its end <= now)."""
     out: dict[dt.datetime, dict] = {}
     for m in minutes:
         t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
         if t.date() != day or not (SESSION_OPEN <= t.time() < SESSION_CLOSE):
             continue
-        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // 3
-        start = dt.datetime.combine(day, SESSION_OPEN) + dt.timedelta(minutes=3 * k)
+        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // tf
+        start = dt.datetime.combine(day, SESSION_OPEN) + dt.timedelta(minutes=tf * k)
         b = out.get(start)
         if b is None:
             out[start] = {"t": start, "open": m[1], "high": m[2], "low": m[3], "close": m[4]}
         else:
             b["high"], b["low"], b["close"] = max(b["high"], m[2]), min(b["low"], m[3]), m[4]
     now = now.replace(tzinfo=None) if now.tzinfo else now
-    return [b for s, b in sorted(out.items()) if s + dt.timedelta(minutes=3) <= now]
+    return [b for s, b in sorted(out.items()) if s + dt.timedelta(minutes=tf) <= now]
 
 
 def sizing(capital: float, risk_pct: float, entry: float, stop: float, lot: int, premium: float | None, delta: float = DELTA) -> dict:
@@ -88,8 +100,8 @@ def sizing(capital: float, risk_pct: float, entry: float, stop: float, lot: int,
             "target": round(entry + RR * pts, 2), "cash_capped": lots < by_risk}
 
 
-def on_bar(sig: dict, bar: dict, flat: bool) -> str | None:
-    """One completed 3-minute candle through the setup machine. sig: {greens, setup}. `flat` = nobody holds a One Red trade.
+def on_bar(sig: dict, bar: dict, flat: bool, tf: int = 3) -> str | None:
+    """One completed tf-minute candle through the setup machine. sig: {greens, setup}. `flat` = nobody holds a One Red trade.
     Returns 'setup', 'cancel' or None."""
     green, red = bar["close"] > bar["open"], bar["close"] < bar["open"]
     if sig.get("setup"):
@@ -104,7 +116,7 @@ def on_bar(sig: dict, bar: dict, flat: bool) -> str | None:
     if green:
         sig["greens"] = sig.get("greens", 0) + 1
     elif red:
-        ok = sig.get("greens", 0) >= MIN_GREENS and bar["high"] > bar["low"] and (bar["t"] + dt.timedelta(minutes=3)).time() <= LAST_ENTRY
+        ok = sig.get("greens", 0) >= MIN_GREENS and bar["high"] > bar["low"] and (bar["t"] + dt.timedelta(minutes=tf)).time() <= LAST_ENTRY
         sig["greens"] = 0
         if ok:
             sig["setup"] = {"t": bar["t"].strftime("%Y-%m-%d %H:%M"), "high": bar["high"], "low": bar["low"]}
@@ -167,6 +179,14 @@ def trail(p: dict, price: float) -> list[int]:
     return hit
 
 
+def est_costs(entry: float, exit_: float, qty: int) -> dict:
+    """Estimated costs of one round trip (the same model as the backtests): STT 0.1% of the sell, exchange 0.03503% of buy + sell, Rs 40
+    brokerage, GST 18% on exchange + brokerage, stamp 0.003% of the buy; slippage 1 point a unit (0.5 in, 0.5 out: paper fills at the tick)."""
+    ex = 0.0003503 * (entry + exit_) * qty
+    charges = 0.001 * exit_ * qty + ex + 40 + 0.18 * (ex + 40) + 0.00003 * entry * qty
+    return {"charges": round(charges, 2), "slippage": round(1.0 * qty, 2)}
+
+
 def pick_expiry(expiries: list[dt.date], today: dt.date) -> dt.date | None:
     """The nearest weekly expiry; on the expiry day itself the next one."""
     fut = sorted(e for e in expiries if e > today)
@@ -197,6 +217,27 @@ def user_state(st: dict, uid: str) -> dict:
     u.setdefault("trades", [])
     u.setdefault("log", [])
     return u
+
+
+def signal_of(st: dict, tf: int) -> dict:
+    """The market's setup state of one timeframe: 3 -> st["signal"] (as before); 5 / 15 -> st["signals"]["5" / "15"]."""
+    if tf == 3:
+        return st.setdefault("signal", {})
+    return st.setdefault("signals", {}).setdefault(str(tf), {})
+
+
+def book(st: dict, uid: str, tf: int) -> dict:
+    """A person's paper book of one timeframe: 3 -> the person's own record (as before); 5 / 15 -> u["books"]["5" / "15"], which takes the
+    person's switch, capital and risk % (one setting for all three)."""
+    u = user_state(st, uid)
+    if tf == 3:
+        return u
+    b = u.setdefault("books", {}).setdefault(str(tf), {})
+    b.setdefault("position", None)
+    b.setdefault("trades", [])
+    b.setdefault("log", [])
+    b["enabled"], b["capital"], b["risk_pct"] = u.get("enabled", False), u["capital"], u["risk_pct"]
+    return b
 
 
 def note(u: dict, msg: str, now: dt.datetime) -> None:
@@ -280,10 +321,10 @@ class Runner:
             return None
         return {"strike": k, "token": c["strikes"][k]["token"], "symbol": c["strikes"][k]["symbol"], "expiry": c["expiry"], "ltp": float(ltp), "lot": c["lot"]}
 
-    def watch(self, st: dict, now: dt.datetime) -> dict | None:
+    def watch(self, st: dict, now: dt.datetime, tf: int = 3) -> dict | None:
         """The call whose premium chart makes the setups: the ATM call; it moves to a new ATM strike only while no setup waits.
         A switch counts the green run again from that call's candles (an older setup on it is not taken)."""
-        sig = st.setdefault("signal", {})
+        sig = signal_of(st, tf)
         today = now.date().isoformat()
         if sig.get("day") != today:
             sig.update({"day": today, "greens": 0, "setup": None, "last_bar": None, "watch": None})
@@ -292,21 +333,22 @@ class Runner:
         if a and a.get("token") and (w is None or (w["token"] != a["token"] and far and not sig.get("setup"))):
             sig["watch"] = w = {k: a[k] for k in ("strike", "token", "symbol", "expiry", "lot")}
             sig.update({"greens": 0, "last_bar": None, "replay": True})
-            signal_note(sig, f"watching {w['symbol']} (the ATM call now): its 3-minute premium candles make the setups", now)
-        self.watch_now = w
+            signal_note(sig, f"watching {w['symbol']} (the ATM call now): its {tf}-minute premium candles make the setups", now)
+        if tf == 3:
+            self.watch_now = w
         return w
 
-    async def step(self, st: dict, now: dt.datetime, price: float | None, bars: list[dict]) -> bool:
+    async def step(self, st: dict, now: dt.datetime, price: float | None, bars: list[dict], tf: int = 3) -> bool:
         """One poll: exits, an entry at the live price, then any newly completed 3-minute candles. price / bars = the watched call's
         premium and candles (signal["watch"]). Returns True when the state changed."""
-        sig = st.setdefault("signal", {})
+        sig = signal_of(st, tf)
         today = now.date().isoformat()
         changed = False
         if sig.get("day") != today:
             sig.update({"day": today, "greens": 0, "setup": None, "last_bar": None, "watch": None})
             changed = True
         nifty = self.ltp()
-        users = [user_state(st, uid) for uid in list(st.get("users", {}))]
+        users = [book(st, uid, tf) for uid in list(st.get("users", {}))]
         # ---- exits, read on NIFTY (every open paper trade, also when its owner switched off)
         for u in users:
             p = u.get("position")
@@ -360,7 +402,7 @@ class Runner:
             if sig.get("last_bar") and key <= sig["last_bar"]:
                 continue
             had = sig.get("setup")
-            ev = on_bar(sig, b, flat)
+            ev = on_bar(sig, b, flat, tf)
             sig["last_bar"] = key
             changed = True
             if ev == "setup":
@@ -416,13 +458,19 @@ class Runner:
             except Exception as exc:
                 log.debug("one red: ATM refresh failed: %s", exc)
         st = load_state()
-        before = ((st.get("signal") or {}).get("watch") or {}).get("token"), (st.get("signal") or {}).get("day")
-        w = self.watch(st, now)
-        moved = ((w or {}).get("token"), st["signal"].get("day")) != before
-        if w is not None:
-            self.pin(w["token"])
-        bars = three_min_bars(self.feed.builder.minutes(w["token"]), now.date(), now) if w else []
-        if await self.step(st, now, self.ltp(w["token"]) if w else None, bars) or moved:
+        dirty = "compare_from" not in st
+        st.setdefault("compare_from", now.date().isoformat())      # the day the 3 / 5 / 15 comparison started
+        for tf in TIMEFRAMES:
+            sig = signal_of(st, tf)
+            before = (sig.get("watch") or {}).get("token"), sig.get("day")
+            w = self.watch(st, now, tf)
+            moved = ((w or {}).get("token"), sig.get("day")) != before
+            if w is not None:
+                self.pin(w["token"])
+            bars = tf_bars(self.feed.builder.minutes(w["token"]), now.date(), now, tf) if w else []
+            if await self.step(st, now, self.ltp(w["token"]) if w else None, bars, tf) or moved:
+                dirty = True
+        if dirty:
             save_state(st)
 
     async def loop(self) -> None:
@@ -656,6 +704,31 @@ def call_lines(st: dict, u: dict, ltp: float | None, today: dt.date) -> list[dic
         return [{"price": s["high"], "title": "BUY above", "color": "#2563eb"}, {"price": s["low"], "title": "SL", "color": "#d02d3c"},
                 {"price": round(s["high"] + RR * r, 2), "title": rr_text(1), "color": "#0a8a58"}]
     return []
+
+
+def compare(st: dict, uid: str, runner: Runner | None, today: dt.date) -> dict:
+    """The 3 / 5 / 15-minute books side by side, from the day the comparison started: trades, wins, P&L before and after estimated costs,
+    the setup waiting and the open trade now, and each one's trades (owner, 19 Dec 2026: "end of the month pata chalega kaise result deta hai")."""
+    since = st.get("compare_from") or today.isoformat()
+    rows = []
+    for tf in TIMEFRAMES:
+        sig, b = signal_of(st, tf), book(st, uid, tf)
+        live = sig.get("day") == today.isoformat()
+        tr = [t for t in b.get("trades", []) if t["entered"][:10] >= since]
+        cost = [est_costs(t["entry"], t["exit"], t["qty"]) for t in tr]
+        gross = sum(t["pnl"] for t in tr)
+        ch, sl = sum(c["charges"] for c in cost), sum(c["slippage"] for c in cost)
+        p = b.get("position")
+        ltp = runner.ltp(p["token"]) if (p and runner is not None) else None
+        s = sig.get("setup") if live else None
+        rows.append({"tf": tf, "count": len(tr), "wins": sum(1 for t in tr if t["pnl"] > 0), "gross": round(gross, 2), "charges": round(ch, 2),
+                     "slippage": round(sl, 2), "net": round(gross - ch - sl, 2), "greens": sig.get("greens", 0) if live else 0,
+                     "watch": (sig.get("watch") or {}).get("symbol") if live else None,
+                     "setup": {"t": s["t"], "high": s["high"], "low": s["low"]} if s else None,
+                     "position": ({**{k: p.get(k) for k in ("entered", "symbol", "entry", "stop", "target", "lots", "qty", "lock", "next")}, "ltp": ltp,
+                                   "open_pnl": round((ltp - p["entry"]) * p["qty"], 2) if ltp else None} if p else None),
+                     "trades": [{**t, **est_costs(t["entry"], t["exit"], t["qty"])} for t in tr[:200]]})
+    return {"since": since, "rows": rows}
 
 
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:

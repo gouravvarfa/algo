@@ -284,3 +284,75 @@ def test_call_lines_in_premium():
     assert [(x["title"], x["price"]) for x in R.call_lines({}, u, 135.0, DAY)] == [("BUY 94 lots (6110)", 110.5), ("SL 1:2 locked", 131.5), ("1:3", 142.0)]
     st = {"signal": {"day": DAY.isoformat(), "setup": {"high": 110.0, "low": 100.0}}}
     assert [(x["title"], x["price"]) for x in R.call_lines(st, {}, 105.0, DAY)] == [("BUY above", 110.0), ("SL", 100.0), ("1:1.5", 125.0)]
+
+
+# ---- 5 and 15 minutes beside 3 (owner, 19 Dec 2026: "3 minute ka toh chal raha hai abb 5 minute 15 minute bhi add kardo ... bina kisi filter ke")
+def test_tf_bars_build_5_and_15_minute_candles_from_0915():
+    mins = [(T(9, 15) + dt.timedelta(minutes=i), 100 + i, 101 + i, 99 + i, 100.5 + i) for i in range(20)]
+    b5 = R.tf_bars(mins, DAY, T(9, 35), 5)
+    assert [x["t"] for x in b5] == [T(9, 15), T(9, 20), T(9, 25), T(9, 30)]
+    assert (b5[0]["open"], b5[0]["high"], b5[0]["low"], b5[0]["close"]) == (100, 105, 99, 104.5)
+    assert [x["t"] for x in R.tf_bars(mins, DAY, T(9, 34, 59), 15)] == [T(9, 15)]        # 09:30 candle not over yet
+    assert R.three_min_bars(mins, DAY, T(9, 21)) == R.tf_bars(mins, DAY, T(9, 21), 3)
+
+
+def test_no_setup_whose_candle_ends_after_1500_on_any_timeframe():
+    sig = {"greens": 1}
+    assert R.on_bar(sig, bar(14, 45, 110, 112, 100, 105), True, 15) == "setup"            # ends 15:00
+    sig = {"greens": 1}
+    assert R.on_bar(sig, bar(14, 50, 110, 112, 100, 105), True, 15) is None               # would end 15:05
+    sig = {"greens": 1}
+    assert R.on_bar(sig, bar(14, 55, 110, 112, 100, 105), True, 5) == "setup"
+
+
+def test_5_and_15_minute_books_trade_on_their_own():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    r.prices["111"], r.prices[R.TOKEN] = 105, 26100.0
+    r.atm_now = dict(r.call)
+    for tf in (3, 5):
+        r.watch(st, T(9, 25, 1), tf)
+    b5 = [bar(9, 15, 100, 104, 99, 103), bar(9, 20, 109, 110, 100, 105)]                    # green, then red: a 5-minute setup
+    asyncio.run(r.step(st, T(9, 25, 1), 105, b5, 5))
+    asyncio.run(r.step(st, T(9, 25, 1), 105, [], 3))
+    assert st["signals"]["5"]["setup"]["high"] == 110 and not st["signal"].get("setup")
+    asyncio.run(r.step(st, T(9, 26), 110.5, [], 5))                                          # the 5-minute book buys; the 3-minute one does not
+    asyncio.run(r.step(st, T(9, 26), 110.5, [], 3))
+    p5 = u["books"]["5"]["position"]
+    assert p5["entry"] == 110.5 and p5["stop"] == 100 and u["position"] is None
+    assert p5["lots"] == R.sizing(10_000_000, 1.0, 110.5, 100, 65, 110.5, delta=1.0)["lots"]
+    r.prices["111"] = 99
+    asyncio.run(r.step(st, T(9, 40), 99, [], 5))
+    t = u["books"]["5"]["trades"][0]
+    assert u["books"]["5"]["position"] is None and t["why"] == "STOP" and u["trades"] == []
+
+
+def test_a_switched_off_person_gets_no_5_or_15_minute_entry():
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    st["signals"] = {"15": {"day": DAY.isoformat(), "greens": 0, "setup": {"t": "2026-12-21 10:00", "high": 110, "low": 100},
+                            "last_bar": "2026-12-21 10:00", "watch": dict(WATCH)}}
+    r.prices["111"] = 111
+    asyncio.run(r.step(st, T(10, 20), 111, [], 15))
+    assert u["books"]["15"]["position"] is None and st["signals"]["15"]["setup"] is None
+
+
+def test_est_costs_match_the_backtest_model():
+    c = R.est_costs(152.3, 164.5, 22035)                    # the 18 Dec 09:54 paper trade
+    assert round(c["charges"]) == 6658 and c["slippage"] == 22035
+
+
+def test_compare_counts_each_book_from_the_start_day_after_costs():
+    st = {"users": {}, "compare_from": "2026-12-21"}
+    u = R.user_state(st, "u1")
+    t = lambda d, e, x, q: {"id": d, "entered": f"{d} 10:00:00", "exited": f"{d} 10:30:00", "symbol": "C", "entry": e, "exit": x, "qty": q, "lots": q // 65,
+                            "pnl": round((x - e) * q, 2), "why": "STOP"}
+    u["trades"] = [t("2026-12-21", 100, 110, 650), t("2026-12-18", 100, 90, 650)]          # the 18th is before the start: left out
+    R.book(st, "u1", 15)["trades"] = [t("2026-12-21", 100, 95, 1300)]
+    out = R.compare(st, "u1", None, DAY)
+    r3, r5, r15 = out["rows"]
+    assert (r3["tf"], r3["count"], r3["wins"], r3["gross"]) == (3, 1, 1, 6500.0) and r5["count"] == 0
+    c = R.est_costs(100, 110, 650)
+    assert r3["net"] == round(6500 - c["charges"] - c["slippage"], 2)
+    assert r15["gross"] == -6500.0 and r15["net"] < r15["gross"] and r15["trades"][0]["slippage"] == 1300

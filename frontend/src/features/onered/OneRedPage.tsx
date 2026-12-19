@@ -12,7 +12,14 @@ interface Trade { id: string; entered: string; exited: string; symbol: string; e
   lots: number; qty: number; why: string; pnl: number; premium_rs: number; risk_rs: number; stop: number; level?: number }
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; nifty: number | null; greens: number; setup: Plan | null
   position: Pos | null; trades: Trade[]; booked: number; wins: number; count: number; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]
-  rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number }; watch?: string | null }
+  rules: { min_greens: number; rr: number; last_entry: string; exit_at: string; delta: number }; watch?: string | null; compare?: Compare }
+
+interface CmpTrade extends Trade { charges: number; slippage: number }
+interface CmpRow { tf: number; count: number; wins: number; gross: number; charges: number; slippage: number; net: number; greens: number; watch: string | null
+  setup: { t: string; high: number; low: number } | null
+  position: { entered: string; symbol: string; entry: number; stop: number; target: number; lots: number; qty: number; lock: string | null; next: string; ltp: number | null; open_pnl: number | null } | null
+  trades: CmpTrade[] }
+interface Compare { since: string; rows: CmpRow[] }
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 interface Line { price: number; title: string; color: string }
@@ -110,6 +117,60 @@ const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
 const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
 
+/** 3, 5 and 15-minute One Red side by side, no filter, from the day they started (owner, 19 Dec 2026: "sab ek sath chalenge taki end of the
+ * month pata chalega kaise result deta hai"). Net = paper P&L minus the estimated charges and slippage (the paper P&L is before charges). */
+function TimeframeCompare({ c }: { c: Compare }) {
+  const [tf, setTf] = useState(5)
+  const sel = c.rows.find((r) => r.tf === tf)
+  const best = Math.max(...c.rows.map((r) => r.net))
+  return (
+    <div className="card" style={{ borderLeft: '4px solid #7c3aed' }}>
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <h3 style={{ margin: 0 }}>3 vs 5 vs 15 minute · same rules, no filter · PAPER</h3>
+        <span className="sub">from {c.since} · each timeframe has its own setup and trade · same switch, capital and risk</span>
+      </div>
+      <div style={{ overflowX: 'auto', marginTop: 8 }}>
+        <table className="table">
+          <thead><tr><th>Candle</th><th>Now</th><th>Trades / wins</th><th>Win %</th><th>P&amp;L (paper)</th><th>Charges (est.)</th><th>Slippage (est.)</th><th>Net after costs</th></tr></thead>
+          <tbody>{c.rows.map((r) => (
+            <tr key={r.tf} style={r.count && r.net === best ? { background: 'rgba(10,138,88,0.08)' } : undefined}>
+              <td><b>{r.tf} min</b></td>
+              <td>{r.position ? <span>OPEN {r.position.symbol} {r.position.lots} lots @ {num(r.position.entry)} · now {num(r.position.ltp)} · SL {num(r.position.stop)}
+                {r.position.lock ? ` (${r.position.lock} locked)` : ''} · <b style={{ color: tone(r.position.open_pnl) }}>{rs(r.position.open_pnl)}</b></span>
+                : r.setup ? <span>Setup {r.setup.t.slice(11)}: BUY above {num(r.setup.high)}, SL {num(r.setup.low)}</span>
+                : <span className="sub">waiting · green run {r.greens}</span>}</td>
+              <td>{r.count} / {r.wins}</td>
+              <td>{r.count ? `${Math.round((100 * r.wins) / r.count)}%` : '–'}</td>
+              <td style={{ color: tone(r.gross), fontWeight: 600 }}>{rs(r.gross)}</td>
+              <td>{rs(-r.charges)}</td>
+              <td>{rs(-r.slippage)}</td>
+              <td style={{ color: tone(r.net), fontWeight: 700, fontSize: 15 }}>{rs(r.net)}</td></tr>))}</tbody>
+        </table>
+      </div>
+      <p className="sub" style={{ marginTop: 6 }}>Charges = STT 0.1% on the sell, exchange 0.035%, ₹40 brokerage, GST 18%, stamp 0.003%. Slippage = 1 point a unit (0.5 in, 0.5 out). Estimates, as in the backtests.</p>
+      <div className="row" style={{ gap: 8, marginTop: 10, alignItems: 'center' }}>
+        <b>Trades of:</b>
+        {[5, 15].map((x) => <button key={x} className={x === tf ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{x} min</button>)}
+        <span className="sub">(3-minute trades are in the History below)</span>
+      </div>
+      {!sel || sel.trades.length === 0 ? <p className="sub">No {tf}-minute trade yet.</p> : (
+        <div style={{ overflowX: 'auto', marginTop: 8 }}>
+          <table className="table">
+            <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Call</th><th>Lots (qty)</th><th>Buy @</th><th>Sell @</th><th>Result</th><th>P&amp;L</th><th>Costs (est.)</th><th>Net</th></tr></thead>
+            <tbody>{sel.trades.map((t) => (
+              <tr key={t.id}>
+                <td>{t.entered.slice(5, 10)}</td><td>{t.entered.slice(11, 19)}</td><td>{t.exited.slice(11, 19)}</td><td>{t.symbol}</td>
+                <td>{t.lots} ({t.qty})</td><td>{num(t.entry)}</td><td>{num(t.exit)}</td>
+                <td>{t.why === 'STOP' ? 'Stop-loss' : t.why.startsWith('TRAIL') ? `Trail ${t.why.slice(6)} locked` : t.why === '15:15' ? '15:15 exit' : t.why}</td>
+                <td style={{ color: tone(t.pnl), fontWeight: 600 }}>{rs(t.pnl)}</td><td>{rs(-(t.charges + t.slippage))}</td>
+                <td style={{ color: tone(t.pnl - t.charges - t.slippage), fontWeight: 700 }}>{rs(t.pnl - t.charges - t.slippage)}</td></tr>))}</tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** One Red (owner, 18 Dec 2026): NIFTY 3-minute "2+ greens then one red" setups, BUY the NIFTY ATM call above the red high.
  * Lots = risk% of the capital / (ATM delta x stop points x lot), shown the moment a setup forms. PAPER only. */
 export default function OneRedPage() {
@@ -155,8 +216,10 @@ export default function OneRedPage() {
         </div>
       </div>
 
+      {d.compare && <TimeframeCompare c={d.compare} />}
+
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Setup now</h3>
+        <h3 style={{ marginTop: 0 }}>Setup now (3 min)</h3>
         {!s ? <p className="sub">No setup: waiting for {d.rules.min_greens}+ green 3-minute candles followed by one red.</p> : (
           <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
             <div><div className="sub">Red candle</div><b>{s.t.slice(11)}</b></div>
