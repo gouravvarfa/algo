@@ -124,7 +124,7 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
-SCAN_V = 7                          # raise when the scan's rules change: the evening job then runs once more the same day
+SCAN_V = 8                          # raise when the scan's rules change: the evening job then runs once more the same day
 NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
 
 
@@ -149,8 +149,9 @@ def buy_setup(symbol: str, df: pd.DataFrame) -> Setup | None:
         last.exit_date = None                                            # the engine closes an open trade at the last bar as END_OF_BACKTEST: it is open
     close, n = closes[-1], len(closes)
     if last is not None and last.exit_date is None and last.direction == "BUY":
-        return Setup(symbol, "BUY", None, close, None, 0, wk, as_of=dates[-1].date().isoformat(), bt=backtest(symbol, df),
-                     entry=round(float(last.entry_price), 2), since=last.entry_date.date().isoformat())
+        return Setup(symbol, "BUY", None, close, None, 0, wk, round(float(last.active_stop), 2) if last.active_stop is not None else None,
+                     as_of=dates[-1].date().isoformat(), bt=backtest(symbol, df),
+                     entry=round(float(last.entry_price), 2), since=last.entry_date.date().isoformat())   # stop: that BUY's own stop (sizes the lots)
     if last is not None and last.exit_date is None:                      # in a SELL: the BUY point is its trailing stop
         point = float(last.active_stop)
         try:
@@ -512,6 +513,17 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
     adopt(group, owner, st, set(picked))
     for sym in [x for x in picked if x in benched]:
         picked.pop(sym)
+    for inst in auto_instruments(group, owner):                          # 1b) a FLAT Auto stock on the list with other lots than 1 % risk gives: re-added
+        p = picked.get(inst.symbol)
+        if p is None or (group.snapshots.get(inst.id) or {}).get("position"):
+            continue
+        ref = p.get("point") if p.get("point") is not None else p.get("close")
+        lot = getattr(inst, "lot_size", None) or ((inst.quantity or 0) // (getattr(inst, "lots", None) or 1)) or None
+        want = lots_for(ref, p.get("stop"), lot) if lot else None
+        if want and want != (getattr(inst, "lots", None) or 1):
+            bank_pnl(st, inst, group.snapshots.get(inst.id) or {})
+            group.remove(inst.id, owner=owner)
+            _log(st, f"{inst.symbol}: {getattr(inst, 'lots', None) or 1} lot(s) -> {want} for 1 % risk (flat, so it is added again with them)")
     have = {i.symbol for i in group.instruments.values() if i.owner == owner}
     used = 0.0
     for inst in auto_instruments(group, owner):
@@ -529,13 +541,14 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         if not lot:
             _log(st, f"{sym} skipped: no futures contract found")
             continue
-        n = lots_for(p.get("point"), p.get("stop"), lot)
+        ref = p.get("point") if p.get("point") is not None else p.get("close")          # a BUY already on: from today's close to its stop
+        n = lots_for(ref, p.get("stop"), lot)
         if n == 0:
-            _log(st, f"{sym} skipped: one lot risks ~₹{(p['point'] - p['stop']) * lot:,.0f} to the first stop, above ₹{RISK_CAP:,.0f} (1 % of capital)")
+            _log(st, f"{sym} skipped: one lot risks ~₹{(ref - p['stop']) * lot:,.0f} to the stop, above ₹{RISK_CAP:,.0f} (1 % of capital)")
             continue
         n = n or 1
         margin = p["close"] * lot * n * MARGIN_RATE
-        risk = (p["point"] - p["stop"]) * lot * n if n and p.get("stop") is not None and p.get("point") is not None and p["point"] > p["stop"] else None
+        risk = (ref - p["stop"]) * lot * n if p.get("stop") is not None and ref is not None and ref > p["stop"] else None
         order = list(picked)
         rank = order.index(sym)
         rank_of = lambda i: order.index(i.symbol) if i.symbol in picked else len(order)          # no longer picked = the lowest rank
@@ -572,9 +585,10 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         st.setdefault("auto_since", {})[inst.id] = dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M")
         where = (f"BUY point {p['point']}, {p['distance_pct']}% below" if p.get("point") is not None else "its BUY signal already came, waits for the next")
         orr = p.get("one_red") or {}
+        where = where if p.get("point") is not None else f"a Top Bottom BUY is on since {p.get('since')} (the engine takes the next BUY)"
         _log(st, f"{sym} added (paper, Only BUY, {n} lot{'s' if n > 1 else ''}): One Red {orr.get('status') or ''} red {orr.get('red_date') or ''}, "
                  f"close {p['close']}, {where}, sector {', '.join(p['sectors'])}, "
-                 + (f"risk ~₹{risk:,.0f}, " if risk is not None else "risk not known (BUY already on): 1 lot, ") + f"margin ~₹{margin:,.0f}")
+                 + (f"risk ~₹{risk:,.0f}, " if risk is not None else "risk not known: 1 lot, ") + f"margin ~₹{margin:,.0f}")
 
 
 def adopt(group, owner: str, st: dict, picked: set) -> bool:
@@ -749,7 +763,8 @@ async def loop(group) -> None:
     while True:
         try:
             now = dt.datetime.now(IST)
-            if not load_state().get("one_red_as_of"):
+            _s = load_state()
+            if not _s.get("one_red_as_of") or _s.get("scan_v") != SCAN_V:
                 # the first time ever (owner, 21 Dec 2026: "jo jo one red me hai unhe lekar aajao"): the newest file is applied at once, market
                 # hours or not; from then on only a newer trading day's file, in the evening / night window below
                 await run_once(group, first=True)
