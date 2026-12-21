@@ -36,7 +36,7 @@ export default function AutoStocksPage() {
       <div className="row" style={{ alignItems: 'center', gap: 24, flexWrap: 'wrap', justifyContent: 'space-between' }}>
         <div>
           <h2 style={{ margin: 0 }}>Auto Stocks · PAPER · Only BUY · Top Bottom</h2>
-          <div className="sub">The server picks the Best stocks of the strong sectors every trading day after {d.caps.run_after}; each one runs the Top Bottom strategy here on its own.</div>
+          <div className="sub">The stocks come from the scanner's One Red list (daily, F&O, leading sector), updated every trading day once the scanner's file is out (~19:00); each one runs the Top Bottom strategy here on its own. ₹1 crore capital, 1% risk a stock.</div>
         </div>
         <div className="row" style={{ gap: 8 }}>
           <a className="btn" href={d.report_link ?? '/api/auto-picks/report.pdf'} target="_blank" rel="noreferrer">PDF report</a>

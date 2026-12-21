@@ -63,34 +63,121 @@ class FakeGroup:
         return True
 
     async def add(self, sym, typ, tf, size, lb, owner=None, long_only=False, auto=False):
-        assert typ == "FUTURE" and tf == "1D" and size == 1 and long_only and auto
-        inst = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner=owner, auto=True, quantity=100, lots=1)
+        assert typ == "FUTURE" and tf == "1D" and size >= 1 and long_only and auto
+        inst = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner=owner, auto=True, quantity=100 * size, lots=size)
         self.instruments[inst.id] = inst
         self.added.append(sym)
+        self.sizes = {**getattr(self, "sizes", {}), sym: size}
         return inst
 
 
-def test_apply_adds_within_the_margin_cap_and_never_forces_an_open_buy_out(monkeypatch):
+def _contracts(monkeypatch, lot=100):
+    async def contracts(sym):
+        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=lot)]
+    from app.providers import angelone_scrip_master
+    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
+
+
+def test_apply_one_red_list_sizes_lots_for_1pct_risk_and_drops_flat_ones_off_the_list(monkeypatch):
+    """Owner, 21 Dec 2026: Rs 1 crore, 1 % risk a stock; old Auto stocks off the One Red list go once flat; an open BUY stays."""
     g = FakeGroup()
     g.instruments["i-OLD"] = SimpleNamespace(id="i-OLD", symbol="OLD", owner="o", auto=True, quantity=100)
     g.instruments["i-OPEN"] = SimpleNamespace(id="i-OPEN", symbol="OPEN", owner="o", auto=True, quantity=100)
     g.instruments["i-MINE"] = SimpleNamespace(id="i-MINE", symbol="MINE", owner="o", auto=False, quantity=100)
     g.snapshots = {"i-OPEN": {"position": {"direction": "BUY"}, "ltp": 1000.0}, "i-OLD": {"position": None, "ltp": 10.0}}
-
-    async def contracts(sym):
-        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
-    from app.providers import angelone_scrip_master
-    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
-    pick = lambda s, close: {"symbol": s, "point": close * 1.02, "close": close, "stop": close * 1.02 - 5, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["pharma"]}
-    # OPEN uses ~20k margin; A (~400k) and B (~1.4M) fit under 20 lakh, C (~600k) does not; MINE is the owner's own and stays theirs
-    res = {"picks": [pick("A", 20000.0), pick("B", 70000.0), pick("C", 30000.0), pick("MINE", 100.0)]}
+    _contracts(monkeypatch)
+    pick = lambda s, close, risk_pts: {"symbol": s, "point": close, "close": close, "stop": close - risk_pts, "distance_pct": 0.0, "weekly_rsi": 65, "sectors": ["Pharma"]}
+    res = {"picks": [pick("A", 1000.0, 50.0),        # Rs 5,000 a lot to the stop -> 20 lots (Rs 1 lakh)
+                     pick("B", 1000.0, 2000.0),      # one lot risks Rs 2 lakh: skipped
+                     pick("C", 50000.0, 10.0),       # 100 lots: margin ~Rs 10 crore, above the Rs 1 crore cap
+                     pick("MINE", 100.0, 5.0)]}
     st = {"log": []}
     asyncio.run(ap.apply(g, "o", res, st))
-    assert g.removed == []                           # not picked any more, but the margin is not full: it stays, new ones are only added
+    assert g.removed == ["OLD"]                      # flat and off the list: out
     assert "i-OPEN" in g.instruments                 # open BUY: kept until its own stop
-    assert g.added == ["A", "B"]
-    assert any("C skipped: margin" in e["msg"] for e in st["log"])
-    assert g.instruments["i-MINE"].auto is False
+    assert g.added == ["A"] and g.sizes["A"] == 20
+    assert any("B skipped: one lot risks" in e["msg"] for e in st["log"]) and any("C skipped: margin" in e["msg"] for e in st["log"])
+    assert g.instruments["i-MINE"].auto is False     # the owner's own strategy stays theirs
+
+
+def test_lots_for_one_percent_risk():
+    assert ap.CAPITAL == 10_000_000 and ap.RISK_CAP == 100_000
+    assert ap.lots_for(1000.0, 950.0, 100) == 20
+    assert ap.lots_for(1000.0, 0.0, 100) == 1                                  # exactly Rs 1 lakh a lot: 1 lot
+    assert ap.lots_for(1000.0, 0.0, 200) == 0                                  # even one lot is too much
+    assert ap.lots_for(None, 950.0, 100) is None and ap.lots_for(1000.0, 1000.0, 100) is None
+
+
+def test_one_red_symbols_daily_new_or_waiting_fo_and_leading_only():
+    sig = lambda sym, **k: {"symbol": sym, "tf": "1d", "status": "new", "fno": True, "leading_sector": True, "sessions_ago": 0, **k}
+    data = {"signals": [sig("AAA", sessions_ago=3, status="waiting"), sig("BBB"), sig("WEEK", tf="1w"), sig("TRIG", status="triggered"),
+                        sig("CASH", fno=False), sig("LAG", leading_sector=False), sig("NOTFO"), sig("bbb", tf="1d")]}
+    got = [x["symbol"] for x in ap.one_red_symbols(data, {"AAA", "BBB", "WEEK", "TRIG", "CASH", "LAG"})]
+    assert got == ["BBB", "AAA"]                                               # newest red first; one per symbol
+
+
+def _run_once(monkeypatch, tmp_path, data, setup_ok=True, read_fails=False, switch_off_midway=False):
+    monkeypatch.setattr(ap, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(ap, "owner_id", lambda: "o")
+    monkeypatch.setattr(ap, "fo_symbols", lambda: ["AAA"])
+    monkeypatch.setattr(ap, "_last_trading_day", lambda now: dt.date(2026, 12, 21))
+    applied = []
+
+    async def fetch():
+        return data
+
+    async def fake_daily(provider, token_of, name, days, now):
+        if switch_off_midway:
+            st = ap.load_state(); st["enabled"] = False; ap.save_state(st)
+        if read_fails:
+            raise RuntimeError("source down")
+        return frame([100.0 + i for i in range(60)])
+
+    async def fake_apply(group, owner, result, st):
+        applied.append([p["symbol"] for p in result["picks"]])
+    monkeypatch.setattr(ap, "fetch_one_red", fetch)
+    monkeypatch.setattr(ap, "_daily", fake_daily)
+    monkeypatch.setattr(ap, "buy_setup", lambda sym, df: ap.Setup(sym, "FLAT", 110.0, 109.0, 0.9, 6, 65.0, 100.0) if setup_ok else None)
+    monkeypatch.setattr(ap, "apply", fake_apply)
+    monkeypatch.setattr(ap.asyncio, "sleep", lambda s: asyncio.sleep(0))
+    group = SimpleNamespace(sahi=None, angel=SimpleNamespace(provider=SimpleNamespace(resolve_equity=None)))
+    st = asyncio.run(ap.run_once(group))
+    return st, applied
+
+
+ONE = {"data_as_of": "2026-12-21", "signals": [{"symbol": "AAA", "tf": "1d", "status": "new", "fno": True, "leading_sector": True, "sector": "Pharma"}],
+       "leading_sectors": [{"key": "pharma", "label": "Pharma"}]}
+
+
+def test_run_once_applies_a_fresh_one_red_file(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, ONE)
+    assert applied == [["AAA"]] and st["last_day"] and st["one_red_as_of"] == "2026-12-21" and st["leading"] == "Pharma"
+
+
+def test_the_same_days_file_is_applied_once(monkeypatch, tmp_path):
+    _run_once(monkeypatch, tmp_path, ONE)
+    st, applied = _run_once(monkeypatch, tmp_path, ONE)
+    assert applied == []                                                       # read again 5 minutes later: already applied
+
+
+def test_run_once_waits_for_the_scanners_file_of_the_latest_day(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, {**ONE, "data_as_of": "2026-12-18"})
+    assert applied == [] and "last_day" not in st and "waiting for 2026-12-21" in st["log"][0]["msg"]
+
+
+def test_run_once_changes_nothing_when_no_candles_can_be_read(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, ONE, read_fails=True)
+    assert applied == [] and "last_day" not in st and "nothing changed" in st["log"][0]["msg"]
+
+
+def test_a_switch_off_while_the_list_is_read_wins(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, ONE, switch_off_midway=True)
+    assert applied == [] and st["enabled"] is False and ap.load_state()["enabled"] is False
+
+
+def test_a_switch_off_survives_a_run_whose_candles_fail(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, ONE, read_fails=True, switch_off_midway=True)
+    assert applied == [] and ap.load_state()["enabled"] is False
 
 
 def test_the_risk_cap_skips_a_far_stop(monkeypatch):
@@ -248,22 +335,14 @@ def test_after_a_breakeven_exit_only_a_newer_top_is_a_buy_point(monkeypatch):
 def test_a_better_ranked_new_pick_replaces_the_worst_flat_one_when_the_margin_is_full(monkeypatch):
     g = FakeGroup()
     for sym, pos in (("LOW", None), ("HELD", {"direction": "BUY"})):
-        g.instruments[f"i-{sym}"] = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner="o", auto=True, quantity=100)
-        g.snapshots[f"i-{sym}"] = {"position": pos, "ltp": 50000.0}                     # 10 lakh margin each: the 20 lakh cap is full
-
-    async def contracts(sym):
-        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
-    from app.providers import angelone_scrip_master
-    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
-    pick = lambda s, c=50000.0: {"symbol": s, "point": c * 1.02, "close": c, "stop": c * 1.02 - 5, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["it"]}
+        g.instruments[f"i-{sym}"] = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner="o", auto=True, quantity=500)
+        g.snapshots[f"i-{sym}"] = {"position": pos, "ltp": 50000.0}                     # Rs 50 lakh margin each: the Rs 1 crore cap is full
+    _contracts(monkeypatch)
+    pick = lambda s: {"symbol": s, "point": 50000.0, "close": 50000.0, "stop": 49000.0, "distance_pct": 0.0, "weekly_rsi": 65, "sectors": ["it"]}   # 1 lot
     st = {"log": []}
     asyncio.run(ap.apply(g, "o", {"picks": [pick("TOP"), pick("HELD"), pick("LOW")]}, st))
     assert g.removed == ["LOW"] and g.added == ["TOP"] and "i-HELD" in g.instruments          # the open BUY is never replaced
     assert any("LOW replaced by TOP" in e["msg"] for e in st["log"])
-    g.removed.clear(); g.added.clear()
-    g.snapshots["i-TOP"] = {"position": None, "ltp": 50000.0}
-    asyncio.run(ap.apply(g, "o", {"picks": [pick("TOP"), pick("HELD"), pick("NEW")]}, st))
-    assert g.removed == [] and g.added == []                                                # NEW ranks lower than every flat one: no swap
 
 
 def test_strength_against_nifty_needs_3_and_6_months_ahead_and_a_rising_line():
@@ -307,25 +386,7 @@ def test_the_one_pdf_report_builds_from_a_scan_state():
     assert auto_report.build({}, [], {"margin": 2e6, "risk": 1e5, "rsi": 60, "run_after": "19:30"})[:5] == b"%PDF-"     # before the first scan
 
 
-def test_old_stocks_stay_while_the_margin_has_room_and_only_10_session_old_flat_ones_make_room(monkeypatch):
-    today = dt.datetime.now(ap.IST).date()
-    g = FakeGroup()
-    recent = (today - dt.timedelta(days=5)).isoformat() + "T19:40:00"
-    old = (today - dt.timedelta(days=20)).isoformat() + "T19:40:00"
-    for sym, added in (("NEWISH", recent), ("OLDER", old)):
-        g.instruments[f"i-{sym}"] = SimpleNamespace(id=f"i-{sym}", symbol=sym, owner="o", auto=True, quantity=100, added_at=added)
-        g.snapshots[f"i-{sym}"] = {"position": None, "ltp": 50000.0}                     # 10 lakh each: the 20 lakh cap is full
-
-    async def contracts(sym):
-        return [SimpleNamespace(underlying=sym, expiry="2026-12-29", lot_size=100)]
-    from app.providers import angelone_scrip_master
-    monkeypatch.setattr(angelone_scrip_master, "get_future_contracts", contracts)
-    pick = lambda s: {"symbol": s, "point": 51000.0, "close": 50000.0, "stop": 50995.0, "distance_pct": 2.0, "weekly_rsi": 65, "sectors": ["it"]}
-    st = {"log": []}
-    asyncio.run(ap.apply(g, "o", {"picks": []}, st))
-    assert g.removed == []                                                       # off the list but nothing needs the room: both stay
-    asyncio.run(ap.apply(g, "o", {"picks": [pick("BEST")]}, st))
-    assert g.removed == ["OLDER"] and g.added == ["BEST"] and "i-NEWISH" in g.instruments    # full: the 20-day-old one without a BUY makes room
+def test_held_days_counts_trading_sessions():
     assert ap.held_days(SimpleNamespace(added_at="2026-12-04T19:40"), dt.date(2026, 12, 18)) == 10       # Fri -> Fri two weeks on
 
 

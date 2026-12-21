@@ -16,6 +16,14 @@ backend/strategies/top_bottom/setup.py, ported here) and keeps the owner's 'Auto
   * a stock no longer picked is removed only while it is FLAT; an open BUY stays until its own trailing stop closes it (never forced out).
 
 The engine's own rules decide the trade (it takes the BUY when a daily close goes through the point); this module only chooses the list.
+
+CHANGED 21 Dec 2026 (owner, through the scanner session: "one red wale hi top bottom me aaye", "leading sector ka bhi hojaye",
+"1 cr capital se ... with 1 percent risk"; then on screen: Top-Bottom rule, daily only, F&O + leading sector, old ones out when flat):
+  * the list = the scanner's One Red signals (ONE_RED_URL, written by the scanner's EOD job at ~18:45-19:00 IST): timeframe 1d, status new or
+    waiting, an F&O stock, in a leading sector. Nothing else: no sector scan, no RSI, no backtest gate. The Top-Bottom engine still decides the trade.
+  * it is applied once the file shows the latest trading day (checked every 5 minutes from RUN_AFTER); an older file changes nothing.
+  * size: Rs 1 crore capital, 1 % risk a stock: lots = RISK_CAP / ((BUY point - first stop) x lot size); a stock whose ONE lot risks more is skipped.
+  * an Auto stock no longer in the list goes once it is FLAT; an open BUY stays until its own stop closes it (never forced out).
 """
 from __future__ import annotations
 
@@ -30,9 +38,12 @@ import pandas as pd
 
 log = logging.getLogger(__name__)
 
-CAPITAL = 5_000_000
-MARGIN_CAP = 2_000_000              # the other 30 lakh stays unused (owner, 8 Dec 2026)
-RISK_CAP = CAPITAL * 0.02           # 2 % of capital to the first stop (owner's standing rule)
+CAPITAL = 10_000_000                # Rs 1 crore (owner, 21 Dec 2026: "1 cr capital se trade karwane ka")
+MARGIN_CAP = CAPITAL                # the estimated margin of all Auto stocks stays within the capital
+RISK_CAP = CAPITAL * 0.01           # 1 % of the capital to the first stop, per stock (owner, 21 Dec 2026: "with 1 percent risk")
+ONE_RED_URL = "https://raw.githubusercontent.com/gouravvarfa/stockscanner/main/frontend/public/eod/one_red.json"
+ONE_RED_TF = "1d"
+ONE_RED_STATUS = ("new", "waiting")
 MARGIN_RATE = 0.20                  # estimated margin of a stock future: 20 % of the contract value (SPAN + exposure, typical NSE stock future)
 BAND_PCT = 3.0
 FRESH_SESSIONS = 5
@@ -40,6 +51,7 @@ RSI_BUY = 60.0
 SETUP_BARS = 250                    # the scanner runs the setup on the last 250 finished daily closes
 STOCK_DAYS = 1500                   # calendar days of daily history for the weekly RSI (the scanner's MONTHLY_RSI_LOOKBACK_DAYS)
 INDEX_DAYS = 1900                   # sector index history (the scanner's INDEX_HISTORY_DAYS)
+OVERNIGHT_UNTIL = dt.time(9, 0)    # the One Red file is looked for until then (the next morning), never in market hours
 RUN_AFTER = dt.time(16, 0)          # IST (owner, 8 Dec 2026: "4 baje ke bad hi update ho"): the NSE daily candle is final by then; MCX runs on Angel One, this reads Sahi
 PACE = 0.35                         # seconds between two candle requests
 
@@ -112,7 +124,7 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
-SCAN_V = 6                          # raise when the scan's rules change: the evening job then runs once more the same day
+SCAN_V = 7                          # raise when the scan's rules change: the evening job then runs once more the same day
 NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
 
 
@@ -408,6 +420,64 @@ async def scan(provider, now: dt.datetime | None = None, sleep=asyncio.sleep, ro
             "rotation_as_of": (rotation or {}).get("as_of"), "failed": failed}
 
 
+async def fetch_one_red() -> dict:
+    """The scanner's One Red file (public, no key). Raises when it cannot be read."""
+    import httpx
+    async with httpx.AsyncClient(timeout=30) as cl:
+        r = await cl.get(ONE_RED_URL)
+        r.raise_for_status()
+        d = r.json()
+    if not isinstance(d.get("signals"), list) or not d.get("data_as_of"):
+        raise ValueError("the One Red file has no signals or no data_as_of")
+    return d
+
+
+def one_red_symbols(data: dict, fo: set[str]) -> list[dict]:
+    """The signals Auto Stocks takes: daily, new / waiting, F&O, leading sector; one per symbol, the newest red first (the file's order otherwise)."""
+    out, seen = [], set()
+    for x in data.get("signals") or []:
+        sym = str(x.get("symbol") or "").upper()
+        if (x.get("tf") == ONE_RED_TF and x.get("status") in ONE_RED_STATUS and x.get("leading_sector") is True and x.get("fno") is True
+                and sym in fo and sym not in seen):
+            seen.add(sym)
+            out.append(x | {"symbol": sym})
+    return sorted(out, key=lambda x: (x.get("sessions_ago") if x.get("sessions_ago") is not None else 99))
+
+
+async def one_red_scan(provider, data: dict, now: dt.datetime | None = None, sleep=asyncio.sleep) -> dict:
+    """The day's picks: each One Red stock with its Top-Bottom BUY setup (the point and the first stop size the lots). Reads candles only."""
+    now = now or dt.datetime.now(IST).replace(tzinfo=None)
+    sigs = one_red_symbols(data, set(fo_symbols()))
+    picks, failed, read_errors = [], [], 0
+    for x in sigs:
+        sym = x["symbol"]
+        try:
+            df = await _daily(provider, provider.resolve_equity, sym, STOCK_DAYS, now)
+            st = buy_setup(sym, df)
+        except Exception as exc:
+            failed.append({"symbol": sym, "why": str(exc)[:120]})
+            read_errors += 1
+            await sleep(PACE)
+            continue
+        await sleep(PACE)
+        if st is None:
+            failed.append({"symbol": sym, "why": "no Top-Bottom BUY setup (no confirmed Top yet)"})
+            continue
+        picks.append(asdict(st) | {"sectors": [s.strip() for s in str(x.get("sector") or "").split(",") if s.strip()], "tier": "one_red",
+                                   "one_red": {k: x.get(k) for k in ("status", "red_date", "entry", "stop", "risk_pct", "greens", "rally_pct")}})
+    leading = [s.get("label") or s.get("key") for s in data.get("leading_sectors") or []]
+    return {"ran_at": now.isoformat(timespec="minutes"), "sectors": [], "strong": [], "leading": ", ".join(leading) or None, "best": [],
+            "universe": len(sigs), "picks": picks, "near": [], "rotation_as_of": data.get("data_as_of"), "failed": failed,
+            "one_red_as_of": data.get("data_as_of"), "read_errors": read_errors}
+
+
+def lots_for(point: float | None, stop: float | None, lot: int) -> int | None:
+    """Lots for RISK_CAP to the first stop; None = the risk is not known (a BUY already on): 1 lot; 0 = even one lot risks more than RISK_CAP."""
+    if point is None or stop is None or not lot or point <= stop:
+        return None
+    return int(RISK_CAP // ((point - stop) * lot))
+
+
 def auto_instruments(group, owner: str) -> list:
     return [i for i in group.instruments.values() if i.owner == owner and getattr(i, "auto", False)]
 
@@ -428,11 +498,17 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
             benched[inst.symbol] = (today + dt.timedelta(days=BENCH_DAYS)).isoformat()
             _log(st, f"{inst.symbol} removed: its last {LOSS_STREAK} BUYs all hit the stop at a loss; not picked again until {benched[inst.symbol]}")
     st["benched"] = benched
+    # 1) not in today's One Red list: out once FLAT (owner, 21 Dec 2026); an open BUY stays until its own stop closes it
+    for inst in auto_instruments(group, owner):
+        snap = group.snapshots.get(inst.id) or {}
+        if inst.symbol in picked or snap.get("position"):
+            continue
+        bank_pnl(st, inst, snap)
+        group.remove(inst.id, owner=owner)
+        _log(st, f"{inst.symbol} removed: no longer in the One Red list (daily, F&O, leading sector) and flat")
     adopt(group, owner, st, set(picked))
     for sym in [x for x in picked if x in benched]:
         picked.pop(sym)
-    # 1) nothing is removed just for leaving the list (owner, 8 Dec 2026: 'jab tak 20 lakh tak kharidari nhi hui ... replace na kare bus naya add
-    #    hojaye'): a stock only makes room when the margin is full (step 2), or after 3 losses in a row (step 0)
     have = {i.symbol for i in group.instruments.values() if i.owner == owner}
     used = 0.0
     for inst in auto_instruments(group, owner):
@@ -450,8 +526,13 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         if not lot:
             _log(st, f"{sym} skipped: no futures contract found")
             continue
-        margin = p["close"] * lot * MARGIN_RATE
-        risk = (p["point"] - p["stop"]) * lot if p.get("stop") is not None and p["point"] > p["stop"] else None
+        n = lots_for(p.get("point"), p.get("stop"), lot)
+        if n == 0:
+            _log(st, f"{sym} skipped: one lot risks ~₹{(p['point'] - p['stop']) * lot:,.0f} to the first stop, above ₹{RISK_CAP:,.0f} (1 % of capital)")
+            continue
+        n = n or 1
+        margin = p["close"] * lot * n * MARGIN_RATE
+        risk = (p["point"] - p["stop"]) * lot * n if n and p.get("stop") is not None and p.get("point") is not None and p["point"] > p["stop"] else None
         order = list(picked)
         rank = order.index(sym)
         rank_of = lambda i: order.index(i.symbol) if i.symbol in picked else len(order)          # no longer picked = the lowest rank
@@ -478,7 +559,7 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
             _log(st, f"{sym} skipped: risk to the first stop ~₹{risk:,.0f} is above ₹{RISK_CAP:,.0f}")
             continue
         try:
-            inst = await group.add(sym, "FUTURE", "1D", 1, None, owner=owner, long_only=True, auto=True)
+            inst = await group.add(sym, "FUTURE", "1D", n, None, owner=owner, long_only=True, auto=True)
         except Exception as exc:
             _log(st, f"{sym} not added: {str(exc)[:120]}")
             continue
@@ -487,9 +568,10 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         used += margin
         st.setdefault("auto_since", {})[inst.id] = dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M")
         where = (f"BUY point {p['point']}, {p['distance_pct']}% below" if p.get("point") is not None else "its BUY signal already came, waits for the next")
-        bt = p.get("bt") or {}
-        _log(st, f"{sym} added (paper, Only BUY): close {p['close']}, {where}, weekly RSI {round(p['weekly_rsi'] or 0, 1)}, sector {', '.join(p['sectors'])}, "
-                 f"backtest {bt.get('trades')} trades PF {bt.get('pf')} DD {bt.get('max_dd_pct')}%, margin ~₹{margin:,.0f}")
+        orr = p.get("one_red") or {}
+        _log(st, f"{sym} added (paper, Only BUY, {n} lot{'s' if n > 1 else ''}): One Red {orr.get('status') or ''} red {orr.get('red_date') or ''}, "
+                 f"close {p['close']}, {where}, sector {', '.join(p['sectors'])}, "
+                 + (f"risk ~₹{risk:,.0f}, " if risk is not None else "risk not known (BUY already on): 1 lot, ") + f"margin ~₹{margin:,.0f}")
 
 
 def adopt(group, owner: str, st: dict, picked: set) -> bool:
@@ -578,7 +660,17 @@ def owner_id() -> str | None:
 _running = asyncio.Lock()
 
 
+def _keep_switch(st: dict) -> None:
+    """What the page may change while a run reads candles (the ON / OFF switch, the PDF link code) is taken from disk again: a run never undoes it."""
+    fresh = load_state()
+    st["enabled"] = fresh.get("enabled", True)
+    if fresh.get("report_token"):
+        st["report_token"] = fresh["report_token"]
+
+
 async def run_once(group, force: bool = False) -> dict:
+    """Read the scanner's One Red file and, once it shows the latest trading day, keep the Auto stocks in step with it (paper only).
+    An older file (the scanner's EOD job runs ~18:45-19:00 IST) changes nothing: the loop asks again 5 minutes later."""
     async with _running:
         st = load_state()
         if not st.get("enabled", True) and not force:
@@ -589,42 +681,51 @@ async def run_once(group, force: bool = False) -> dict:
             save_state(st)
             return st
         eng = group.sahi or group.angel
+        now = dt.datetime.now(IST).replace(tzinfo=None)
+        want = _last_trading_day(now).isoformat()
         try:
-            from app import sector_rotation
-            now = dt.datetime.now(IST).replace(tzinfo=None)
-            _log(st, f"Best stocks: reading {st.get('rotation_stocks') or 'about 660'} stocks in the background on "
-                     f"{'Sahi' if eng is group.sahi else 'Angel One'} (slow on purpose, the app is not loaded)")
-            save_state(st)
-            try:                                                        # the F&O list first: the scan picks only F&O stocks
-                from app import fo_list
-                ch = await fo_list.refresh()
-                if ch:
-                    _log(st, f"F&O list updated: added {', '.join(ch['added']) or 'none'}; removed {', '.join(ch['removed']) or 'none'}")
-            except Exception as exc:
-                _log(st, f"F&O list not refreshed (the last list stays): {str(exc)[:120]}")
-            rot = await scanner_rotation(now)
-            if rot is not None:
-                _log(st, f"steady leaders from the scanner's rotation.json ({rot.get('as_of')}, from 2010)")
-            else:                                                       # the scanner's file is old or not there: our own (from 2017), no laptop needed
-                rot = await sector_rotation.build(eng.provider, now, pace=BG_PACE)
-            st["rotation_stocks"] = rot.get("read")
-            st["rotation"] = {"as_of": rot["as_of"], "sectors": [{"key": x["key"], "now": x["now"], "consistent": x["consistent"][:PICK_N]}
-                                                               for x in rot["sectors"]]}
-            result = await scan(eng.provider, rotation=rot, sleep=asyncio.sleep)
+            data = await fetch_one_red()
         except Exception as exc:
-            from app import sector_rotation
-            sector_rotation.PROGRESS["running"] = False
-            _log(st, f"scan failed: {str(exc)[:160]}")
+            if st.get("one_red_wait") != f"{want} read":
+                st["one_red_wait"] = f"{want} read"
+                _log(st, f"One Red file not read ({str(exc)[:120]}); asked again every 5 minutes, the list stays as it is")
+                save_state(st)
+            return st
+        as_of = str(data.get("data_as_of") or "")
+        if as_of == st.get("one_red_as_of") and st.get("scan_v") == SCAN_V and not force:
+            return st                                                   # this day's file is applied already: nothing to do
+        if as_of < want and not force:
+            if st.get("one_red_wait") != f"{want} old":
+                st["one_red_wait"] = f"{want} old"
+                _log(st, f"One Red file is of {as_of}, waiting for {want} (the scanner writes it ~18:45-19:00); the list stays as it is")
+                save_state(st)
+            return st
+        try:
+            result = await one_red_scan(eng.provider, data, now)
+        except Exception as exc:
+            _log(st, f"One Red list failed: {str(exc)[:160]}")
+            _keep_switch(st)
             save_state(st)
             return st
+        if result["universe"] and result["read_errors"] >= result["universe"]:
+            # not one stock's candles could be read (the data source is down): an empty list would remove every flat Auto stock
+            _log(st, f"One Red list of {as_of}: no stock's candles could be read on {'Sahi' if eng is group.sahi else 'Angel One'}; nothing changed, asked again in 5 minutes")
+            _keep_switch(st)
+            save_state(st)
+            return st
+        _keep_switch(st)                                                # a switch OFF (or the PDF link made) while the candles were read wins
         st.update(result)
         st["source"] = "Sahi" if eng is group.sahi else "Angel One"
-        _log(st, f"scan done on {st['source']}: leading {result['leading']}, strong {', '.join(result['strong']) or 'none'}; "
-                 f"{len(result['picks'])} pick(s) of {result['universe']} Best stocks (rotation {result['rotation_as_of']})")
-        if st.get("enabled", True):
+        st.pop("one_red_wait", None)
+        _log(st, f"One Red list of {as_of} on {st['source']}: {result['universe']} stock(s) (daily, F&O, leading sector), "
+                 f"{len(result['picks'])} with a Top-Bottom BUY setup: {', '.join(p['symbol'] for p in result['picks']) or 'none'}")
+        if st.get("enabled", True) or force:
             await apply(group, owner, result, st)
+        else:
+            _log(st, "switched OFF while the list was read: nothing added or removed")
         st["last_day"] = dt.datetime.now(IST).date().isoformat()
         st["scan_v"] = SCAN_V
+        _keep_switch(st)                                                # apply() awaited too
         save_state(st)
         return st
 
@@ -645,9 +746,9 @@ async def loop(group) -> None:
     while True:
         try:
             now = dt.datetime.now(IST)
-            st = load_state()
-            due = st.get("last_day") != now.date().isoformat() or st.get("scan_v") != SCAN_V   # also once after a deploy that changed the scan
-            if now.weekday() < 5 and now.time() >= RUN_AFTER and due and _trading_day(now.date()):
+            # from RUN_AFTER until 09:00 the next morning, every 5 minutes (owner, 21 Dec 2026: "bhot bar uss condition me dekhna"): the scanner's
+            # file may come late; run_once reads it and does something only when it holds a trading day not applied yet. Never in market hours.
+            if now.time() >= RUN_AFTER or now.time() < OVERNIGHT_UNTIL:
                 await run_once(group)
         except Exception:
             log.exception("auto picks run failed")

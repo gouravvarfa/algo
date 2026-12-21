@@ -174,7 +174,7 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
     kpi.setStyle(TableStyle([("LINEABOVE", (0, 0), (-1, 0), 0.5, RULE), ("TOPPADDING", (0, 0), (-1, -1), 14), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
     story = [Spacer(1, 78 * mm), Paragraph("Best Stocks<br/>Report", white("ct", 36, lead=42)), Spacer(1, 6 * mm),
              Table([[""]], colWidths=[30 * mm], rowHeights=[1.2], hAlign="LEFT", style=[("LINEABOVE", (0, 0), (-1, -1), 1.2, GOLD)]), Spacer(1, 5 * mm),
-             Paragraph(f"Top Bottom BUY · strong sectors ke steady leaders<br/>Data: {as_of} ka daily close", white("cs", 13, UI, 18, NAVY_SUB)),
+             Paragraph(f"Top Bottom BUY · scanner ki One Red list (daily, F&amp;O, leading sector)<br/>Data: {as_of} ka daily close", white("cs", 13, UI, 18, NAVY_SUB)),
              Spacer(1, 62 * mm), kpi, Spacer(1, 26 * mm),
              Paragraph("Sirf seekhne aur paper trading ke liye. Investment advice nahi, aur kisi stock ko kharidne, bechne ya rakhne ki salah nahi. "
                        "Data: Sahi daily close. Sector list: NSE index constituents. Tareeka aur disclaimer aakhri page par.", white("cd", 7.5, UI, 10, NAVY_SUB)),
@@ -199,19 +199,19 @@ def build(st: dict, items: list[dict], caps: dict) -> bytes:
 
     story += [_eyebrow("Rule"), Paragraph("Rule kya hai", H2), Spacer(1, 3)]
     for n, t in enumerate([
-            "Kaunse stocks: leading sector (3 mahine ka sabse zyada return) ke top 5 steady leaders. Steady leader = jis saal sector market se aage "
-            "raha, us saal yeh stock sector se bhi aage raha, sabse zyada baar.",
-            "Fallback: leading sector me koi stock tayyar nahi, toh strong sectors (index RSI daily, weekly, monthly teeno 60 ke upar) ke top 5.",
-            "BUY setup: system SELL par hai, price BUY point (latest Top) se 0-3% neeche, SELL side par kam se kam 5 session, weekly RSI 60 ke upar.",
+            "Kaunse stocks: sirf scanner ki One Red list: daily (1d) signal, status new ya waiting, F&amp;O stock, leading sector me. "
+            "Scanner ki file roz shaam aati hai; algo use har 5 minute dekhta hai (16:00 se agli subah 09:00 tak) aur naye din ki file aate hi list badalta hai.",
+            "Trade Top Bottom ka apna rule leta hai: BUY point (latest Top) ke upar daily close par BUY, pehla stop latest Bottom.",
+            "Size: Rs 1 crore capital, har stock par 1% risk (Rs 1 lakh) pehle stop tak; ek lot hi Rs 1 lakh se zyada risk kare toh stock nahi liya jata.",
             "Entry: BUY point ke upar daily close par. Sirf BUY, sirf F&amp;O stocks."], 1):
         story += [Table([[Paragraph(f"<font color='#c19a5b'>{n:02d}</font>", _st(f"n{n}", 11, UISB)), Paragraph(t, BODY)]], colWidths=[12 * mm, W - 12 * mm],
                         style=[("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, -1), 0.4, LINE), ("TOPPADDING", (0, 0), (-1, -1), 4),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LEFTPADDING", (0, 0), (-1, -1), 0)])]
     story += [Spacer(1, 4), Paragraph("Algo jaanch (sirf jaankari, kisi stock ko table se nahi chhupati): Nifty se 3 aur 6 mahine aage, aur stock ka apna "
                                       "4 saal ka Only-BUY backtest (close ke daam par).", SMALL), Spacer(1, 4),
-              Paragraph(f"{_b('Algo ka paper rule:')} leading aur har strong sector ke top 10 steady leaders (sirf F&amp;O) mein se jo stock backtest pass kare "
-                        "aur Nifty se aage ho, woh paper mein judta hai, signal aaya ho ya na aaya ho. Entry Top Bottom ka agla BUY khud leta hai. Margin 20 lakh tak; "
-                        "bhar jaye toh 10+ session se bina BUY wala kamzor stock hi badalta hai; lagatar 3 loss par stock 60 din ke liye bahar.", SMALL), Spacer(1, 6)]
+              Paragraph(f"{_b('Algo ka paper rule:')} One Red list ka har stock paper mein judta hai, signal aaya ho ya na aaya ho; entry Top Bottom ka agla BUY "
+                        "khud leta hai. List se bahar hua stock flat hote hi hat jata hai; khula BUY apne stop tak chalta hai. Margin Rs 1 crore tak; "
+                        "lagatar 3 loss par stock 60 din ke liye bahar.", SMALL), Spacer(1, 6)]
 
     # ---- sectors -------------------------------------------------------------------------------------------------------------
     story += [Spacer(1, 10), _eyebrow("Sectors"), Paragraph("Sector by sector", _st("h1c", 22, UISB, INK, 27)),
