@@ -116,7 +116,7 @@ def test_one_red_symbols_daily_new_or_waiting_fo_and_leading_only():
     assert got == ["BBB", "AAA"]                                               # newest red first; one per symbol
 
 
-def _run_once(monkeypatch, tmp_path, data, setup_ok=True, read_fails=False, switch_off_midway=False):
+def _run_once(monkeypatch, tmp_path, data, setup_ok=True, read_fails=False, switch_off_midway=False, wk=65.0, first=False):
     monkeypatch.setattr(ap, "STATE_PATH", tmp_path / "state.json")
     monkeypatch.setattr(ap, "owner_id", lambda: "o")
     monkeypatch.setattr(ap, "fo_symbols", lambda: ["AAA"])
@@ -137,11 +137,11 @@ def _run_once(monkeypatch, tmp_path, data, setup_ok=True, read_fails=False, swit
         applied.append([p["symbol"] for p in result["picks"]])
     monkeypatch.setattr(ap, "fetch_one_red", fetch)
     monkeypatch.setattr(ap, "_daily", fake_daily)
-    monkeypatch.setattr(ap, "buy_setup", lambda sym, df: ap.Setup(sym, "FLAT", 110.0, 109.0, 0.9, 6, 65.0, 100.0) if setup_ok else None)
+    monkeypatch.setattr(ap, "buy_setup", lambda sym, df: ap.Setup(sym, "FLAT", 110.0, 109.0, 0.9, 6, wk, 100.0) if setup_ok else None)
     monkeypatch.setattr(ap, "apply", fake_apply)
     monkeypatch.setattr(ap.asyncio, "sleep", lambda s: asyncio.sleep(0))
     group = SimpleNamespace(sahi=None, angel=SimpleNamespace(provider=SimpleNamespace(resolve_equity=None)))
-    st = asyncio.run(ap.run_once(group))
+    st = asyncio.run(ap.run_once(group, first=first))
     return st, applied
 
 
@@ -154,6 +154,11 @@ def test_run_once_applies_a_fresh_one_red_file(monkeypatch, tmp_path):
     assert applied == [["AAA"]] and st["last_day"] and st["one_red_as_of"] == "2026-12-21" and st["leading"] == "Pharma"
 
 
+def test_only_a_weekly_rsi_above_60_is_taken(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, ONE, wk=60.0)
+    assert applied == [[]] and "weekly RSI 60.0 is not above 60" in st["failed"][0]["why"]
+
+
 def test_the_same_days_file_is_applied_once(monkeypatch, tmp_path):
     _run_once(monkeypatch, tmp_path, ONE)
     st, applied = _run_once(monkeypatch, tmp_path, ONE)
@@ -163,6 +168,11 @@ def test_the_same_days_file_is_applied_once(monkeypatch, tmp_path):
 def test_run_once_waits_for_the_scanners_file_of_the_latest_day(monkeypatch, tmp_path):
     st, applied = _run_once(monkeypatch, tmp_path, {**ONE, "data_as_of": "2026-12-18"})
     assert applied == [] and "last_day" not in st and "waiting for 2026-12-21" in st["log"][0]["msg"]
+
+
+def test_the_first_run_ever_takes_the_newest_file_even_if_older(monkeypatch, tmp_path):
+    st, applied = _run_once(monkeypatch, tmp_path, {**ONE, "data_as_of": "2026-12-18"}, first=True)
+    assert applied == [["AAA"]] and st["one_red_as_of"] == "2026-12-18"
 
 
 def test_run_once_changes_nothing_when_no_candles_can_be_read(monkeypatch, tmp_path):

@@ -20,7 +20,7 @@ The engine's own rules decide the trade (it takes the BUY when a daily close goe
 CHANGED 21 Dec 2026 (owner, through the scanner session: "one red wale hi top bottom me aaye", "leading sector ka bhi hojaye",
 "1 cr capital se ... with 1 percent risk"; then on screen: Top-Bottom rule, daily only, F&O + leading sector, old ones out when flat):
   * the list = the scanner's One Red signals (ONE_RED_URL, written by the scanner's EOD job at ~18:45-19:00 IST): timeframe 1d, status new or
-    waiting, an F&O stock, in a leading sector. Nothing else: no sector scan, no RSI, no backtest gate. The Top-Bottom engine still decides the trade.
+    waiting, an F&O stock, in a leading sector, and the stock's weekly RSI(14) above 60 (owner, same day). No sector scan, no backtest gate. The Top-Bottom engine still decides the trade.
   * it is applied once the file shows the latest trading day (checked every 5 minutes from RUN_AFTER); an older file changes nothing.
   * size: Rs 1 crore capital, 1 % risk a stock: lots = RISK_CAP / ((BUY point - first stop) x lot size); a stock whose ONE lot risks more is skipped.
   * an Auto stock no longer in the list goes once it is FLAT; an open BUY stays until its own stop closes it (never forced out).
@@ -463,6 +463,9 @@ async def one_red_scan(provider, data: dict, now: dt.datetime | None = None, sle
         if st is None:
             failed.append({"symbol": sym, "why": "no Top-Bottom BUY setup (no confirmed Top yet)"})
             continue
+        if st.weekly_rsi is None or st.weekly_rsi <= RSI_BUY:          # owner, 21 Dec 2026: "bus inka weekly rsi 60 ke uppar hona chahiye"
+            failed.append({"symbol": sym, "why": f"weekly RSI {st.weekly_rsi} is not above {RSI_BUY:g}"})
+            continue
         picks.append(asdict(st) | {"sectors": [s.strip() for s in str(x.get("sector") or "").split(",") if s.strip()], "tier": "one_red",
                                    "one_red": {k: x.get(k) for k in ("status", "red_date", "entry", "stop", "risk_pct", "greens", "rally_pct")}})
     leading = [s.get("label") or s.get("key") for s in data.get("leading_sectors") or []]
@@ -668,7 +671,7 @@ def _keep_switch(st: dict) -> None:
         st["report_token"] = fresh["report_token"]
 
 
-async def run_once(group, force: bool = False) -> dict:
+async def run_once(group, force: bool = False, first: bool = False) -> dict:
     """Read the scanner's One Red file and, once it shows the latest trading day, keep the Auto stocks in step with it (paper only).
     An older file (the scanner's EOD job runs ~18:45-19:00 IST) changes nothing: the loop asks again 5 minutes later."""
     async with _running:
@@ -694,7 +697,7 @@ async def run_once(group, force: bool = False) -> dict:
         as_of = str(data.get("data_as_of") or "")
         if as_of == st.get("one_red_as_of") and st.get("scan_v") == SCAN_V and not force:
             return st                                                   # this day's file is applied already: nothing to do
-        if as_of < want and not force:
+        if as_of < want and not force and not first:
             if st.get("one_red_wait") != f"{want} old":
                 st["one_red_wait"] = f"{want} old"
                 _log(st, f"One Red file is of {as_of}, waiting for {want} (the scanner writes it ~18:45-19:00); the list stays as it is")
@@ -746,6 +749,10 @@ async def loop(group) -> None:
     while True:
         try:
             now = dt.datetime.now(IST)
+            if not load_state().get("one_red_as_of"):
+                # the first time ever (owner, 21 Dec 2026: "jo jo one red me hai unhe lekar aajao"): the newest file is applied at once, market
+                # hours or not; from then on only a newer trading day's file, in the evening / night window below
+                await run_once(group, first=True)
             # from RUN_AFTER until 09:00 the next morning, every 5 minutes (owner, 21 Dec 2026: "bhot bar uss condition me dekhna"): the scanner's
             # file may come late; run_once reads it and does something only when it holds a trading day not applied yet. Never in market hours.
             if now.time() >= RUN_AFTER or now.time() < OVERNIGHT_UNTIL:
