@@ -45,7 +45,8 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
             BUY a hedge priced closest to ₹{r.hedge} (₹{r.hedge_band?.[0] ?? 1}–₹{r.hedge_band?.[1] ?? 9}) at the sold strike or further out (strictly further when both are the same expiry).</>)}
         {step(4, 'Your lines decide the moves (you draw them, the system only reads them)',
           <>Every 15-minute candle CLOSE is checked against your support / resistance lines (daily and weekly charts).
-            A close beyond a line is not acted on at once: the system waits 15 minutes, and only if the NEXT 15-minute close is still beyond that line does it roll (back across the line = no roll).
+            GAP day (NIFTY opens below a support / above a resistance): the first 15-minute candle (09:15–09:30) must close beyond the line, and then the system WAITS until the price
+            breaks that candle's LOW (gap down) / HIGH (gap up); only then it rolls. A 15-minute close back across the line first = no roll.
             <br />• Close BELOW a line (support broken): the PUT side is closed; the CALL side is closed and a fresh ₹{r.sell} call + ₹{r.hedge} hedge is sold (same expiry).
             <br />• Close ABOVE a line (resistance broken): the CALL side is closed; the PUT side is closed and a fresh ₹{r.sell} put + ₹{r.hedge} hedge is sold.
             <br />• Every further break does the same. There is no stop-loss: only your lines move the position.</>)}
@@ -91,7 +92,7 @@ export default function HedgePage() {
             <h2 style={{ margin: 0 }}>Weekly Hedge · NIFTY · PAPER</h2>
             <div className="sub">Every expiry day (Tuesday) at 09:30: the whole position is squared off and the new week entered at once (both sides after a quiet week; only the side still open after a line break) ·
               VIX below {d.rules.vix_cut}: sell next week's ₹15–16, hedge ₹3–5 in the current week · VIX {d.rules.vix_cut}+: both in the current week · both sides ·
-              a 15-min close beyond your line, still beyond 15 min later: support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.lots_per_crore ?? 67} lots a crore · target {(d.rules.month_target ?? 0.02) * 100}% a month</div>
+              a 15-min close beyond your line (gap day: after the first 15-min low / high breaks): support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.lots_per_crore ?? 67} lots a crore · target {(d.rules.month_target ?? 0.02) * 100}% a month</div>
             {d.month_target && <div className="row" style={{ gap: 16, marginTop: 8, flexWrap: 'wrap' }}>
               <div><div className="sub">This month ({d.month_target.month}) · target 2%</div>
                 <b style={{ color: d.month_target.pnl >= 0 ? 'var(--success)' : 'var(--danger)' }}>₹{Math.round(d.month_target.pnl).toLocaleString('en-IN')}</b>

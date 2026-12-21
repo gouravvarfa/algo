@@ -132,6 +132,33 @@ def bar_closes(minutes: list[tuple], day: dt.date) -> dict[dt.datetime, float]:
     return out
 
 
+FIRST_BAR = dt.time(9, 30)          # the close of the day's first 15-minute candle
+
+
+def _naive_t(t):
+    return t.replace(tzinfo=None) if getattr(t, "tzinfo", None) else t
+
+
+def candle_ohl(minutes: list[tuple], end: dt.datetime) -> tuple[float, float, float] | None:
+    """(open, high, low) of the 15-minute candle that closes at `end`, from 1-minute bars (t, o, h, l, c)."""
+    rows = [m for m in minutes if end - dt.timedelta(minutes=15) <= _naive_t(m[0]) < end]
+    if not rows:
+        return None
+    rows.sort(key=lambda m: _naive_t(m[0]))
+    return float(rows[0][1]), max(float(m[2]) for m in rows), min(float(m[3]) for m in rows)
+
+
+def first_beyond(minutes: list[tuple], after: dt.datetime, trigger: float, event: str) -> tuple[dt.datetime, float] | None:
+    """The first minute from `after` (same day) that trades below `trigger` (support) / above it (resistance): (its time, the trigger price)."""
+    for m in sorted(minutes, key=lambda m: _naive_t(m[0])):
+        t = _naive_t(m[0])
+        if t < after or t.date() != after.date():
+            continue
+        if (float(m[3]) < trigger) if event == "support" else (float(m[2]) > trigger):
+            return t + dt.timedelta(minutes=1), float(trigger)
+    return None
+
+
 def side_pnl(leg_pair: dict, prices: dict) -> float | None:
     """Rupee P&L of one open side at the given prices {token: ltp}."""
     s, h = leg_pair["sell"], leg_pair["hedge"]
@@ -369,6 +396,12 @@ class Runner:
         u["position"] = None
 
     # ---- the loop
+    def _minutes(self) -> list:
+        try:
+            return self.feed.builder.minutes(NIFTY_TOKEN)
+        except Exception:
+            return []
+
     def _bars(self, day: dt.date) -> dict[dt.datetime, float]:
         return bar_closes(self.feed.builder.minutes(NIFTY_TOKEN), day)
 
@@ -448,24 +481,40 @@ class Runner:
                 close = bars[b]
                 lines = [x["price"] for x in u["lines"]]
                 prev = pos.get("last_close")
-                skip = None
-                w = pos.pop("wait_break", None)          # a break 15 minutes ago: this close decides (owner, 21 Dec 2026: "jab jab support or resistance break hoga tab" 15 minute wait)
-                if w:
-                    if (close < w["line"]) if w["event"] == "support" else (close > w["line"]):
-                        note(u, f"{w['event']} {w['line']:g} still broken at the {key[11:]} close {close:.2f} (15 minutes after {w['bar'][11:]}): rolling", b)
-                        await self.on_break(u, w["event"], close, w["line"], b)
-                    else:
-                        skip = w["line"]                 # back across the same line: a failed break, not a break the other way
-                        note(u, f"{w['event']} {w['line']:g} broke at {w['bar'][11:]} but the {key[11:]} close {close:.2f} is back: no roll", b)
-                lines = [x for x in lines if x != skip]
+                w = pos.get("wait_break")
+                if w and ((close > w["line"]) if w["event"] == "support" else (close < w["line"])):   # back across the line before the trigger broke
+                    pos.pop("wait_break")
+                    lines = [x for x in lines if x != w["line"]]
+                    note(u, f"gap {'down' if w['event'] == 'support' else 'up'}: the {key[11:]} close {close:.2f} is back across {w['line']:g} before "
+                            f"the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} broke: no roll", b)
                 ev = crossed(prev, close, lines)
                 if ev:
                     hit = [x for x in lines if (prev >= x > close) or (prev <= x < close)]
                     line = max(hit) if ev == "support" else min(hit)
-                    pos["wait_break"] = {"event": ev, "line": line, "bar": key, "close": close}
-                    note(u, f"{ev} {line:g} broken at the {key[11:]} close {close:.2f}: waiting 15 minutes, the next close decides", b)
+                    c = candle_ohl(self._minutes(), b) if b.time() == FIRST_BAR else None
+                    if c and ((c[0] < line) if ev == "support" else (c[0] > line)):
+                        # GAP (owner, 21 Dec 2026): the day OPENED beyond the line -> wait until the first 15-minute candle's low (gap down)
+                        # / high (gap up) is broken, then roll; a normal break during the day rolls at once on its 15-minute close
+                        trig = c[2] if ev == "support" else c[1]
+                        pos["wait_break"] = {"event": ev, "line": line, "bar": key, "trigger": trig}
+                        note(u, f"gap {'down below support' if ev == 'support' else 'up above resistance'} {line:g} (open {c[0]:.2f}): waiting until "
+                                f"the first 15-minute {'low' if ev == 'support' else 'high'} {trig:g} breaks", b)
+                    else:
+                        await self.on_break(u, ev, close, line, b)
                 pos["last_bar"], pos["last_close"] = key, close
                 changed = True
+            w = pos.get("wait_break")
+            if w and w["bar"][:10] != today.isoformat():
+                pos.pop("wait_break")
+                note(u, f"gap of {w['bar'][:10]}: the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} never broke that day: no roll", now)
+                changed = True
+            elif w:
+                hit = first_beyond(self._minutes(), dt.datetime.fromisoformat(w["bar"]), w["trigger"], w["event"])
+                if hit:
+                    pos.pop("wait_break")
+                    note(u, f"gap: the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} broke at {hit[0].strftime('%H:%M')} ({hit[1]:.2f}): rolling", hit[0])
+                    await self.on_break(u, w["event"], hit[1], w["line"], hit[0])
+                    changed = True
             return changed
         return await self._entry(u, now, done, bars, roll_day)
 

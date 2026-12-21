@@ -209,7 +209,7 @@ def test_a_one_side_week_with_no_new_break_goes_back_to_both_sides():
     assert u["cycles"][0]["breaks"] == 0 and set(u["position"]["sides"]) == {"CE", "PE"}
 
 
-def test_a_line_break_waits_15_minutes_and_the_next_close_decides():
+def _gap_setup(open_, first_low, first_high, close_930):
     r = FakeRunner()
     r.market(26000)
     u = hedge.user_state({}, "u1")
@@ -217,20 +217,55 @@ def test_a_line_break_waits_15_minutes_and_the_next_close_decides():
     u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}]
     asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 30, 5), 14.0, 26000))
     pos = u["position"]
-    pos["last_bar"], pos["last_close"] = "2026-12-23 10:00", 25900.0
+    pos["last_bar"], pos["last_close"] = "2026-12-22 15:30", 25900.0
     day = dt.date(2026, 12, 23)
     at = lambda h, m: dt.datetime.combine(day, dt.time(h, m))
-    step = lambda bars, now: asyncio.run(r._user_step(u, now, sorted(bars), bars, False))
-    r.market(25750)
-    bars = {at(10, 15): 25750.0}
-    step(bars, at(10, 15))
-    assert set(pos["sides"]) == {"CE", "PE"} and pos["wait_break"]["line"] == 25800.0     # broken: nothing done yet, waits 15 minutes
-    bars[at(10, 30)] = 25820.0                                                           # back above the line: a failed break
-    step(bars, at(10, 30))
-    assert set(pos["sides"]) == {"CE", "PE"} and "wait_break" not in pos and pos["rolls"] == 0
-    bars[at(10, 45)] = 25760.0                                                           # broken again ...
-    step(bars, at(10, 45))
-    assert pos["wait_break"]["bar"] == "2026-12-23 10:45"
-    bars[at(11, 0)] = 25740.0                                                            # ... and still below 15 minutes later: rolled
-    step(bars, at(11, 0))
+    r.mins = [(at(9, 15), open_, open_, open_, open_), (at(9, 20), 0, first_high, first_low, close_930), (at(9, 29), 0, close_930, close_930, close_930)]
+    r._minutes = lambda: r.mins
+    r.market(25750)                                    # the toy chain prices only OTM strikes: every open leg stays priced
+    bars = {at(9, 30): close_930}
+    asyncio.run(r._user_step(u, at(9, 30), sorted(bars), bars, False))
+    return r, u, pos, at, bars
+
+
+def test_a_normal_break_during_the_day_rolls_at_once():
+    r, u, pos, at, bars = _gap_setup(25890.0, 25850.0, 25895.0, 25870.0)          # opened above the line, no gap
+    r.mins.append((at(10, 10), 0, 25860, 25740, 25750))
+    bars[at(10, 15)] = 25750.0
+    asyncio.run(r._user_step(u, at(10, 15), sorted(bars), bars, False))
     assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1 and "wait_break" not in pos
+
+
+def test_a_gap_down_waits_for_the_first_15_minute_low():
+    r, u, pos, at, bars = _gap_setup(25700.0, 25650.0, 25760.0, 25720.0)          # opened below support 25800: a gap down
+    assert set(pos["sides"]) == {"CE", "PE"} and pos["wait_break"]["trigger"] == 25650.0
+    r.mins.append((at(9, 40), 0, 25730, 25660, 25700))                                 # above the low: still waits
+    asyncio.run(r._user_step(u, at(9, 41), sorted(bars), bars, False))
+    assert set(pos["sides"]) == {"CE", "PE"} and "wait_break" in pos
+    r.mins.append((at(9, 52), 0, 25700, 25640, 25645))                                 # the first 15-minute low broke: rolled
+    asyncio.run(r._user_step(u, at(9, 53), sorted(bars), bars, False))
+    assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1 and "wait_break" not in pos
+
+
+def test_a_gap_down_that_closes_back_above_the_line_is_cancelled():
+    r, u, pos, at, bars = _gap_setup(25700.0, 25650.0, 25760.0, 25720.0)
+    bars[at(9, 45)] = 25820.0                                                           # a 15-minute close back above support first
+    asyncio.run(r._user_step(u, at(9, 45), sorted(bars), bars, False))
+    assert set(pos["sides"]) == {"CE", "PE"} and "wait_break" not in pos and pos["rolls"] == 0
+
+
+def test_a_gap_up_waits_for_the_first_15_minute_high():
+    r, u, pos, at, bars = _gap_setup(25700.0, 25650.0, 25760.0, 25720.0)
+    pos.pop("wait_break")
+    u["lines"] = [{"id": "b", "price": 26300.0, "tf": "D"}]
+    pos["last_bar"], pos["last_close"] = "2026-12-23 15:30", 26200.0
+    day2 = dt.date(2026, 12, 24)
+    at2 = lambda h, m: dt.datetime.combine(day2, dt.time(h, m))
+    r.mins = [(at2(9, 15), 26400, 26400, 26400, 26400), (at2(9, 20), 0, 26450, 26380, 26420), (at2(9, 29), 0, 26420, 26420, 26420)]
+    r.market(26250)
+    bars2 = {at2(9, 30): 26420.0}
+    asyncio.run(r._user_step(u, at2(9, 30), sorted(bars2), bars2, False))
+    assert pos["wait_break"]["event"] == "resistance" and pos["wait_break"]["trigger"] == 26450.0
+    r.mins.append((at2(10, 5), 0, 26460, 26410, 26455))
+    asyncio.run(r._user_step(u, at2(10, 6), sorted(bars2), bars2, False))
+    assert "PE" in pos["sides"] and "CE" not in pos["sides"] and "wait_break" not in pos
