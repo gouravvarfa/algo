@@ -6,8 +6,10 @@ def _fresh_api_cache():
     """The options API keeps a short-lived read cache; every test starts with an empty one."""
     from app.options import api
     api._CACHE.clear()
+    api._PREV_OI.clear()
     yield
     api._CACHE.clear()
+    api._PREV_OI.clear()
 
 
 @pytest.fixture(autouse=True)

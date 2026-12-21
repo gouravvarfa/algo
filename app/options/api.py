@@ -523,15 +523,35 @@ async def intraday_minutes(date: str, symbol: str = "NIFTY"):
     return {"date": date, "minutes": m}
 
 
+PREV_OI_DAYS = 14            # the previous trading day is never further back than this (long holidays included)
+_PREV_OI: dict[tuple, tuple] = {}
+
+
 def _prev_oi(sym: str, date: str, expiry: str) -> tuple[dict, str | None, int | None]:
-    """OI per (strike, opt) from the previous trading day's Bhavcopy (1-minute candles carry no OI)."""
+    """OI per (strike, opt) from the previous trading day's Bhavcopy (1-minute candles carry no OI).
+    Only the last PREV_OI_DAYS days are searched (options_eod's key starts with trade_date, so that is an index seek), and the answer, also
+    "none", is kept per (symbol, day, expiry). Before (21 Dec 2026): an expiry the Bhavcopy did not hold made MAX(trade_date) walk the whole
+    760 MB table from disk on every live chain (One Red asks every 5 s), which blocked the event loop and froze the whole app."""
+    key = (sym, date, expiry)
+    hit = _PREV_OI.get(key)
+    if hit is not None:
+        return hit
+    try:
+        lo = (dt.date.fromisoformat(date[:10]) - dt.timedelta(days=PREV_OI_DAYS)).isoformat()
+    except ValueError:
+        return {}, None, None
     with _db() as c:
-        r = c.execute("SELECT MAX(trade_date) FROM options_eod WHERE symbol=? AND trade_date<? AND expiry=?", (sym, date, expiry)).fetchone()
+        r = c.execute("SELECT MAX(trade_date) FROM options_eod WHERE trade_date>=? AND trade_date<? AND symbol=? AND expiry=?", (lo, date, sym, expiry)).fetchone()
         prev = r[0] if r else None
         if not prev:
-            return {}, None, None
-        rows = c.execute("SELECT strike, opt, oi, lot_size FROM options_eod WHERE symbol=? AND trade_date=? AND expiry=?", (sym, prev, expiry)).fetchall()
-    return {(k, o): oi for k, o, oi, _ in rows}, prev, (rows[0][3] if rows else None)
+            out = ({}, None, None)
+        else:
+            rows = c.execute("SELECT strike, opt, oi, lot_size FROM options_eod WHERE trade_date=? AND symbol=? AND expiry=?", (prev, sym, expiry)).fetchall()
+            out = ({(k, o): oi for k, o, oi, _ in rows}, prev, (rows[0][3] if rows else None))
+    if len(_PREV_OI) > 256:
+        _PREV_OI.clear()
+    _PREV_OI[key] = out
+    return out
 
 
 @router.get("/intraday/chain")
