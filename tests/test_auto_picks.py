@@ -100,21 +100,26 @@ def test_apply_one_red_list_sizes_lots_for_1pct_risk_and_drops_flat_ones_off_the
     assert g.instruments["i-MINE"].auto is False     # the owner's own strategy stays theirs
 
 
-def test_a_buy_already_on_is_sized_from_the_close_to_its_stop_and_a_flat_one_is_resized(monkeypatch):
+def test_a_buy_already_on_waits_with_1_lot_and_the_next_buy_point_sets_the_lots(monkeypatch):
     g = FakeGroup()
+    _contracts(monkeypatch)
+    buy_on = lambda s: {"symbol": s, "state": "BUY", "point": None, "close": 1000.0, "stop": 600.0, "since": "2026-12-15", "sectors": ["Pharma"]}
+    st = {"log": []}
+    asyncio.run(ap.apply(g, "o", {"picks": [buy_on("GLEN")]}, st))
+    assert g.sizes == {"GLEN": 1} and g.removed == []                    # far stop of the old BUY does not skip it, nor size it: 1 lot, waits
     g.instruments["i-GLEN"] = SimpleNamespace(id="i-GLEN", symbol="GLEN", owner="o", auto=True, quantity=100, lots=1, lot_size=100)
     g.snapshots = {"i-GLEN": {"position": None, "ltp": 1000.0}}
-    _contracts(monkeypatch)
-    buy_on = lambda s: {"symbol": s, "state": "BUY", "point": None, "close": 1000.0, "stop": 950.0, "since": "2026-12-15", "sectors": ["Pharma"]}
-    st = {"log": []}
-    asyncio.run(ap.apply(g, "o", {"picks": [buy_on("GLEN"), buy_on("BHEL")]}, st))
-    assert g.removed == ["GLEN"] and g.sizes == {"GLEN": 20, "BHEL": 20}            # Rs 5,000 a lot from the close to the stop -> 20 lots
-    assert any("GLEN: 1 lot(s) -> 20 for 1 % risk" in e["msg"] for e in st["log"])
+    g.added.clear(); g.sizes.clear()
+    asyncio.run(ap.apply(g, "o", {"picks": [buy_on("GLEN")]}, st))
+    assert g.removed == [] and g.added == []                             # still a BUY on: unchanged
+    nxt = {"symbol": "GLEN", "state": "WAIT", "point": 1000.0, "close": 980.0, "stop": 950.0, "distance_pct": 2.0, "sectors": ["Pharma"]}
+    asyncio.run(ap.apply(g, "o", {"picks": [nxt]}, st))
+    assert g.removed == ["GLEN"] and g.sizes == {"GLEN": 20}              # next BUY 1000, stop 950: Rs 5,000 a lot -> 20 lots
     g.removed.clear(); g.added.clear()
     g.snapshots["i-GLEN"] = {"position": {"direction": "BUY"}, "ltp": 1000.0}
     g.instruments["i-GLEN"].lots = 5
-    asyncio.run(ap.apply(g, "o", {"picks": [buy_on("GLEN"), buy_on("BHEL")]}, st))
-    assert g.removed == [] and g.added == []                                          # an open position is never resized
+    asyncio.run(ap.apply(g, "o", {"picks": [nxt]}, st))
+    assert g.removed == [] and g.added == []                             # an open position is never resized
 
 
 def test_lots_for_one_percent_risk():

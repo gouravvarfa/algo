@@ -124,7 +124,7 @@ class Setup:
     since: str | None = None         # BUY state: the day the BUY came
 
 
-SCAN_V = 8                          # raise when the scan's rules change: the evening job then runs once more the same day
+SCAN_V = 9                          # raise when the scan's rules change: the evening job then runs once more the same day
 NO_BREAKEVEN = 1e9                  # a breakeven 'percent' never reached: the scanner's plain engine
 
 
@@ -517,7 +517,9 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         p = picked.get(inst.symbol)
         if p is None or (group.snapshots.get(inst.id) or {}).get("position"):
             continue
-        ref = p.get("point") if p.get("point") is not None else p.get("close")
+        if p.get("point") is None:                                       # a BUY is already on: nothing to size until the NEXT BUY point is known
+            continue
+        ref = p["point"]
         lot = getattr(inst, "lot_size", None) or ((inst.quantity or 0) // (getattr(inst, "lots", None) or 1)) or None
         want = lots_for(ref, p.get("stop"), lot) if lot else None
         if want and want != (getattr(inst, "lots", None) or 1):
@@ -541,8 +543,8 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         if not lot:
             _log(st, f"{sym} skipped: no futures contract found")
             continue
-        ref = p.get("point") if p.get("point") is not None else p.get("close")          # a BUY already on: from today's close to its stop
-        n = lots_for(ref, p.get("stop"), lot)
+        ref = p.get("point")                                              # Top Bottom rule: risk = the BUY entry (point) - its stop
+        n = lots_for(ref, p.get("stop"), lot) if ref is not None else None   # a BUY already on: waits with 1 lot; lots are set at the next BUY point
         if n == 0:
             _log(st, f"{sym} skipped: one lot risks ~₹{(ref - p['stop']) * lot:,.0f} to the stop, above ₹{RISK_CAP:,.0f} (1 % of capital)")
             continue
@@ -585,10 +587,10 @@ async def apply(group, owner: str, result: dict, st: dict) -> None:
         st.setdefault("auto_since", {})[inst.id] = dt.datetime.now(IST).strftime("%Y-%m-%d %H:%M")
         where = (f"BUY point {p['point']}, {p['distance_pct']}% below" if p.get("point") is not None else "its BUY signal already came, waits for the next")
         orr = p.get("one_red") or {}
-        where = where if p.get("point") is not None else f"a Top Bottom BUY is on since {p.get('since')} (the engine takes the next BUY)"
+        where = where if p.get("point") is not None else f"a Top Bottom BUY is on since {p.get('since')} (the engine takes the next BUY; its lots are set from that BUY's entry and stop)"
         _log(st, f"{sym} added (paper, Only BUY, {n} lot{'s' if n > 1 else ''}): One Red {orr.get('status') or ''} red {orr.get('red_date') or ''}, "
                  f"close {p['close']}, {where}, sector {', '.join(p['sectors'])}, "
-                 + (f"risk ~₹{risk:,.0f}, " if risk is not None else "risk not known: 1 lot, ") + f"margin ~₹{margin:,.0f}")
+                 + (f"risk ~₹{risk:,.0f}, " if risk is not None else "1 lot for now, ") + f"margin ~₹{margin:,.0f}")
 
 
 def adopt(group, owner: str, st: dict, picked: set) -> bool:
