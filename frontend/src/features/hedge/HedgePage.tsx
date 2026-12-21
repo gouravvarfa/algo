@@ -9,9 +9,10 @@ interface Side { opt: 'CE' | 'PE'; qty: number; opened: string; pnl: number | nu
 interface Position { id: string; expiry: string; hedge_expiry?: string; close_on?: string; vix: number; lots: number; lot_size: number; opened: string; realized: number; open_pnl: number; total: number
   rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
 interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
-export interface HedgeData { enabled: boolean; capital: number; lines: HLine[]; position: Position | null; cycles: Cycle[]; booked: number
+export interface MonthTarget { month: string; target: number; booked: number; pnl: number; points_month: number }
+export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; position: Position | null; cycles: Cycle[]; booked: number
   log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number; sell_band?: [number, number]; hedge_band?: [number, number]
-    max_lots?: number; min_width?: number; entry?: string; last_entry?: string } }
+    max_lots?: number; min_width?: number; entry?: string; last_entry?: string; lots_per_crore?: number; month_target?: number } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
@@ -50,9 +51,9 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
         {step(5, 'Next week keeps the direction',
           <>A week in which a line broke (only one side open) → ONLY that side next week. A week with no line break → both sides next week (non-directional),
             also when that week had only one side (the one-side entry stayed till the next weekly expiry).</>)}
-        {step(6, `Size: ${r.risk * 100}% of the capital`,
-          <>Lots = the most whose worst loss on one side (hedge distance, at least {r.min_width ?? 100} points, minus the credit, × lot) stays within {r.risk * 100}% of the capital
-            (₹{Math.round(capital * r.risk).toLocaleString('en-IN')} on {rs(capital)}); at most {r.max_lots ?? 60} lots.</>)}
+        {step(6, `Size: ${r.lots_per_crore ?? 67} lots a crore · target ${(r.month_target ?? 0.02) * 100}% a month`,
+          <>{r.lots_per_crore ?? 67} lots for every ₹1 crore of capital ({r.max_lots} lots on {rs(capital)}). The target is {(r.month_target ?? 0.02) * 100}% a month
+            (₹{Math.round(capital * (r.month_target ?? 0.02)).toLocaleString('en-IN')}): about 46 points a month, about 12 points a week, which the ₹{r.sell} sell minus the ₹{r.hedge} hedge collects.</>)}
         {step(7, 'Paper only', <>Fills are the live price of each leg; no order is sent to any broker.</>)}
       </>}
     </div>
@@ -89,7 +90,13 @@ export default function HedgePage() {
             <h2 style={{ margin: 0 }}>Weekly Hedge · NIFTY · PAPER</h2>
             <div className="sub">Every expiry day (Tuesday) at 09:30: the whole position is squared off and the new week entered at once (both sides after a quiet week; only the side still open after a line break) ·
               VIX below {d.rules.vix_cut}: sell next week's ₹15–16, hedge ₹3–5 in the current week · VIX {d.rules.vix_cut}+: both in the current week · both sides ·
-              a 15-min close beyond your line: support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.risk * 100}% of capital</div>
+              a 15-min close beyond your line: support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.lots_per_crore ?? 67} lots a crore · target {(d.rules.month_target ?? 0.02) * 100}% a month</div>
+            {d.month_target && <div className="row" style={{ gap: 16, marginTop: 8, flexWrap: 'wrap' }}>
+              <div><div className="sub">This month ({d.month_target.month}) · target 2%</div>
+                <b style={{ color: d.month_target.pnl >= 0 ? 'var(--success)' : 'var(--danger)' }}>₹{Math.round(d.month_target.pnl).toLocaleString('en-IN')}</b>
+                <span className="sub"> of ₹{Math.round(d.month_target.target).toLocaleString('en-IN')} ({Math.round((d.month_target.pnl / d.month_target.target) * 100)}%)</span></div>
+              <div><div className="sub">Needed</div><b>{d.month_target.points_month} pts a month · ~{Math.round(d.month_target.points_month / 4)} a week</b></div>
+            </div>}
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>

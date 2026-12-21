@@ -42,9 +42,11 @@ VIX_TOKEN = "99926017"
 SELL_TARGET, HEDGE_TARGET = 15.5, 4.0
 SELL_BAND, HEDGE_BAND = (8.0, 30.0), (1.0, 9.0)     # a pick outside these is refused (a broken chain), never forced
 VIX_CUT = 15.0
-RISK_SHARE = 0.02
+RISK_SHARE = 0.02                    # kept for old screens; the size is LOTS_PER_CRORE below
 DEFAULT_CAPITAL = 10_000_000
-MAX_LOTS = 60
+LOTS_PER_CRORE = 67                  # the owner's rule (21 Dec 2026, "The 2%" slide): Rs 1 cr sells 67 lots (4,355 qty of NIFTY)
+MONTH_TARGET = 0.02                  # ... and the target is 2 % a month: Rs 2 lakh on Rs 1 cr = 46 points a month = about 12 points a week
+MAX_LOTS = 67
 SESSION_OPEN, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 30)
 ENTRY_BAR = dt.time(9, 30)
 LAST_ENTRY = dt.time(15, 0)          # an entry missed at 09:30 (app restarted) is still taken until 15:00 that day
@@ -105,13 +107,16 @@ def plan(event: str) -> tuple[str, str]:
 
 
 def lots_for(capital: float, lot_size: int, sides: list[tuple[dict, dict]]) -> int:
-    """The most lots whose worst one-side loss stays within 2% of the capital (only one side can lose at expiry)."""
-    worst = 0.0
-    for sell, hedge in sides:
-        worst = max(worst, (max(MIN_WIDTH, abs(hedge["strike"] - sell["strike"])) - (sell["ltp"] - hedge["ltp"])) * lot_size)
-    if worst <= 0:
-        return 1
-    return max(1, min(MAX_LOTS, math.floor(capital * RISK_SHARE / worst)))
+    """The owner's rule (21 Dec 2026): 67 lots for every Rs 1 crore of capital, whatever the strikes (`lot_size`, `sides` kept for the callers)."""
+    return max(1, math.floor(capital / 10_000_000 * LOTS_PER_CRORE))
+
+
+def month_view(u: dict, capital: float, open_total: float, today: dt.date) -> dict:
+    """This month against the 2 % target: weeks closed this month plus the open week."""
+    ym = today.strftime("%Y-%m")
+    booked = sum(c.get("realized") or 0.0 for c in u.get("cycles", []) if str(c.get("closed", ""))[:7] == ym)
+    return {"month": ym, "target": round(capital * MONTH_TARGET, 2), "booked": round(booked, 2), "pnl": round(booked + open_total, 2),
+            "points_month": round(capital * MONTH_TARGET / (capital / 10_000_000 * LOTS_PER_CRORE * 65), 1)}
 
 
 def bar_closes(minutes: list[tuple], day: dt.date) -> dict[dt.datetime, float]:
@@ -321,7 +326,7 @@ class Runner:
         note(u, f"ENTRY: VIX {vix:.2f} -> sell {ex.strftime('%d %b')}, hedge {hx.strftime('%d %b')} "
                 f"({'VIX below 15: sell the week after, hedge the current week' if vix < VIX_CUT else 'VIX 15 or more: both the current week'}); "
                 f"squared off on {hx.strftime('%a %d %b')} 09:30"
-                f", {lots} lot (2% of Rs {u.get('capital') or DEFAULT_CAPITAL:,.0f})"
+                f", {lots} lots ({LOTS_PER_CRORE} a crore on Rs {u.get('capital') or DEFAULT_CAPITAL:,.0f}; target 2 % a month)"
                 + ("" if len(sides) == 2 else f"; ONLY the {'call' if sides[0] == 'CE' else 'put'} side: last week ended one-sided after a line break"), now)
         for o in sides:
             await self.open_side(u, o, now, "entry")
@@ -510,8 +515,10 @@ def view(u: dict, runner: Runner | None) -> dict:
         out_pos = {**{k: v for k, v in pos.items() if k not in ("sides",)}, "sides": sides, "open_pnl": round(open_pnl, 2),
                    "total": round(open_pnl + (pos.get("realized") or 0.0), 2)}
     booked = sum(c.get("realized") or 0.0 for c in u.get("cycles", []))
-    return {"enabled": u.get("enabled", False), "capital": u.get("capital", DEFAULT_CAPITAL), "lines": u.get("lines", []), "position": out_pos,
+    from app.paper_trading.engine import now_ist
+    month = month_view(u, u.get("capital", DEFAULT_CAPITAL), (out_pos or {}).get("total") or 0.0, now_ist().date())   # open week incl. its rolls
+    return {"month_target": month, "enabled": u.get("enabled", False), "capital": u.get("capital", DEFAULT_CAPITAL), "lines": u.get("lines", []), "position": out_pos,
             "cycles": u.get("cycles", [])[:52], "booked": round(booked, 2), "log": u.get("log", [])[:100],
             "rules": {"sell": SELL_TARGET, "hedge": HEDGE_TARGET, "vix_cut": VIX_CUT, "risk": RISK_SHARE, "sell_band": list(SELL_BAND),
-                      "hedge_band": list(HEDGE_BAND), "max_lots": MAX_LOTS, "min_width": MIN_WIDTH, "entry": ENTRY_BAR.strftime("%H:%M"),
+                      "hedge_band": list(HEDGE_BAND), "max_lots": lots_for(u.get("capital", DEFAULT_CAPITAL), 65, []), "lots_per_crore": LOTS_PER_CRORE, "month_target": MONTH_TARGET, "min_width": MIN_WIDTH, "entry": ENTRY_BAR.strftime("%H:%M"),
                       "last_entry": LAST_ENTRY.strftime("%H:%M")}}

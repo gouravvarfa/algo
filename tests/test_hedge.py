@@ -57,10 +57,13 @@ def test_crossed_needs_a_close_beyond_the_line():
     assert hedge.plan("support") == ("PE", "CE") and hedge.plan("resistance") == ("CE", "PE")
 
 
-def test_lots_two_percent_of_capital():
+def test_lots_67_a_crore_and_the_2_percent_month_target():
     sell, hed = {"strike": 26400.0, "ltp": 15.5}, {"strike": 26600.0, "ltp": 4.0}
-    # worst per lot = (200 - 11.5) * 65 = 12,252.5 -> 2 lakh / 12,252.5 = 16 lots
-    assert hedge.lots_for(10_000_000, 65, [(sell, hed)]) == 16
+    assert hedge.lots_for(10_000_000, 65, [(sell, hed)]) == 67              # the owner's slide: Rs 1 cr sells 67 lots (4,355 qty)
+    assert hedge.lots_for(5_000_000, 65, [(sell, hed)]) == 33 and hedge.lots_for(100_000, 65, []) == 1
+    u = {"cycles": [{"closed": "2026-12-09 09:30", "realized": 50_000.0}, {"closed": "2026-11-25 09:30", "realized": 99_999.0}]}
+    m = hedge.month_view(u, 10_000_000, 30_000.0, dt.date(2026, 12, 21))
+    assert m == {"month": "2026-12", "target": 200_000.0, "booked": 50_000.0, "pnl": 80_000.0, "points_month": 45.9}   # 2 L / 4,355 = 46 points
 
 
 def test_bar_closes_from_minutes():
