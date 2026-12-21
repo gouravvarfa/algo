@@ -35,7 +35,6 @@ const MAIN: Item[] = [
 // Not in the menu (owner, 18 Nov 2026: not used), but the pages still open from a direct link and keep their title.
 const HIDDEN: Item[] = [
   { to: '/history', label: 'History', icon: 'history' },
-  { to: '/options', label: 'Option Chain', icon: 'chain' },
 ]
 function titleFor(pathname: string): string {
   const all = [...MAIN, ...HIDDEN, { to: '/account', label: 'Account', icon: 'user' as IconName }]

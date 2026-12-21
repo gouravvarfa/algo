@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 
-from app.options import bhavcopy, chain as oc, master
+from app.options import bhavcopy, master
 from app.providers.angelone_client import get_margin
 from app.ops import flags as ops_flags
 from app.ops.stats import tracked
@@ -104,53 +104,6 @@ async def warm() -> None:
             await call()
         except Exception:
             pass
-
-
-def _leg(leg: oc.Leg | None) -> dict | None:
-    if leg is None:
-        return None
-    return {"symbol": leg.contract.symbol, "token": leg.contract.token, "ltp": leg.ltp, "bid": leg.bid, "ask": leg.ask, "volume": leg.volume, "oi": leg.oi,
-            "iv": leg.iv, "delta": leg.delta, "gamma": leg.gamma, "theta": leg.theta, "vega": leg.vega,
-            "greeks_source": leg.greeks_source, "flags": leg.flags, "liquid": oc.liquid(leg)}
-
-
-@router.get("/expiries")
-async def expiries(symbol: str = "BANKNIFTY"):
-    try:
-        info = await asyncio.to_thread(master.load_underlying, symbol)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return {"symbol": info.name, "expiries": [e.strftime("%d%b%Y").upper() for e in master.expiries(info)]}
-
-
-@router.get("/chain")
-async def chain(symbol: str = "BANKNIFTY", expiry: str = "nearest", strikes: int = 10, min_oi: int = 1000,
-                min_volume: int = 100, max_spread_pct: float = 10.0):
-    if provider is None:
-        raise HTTPException(503, "broker provider not ready")
-    try:
-        info = await asyncio.to_thread(master.load_underlying, symbol)
-        exp = master.pick_expiry(info, expiry)
-        session = await provider.get_session()
-        ch = await oc.fetch_chain(session, info, exp, max(1, min(strikes, 30)), min_oi=min_oi, min_volume=min_volume,
-                                  max_spread_pct=max_spread_pct)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    except Exception as exc:  # broker/network failure: report, never fabricate
-        raise HTTPException(502, f"chain fetch failed: {exc}")
-    ce_oi = sum((r["CE"].oi or 0) for r in ch.rows.values() if r.get("CE"))
-    pe_oi = sum((r["PE"].oi or 0) for r in ch.rows.values() if r.get("PE"))
-    helpers = {}
-    for side in ("CE", "PE"):
-        helpers[side] = {"otm_100": oc.otm_by_points(ch, side, 100), "delta_30": oc.by_delta(ch, side, 0.30),
-                         "premium_100": oc.nearest_premium(ch, side, 100)}
-    lot = info.contracts[0].lot_size if info.contracts else None
-    return {"symbol": ch.underlying, "expiry": ch.expiry.strftime("%d%b%Y").upper(), "spot": ch.spot, "vix": ch.vix,
-            "option_exch": info.exch, "underlying_spec": f"{info.spot_exch}:{info.underlying_for(exp)[0]}", "underlying_symbol": info.underlying_for(exp)[1],
-            "atm": oc.atm_strike(ch), "lot_size": lot, "market_open": ch.market_open, "pcr": round(pe_oi / ce_oi, 3) if ce_oi else None,
-            "fetched_at": ch.fetched_at.isoformat(timespec="seconds"), "violations": ch.violations, "stale": ch.stale,
-            "warnings": ch.warnings, "helpers": helpers,
-            "rows": [{"strike": k, "CE": _leg(v.get("CE")), "PE": _leg(v.get("PE"))} for k, v in sorted(ch.rows.items())]}
 
 
 def _db() -> sqlite3.Connection:

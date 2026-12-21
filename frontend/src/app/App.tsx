@@ -13,7 +13,6 @@ const SimulatorPage = lazy(() => import('../features/simulator/SimulatorPage'))
 const OptionsJournalPage = lazy(() => import('../features/journal/OptionsJournalPage'))
 const DryRunPage = lazy(() => import('../features/dryrun/DryRunPage'))
 const BuilderPage = lazy(() => import('../features/builder/BuilderPage'))
-const OptionChainPage = lazy(() => import('../features/options/OptionChainPage'))
 const SettingsPage = lazy(() => import('../features/settings/SettingsPage'))
 const PositionsPage = lazy(() => import('../features/positions/PositionsPage'))
 const RealTradesPage = lazy(() => import('../features/realtrades/RealTradesPage'))
@@ -76,7 +75,6 @@ export function App() {
         <Route path="/history" element={<Guard><BuilderPage view="history" /></Guard>} />
         <Route path="/options-journal" element={<Guard><OptionsJournalPage /></Guard>} />
         <Route path="/dry-run" element={<Guard><DryRunPage /></Guard>} />
-        <Route path="/options" element={<Guard><OptionChainPage /></Guard>} />
         <Route path="/settings" element={<Guard><SettingsPage /></Guard>} />
         <Route path="/positions" element={<Guard><PositionsPage /></Guard>} />
         <Route path="/real-trades" element={<Guard><RealTradesPage /></Guard>} />
