@@ -106,7 +106,7 @@ TICKER_INDICES: dict[str, tuple[str, str, str]] = {
     "NIFTY ENERGY": ("NSE", "99926020", "NIFTY ENERGY"), "NIFTY REALTY": ("NSE", "99926018", "NIFTY REALTY"), "NIFTY MEDIA": ("NSE", "99926031", "NIFTY MEDIA"),
     "NIFTY PSU BANK": ("NSE", "99926025", "PSU BANK"), "NIFTY INFRA": ("NSE", "99926019", "NIFTY INFRA"),
 }
-INDEX_CHART_TF = {"1D": ("ONE_DAY", 400, 900), "15m": ("FIFTEEN_MINUTE", 20, 120), "5m": ("FIVE_MINUTE", 5, 60),
+INDEX_CHART_TF = {"1D": ("ONE_DAY", 1900, 900), "15m": ("FIFTEEN_MINUTE", 60, 120), "5m": ("FIVE_MINUTE", 20, 60),   # ~5 years daily, 60 / 20 days intraday (owner, 21 Dec 2026: "poora data kyu nhi dikhraha pichla")
                   "1W": ("ONE_DAY", 1900, 1800), "1M": ("ONE_DAY", 1900, 1800)}   # weekly / monthly: built from ~5 years of daily candles (Angel One has no such interval)
 INDEX_CHART_RESAMPLE = {"1W": "W-MON", "1M": "MS"}   # interval, days, cache seconds
 SWEEP_MIN_SLEEP = 0.25                  # between two sweeps of the engine while ticks flow (seconds)
