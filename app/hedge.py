@@ -447,11 +447,23 @@ class Runner:
                     continue
                 close = bars[b]
                 lines = [x["price"] for x in u["lines"]]
-                ev = crossed(pos.get("last_close"), close, lines)
+                prev = pos.get("last_close")
+                skip = None
+                w = pos.pop("wait_break", None)          # a break 15 minutes ago: this close decides (owner, 21 Dec 2026: "jab jab support or resistance break hoga tab" 15 minute wait)
+                if w:
+                    if (close < w["line"]) if w["event"] == "support" else (close > w["line"]):
+                        note(u, f"{w['event']} {w['line']:g} still broken at the {key[11:]} close {close:.2f} (15 minutes after {w['bar'][11:]}): rolling", b)
+                        await self.on_break(u, w["event"], close, w["line"], b)
+                    else:
+                        skip = w["line"]                 # back across the same line: a failed break, not a break the other way
+                        note(u, f"{w['event']} {w['line']:g} broke at {w['bar'][11:]} but the {key[11:]} close {close:.2f} is back: no roll", b)
+                lines = [x for x in lines if x != skip]
+                ev = crossed(prev, close, lines)
                 if ev:
-                    hit = [x for x in lines if (pos["last_close"] >= x > close) or (pos["last_close"] <= x < close)]
+                    hit = [x for x in lines if (prev >= x > close) or (prev <= x < close)]
                     line = max(hit) if ev == "support" else min(hit)
-                    await self.on_break(u, ev, close, line, b)
+                    pos["wait_break"] = {"event": ev, "line": line, "bar": key, "close": close}
+                    note(u, f"{ev} {line:g} broken at the {key[11:]} close {close:.2f}: waiting 15 minutes, the next close decides", b)
                 pos["last_bar"], pos["last_close"] = key, close
                 changed = True
             return changed

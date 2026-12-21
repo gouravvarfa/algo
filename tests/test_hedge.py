@@ -207,3 +207,30 @@ def test_a_one_side_week_with_no_new_break_goes_back_to_both_sides():
     bars = {dt.datetime.combine(close_on, dt.time(9, 30)): 25900.0}
     asyncio.run(r._user_step(u, dt.datetime.combine(close_on, dt.time(9, 30, 5)), list(bars), bars, True))   # no break that week
     assert u["cycles"][0]["breaks"] == 0 and set(u["position"]["sides"]) == {"CE", "PE"}
+
+
+def test_a_line_break_waits_15_minutes_and_the_next_close_decides():
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}]
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 30, 5), 14.0, 26000))
+    pos = u["position"]
+    pos["last_bar"], pos["last_close"] = "2026-12-23 10:00", 25900.0
+    day = dt.date(2026, 12, 23)
+    at = lambda h, m: dt.datetime.combine(day, dt.time(h, m))
+    step = lambda bars, now: asyncio.run(r._user_step(u, now, sorted(bars), bars, False))
+    r.market(25750)
+    bars = {at(10, 15): 25750.0}
+    step(bars, at(10, 15))
+    assert set(pos["sides"]) == {"CE", "PE"} and pos["wait_break"]["line"] == 25800.0     # broken: nothing done yet, waits 15 minutes
+    bars[at(10, 30)] = 25820.0                                                           # back above the line: a failed break
+    step(bars, at(10, 30))
+    assert set(pos["sides"]) == {"CE", "PE"} and "wait_break" not in pos and pos["rolls"] == 0
+    bars[at(10, 45)] = 25760.0                                                           # broken again ...
+    step(bars, at(10, 45))
+    assert pos["wait_break"]["bar"] == "2026-12-23 10:45"
+    bars[at(11, 0)] = 25740.0                                                            # ... and still below 15 minutes later: rolled
+    step(bars, at(11, 0))
+    assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1 and "wait_break" not in pos
