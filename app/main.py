@@ -536,7 +536,12 @@ async def channel_view(request: Request):
     async with _channel_lock():
         st = cb.load_state()
         u = cb.user_state(st, me["id"])
-        return cb.view(st, u, channel_runner, now_ist())
+        out = cb.view(st, u, channel_runner, now_ist())
+    try:
+        out["options"] = await channel_runner.option_charts(now_ist()) if channel_runner is not None else {}
+    except Exception:
+        out["options"] = {}
+    return out
 
 
 @app.post("/api/channel-break/settings")

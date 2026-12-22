@@ -363,6 +363,12 @@ class Runner:
         merged.update(live)
         return [merged[k] for k in sorted(merged)]
 
+    def _bg_history(self, now: dt.datetime) -> None:
+        """Today's earlier minutes are read in the background: the 1-second loop (exits, entries) never waits for Angel One."""
+        t = getattr(self, "_hist_task", None)
+        if t is None or t.done():
+            self._hist_task = asyncio.create_task(self._fill_history(now))
+
     async def _fill_history(self, now: dt.datetime) -> None:
         if self.fut is None or (self._hist_day == now.date() and self._hist) or time.monotonic() - self._hist_at < 120:
             return
@@ -407,6 +413,65 @@ class Runner:
             return None
         sym = next((c.symbol for c in info.contracts if str(c.token) == str(o["token"])), str(o["token"]))
         return {"symbol": sym, "token": str(o["token"]), "strike": row["strike"], "expiry": ex.isoformat(), "ltp": float(o["ltp"]), "lot": lot}
+
+    async def option_charts(self, now: dt.datetime) -> dict:
+        """The ATM CALL and PUT (strike nearest NIFTY; the open trade's own option for its side), 3-minute premium candles from Angel One
+        (asked at most once a minute per option) with the live ticks on the newest one: {CALL: {symbol, ltp, candles}, PUT: {...}}."""
+        from app.options import master
+        today = now.date()
+        cache = getattr(self, "_opt_cache", {})
+        self._opt_cache = cache
+        try:
+            info = await asyncio.to_thread(master.load_underlying, SYMBOL)
+        except Exception:
+            return {}
+        exs = sorted({c.expiry for c in info.contracts if c.expiry >= today})
+        if not exs:
+            return {}
+        ex = exs[0] if exs[0] > today or now.time() < SESSION_CLOSE else (exs[1] if len(exs) > 1 else exs[0])
+        spot = self.ltp(INDEX_TOKEN)
+        if spot is None:
+            m = self.minutes(today)
+            spot = m[-1][4] if m else (self.hist15[-1]["close"] if getattr(self, "hist15", None) else None)
+        if spot is None:
+            return {}
+        out = {}
+        held = {}
+        for u in load_state().get("users", {}).values():
+            p = u.get("position")
+            if p:
+                held[p["side"]] = p
+        for side, ot in (("CALL", "CE"), ("PUT", "PE")):
+            if side in held:
+                tok, sym = held[side]["token"], held[side]["symbol"]
+            else:
+                cs = [c for c in info.contracts if c.expiry == ex and c.option_type == ot]
+                if not cs:
+                    continue
+                c = min(cs, key=lambda c: abs(c.strike - spot))
+                tok, sym = str(c.token), c.symbol
+            hit = cache.get(tok)
+            if hit is None or time.monotonic() - hit[0] > 120:
+                cache[tok] = hit = (time.monotonic(), hit[1] if hit else [])     # answered at once from the cache; the refresh runs on its own
+                asyncio.create_task(self._load_opt(tok))
+            day = max((r[0].date() for r in hit[1]), default=today)
+            bs = bars(hit[1], day, now if day == today else dt.datetime.combine(day, SESSION_CLOSE), 3, partial=True)
+            ltp = self.ltp(tok)
+            if bs and ltp:
+                bs[-1]["close"], bs[-1]["high"], bs[-1]["low"] = ltp, max(bs[-1]["high"], ltp), min(bs[-1]["low"], ltp)
+            out[side] = {"symbol": sym, "ltp": ltp, "held": side in held,
+                         "candles": [{"time": _ts(b["t"]), "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"]} for b in bs]}
+        if len(cache) > 20:
+            cache.pop(next(iter(cache)))
+        return out
+
+    async def _load_opt(self, tok: str) -> None:
+        try:
+            df = await self.engine._candles("NFO", tok, "THREE_MINUTE", 1, include_partial=True)
+            rows = [(t.to_pydatetime().replace(tzinfo=None), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in df.iterrows()]
+            self._opt_cache[tok] = (time.monotonic(), rows)
+        except Exception as exc:
+            log.debug("channel break: option candles %s: %s", tok, exc)
 
     def pin(self, token: str) -> None:
         from app.options import api as options_api
@@ -525,16 +590,19 @@ class Runner:
 
     async def tick(self, now: dt.datetime) -> None:
         from app.paper_trading.engine import NSE, market_open
-        if not market_open(now, NSE):
-            return
         today = now.date()
         if self.fut is None or self.fut["expiry"] < today.isoformat():
             self.fut = future_contract(today)
             if self.fut is None:
                 return
+        if not market_open(now, NSE):
+            # after the close the page still shows the chart: the lines and the stored 15-minute candles, today's minutes from Angel One
+            await asyncio.to_thread(self._day_lines, today)
+            self._bg_history(now)
+            return
         self.feed.subscribe("NFO", str(self.fut["token"]))
         self.feed.subscribe("NSE", INDEX_TOKEN)
-        await self._fill_history(now)
+        self._bg_history(now)
         await asyncio.to_thread(self._day_lines, today)
         st = load_state()
         if await self.step(st, now):

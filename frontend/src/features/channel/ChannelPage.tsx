@@ -14,7 +14,7 @@ interface Trade { id: string; entered: string; exited: string; kind: string; sid
   fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number }
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
-  live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles3: Candle[]
+  options?: Record<'CALL' | 'PUT', { symbol: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles3: Candle[]
   rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number } }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
@@ -164,6 +164,20 @@ export default function ChannelPage() {
       <div className="card">
         <h3 style={{ margin: 0 }}>3 minute · today · {shown ? `channel of ${shown.kind} ${shown.t.slice(11)}` : 'channel appears when a setup breaks'}</h3>
         <Chart candles={d.candles3} lines={tradeLines} segs={segs} fitKey="c3" height={320} />
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>
+      {(['CALL', 'PUT'] as const).map((side) => {
+        const o = d.options?.[side]
+        const lines: Line[] = p && p.side === side ? [{ price: p.entry, title: `BUY ${p.lots} lots`, color: '#2563eb' }] : []
+        return (
+          <div className="card" key={side}>
+            <h3 style={{ margin: 0 }}><span style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626', color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13 }}>
+              ATM {side} · 3 MIN</span>{o ? `${o.symbol}${o.held ? ' (open trade)' : ''}${o.ltp != null ? ` · ${num(o.ltp)}` : ''}` : 'loading…'}</h3>
+            <Chart candles={o?.candles ?? []} lines={lines} segs={[]} fitKey={`${side}-${o?.symbol ?? ''}`} height={280} />
+          </div>
+        )
+      })}
       </div>
 
       <div className="card">
