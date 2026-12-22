@@ -414,6 +414,16 @@ class Runner:
         sym = next((c.symbol for c in info.contracts if str(c.token) == str(o["token"])), str(o["token"]))
         return {"symbol": sym, "token": str(o["token"]), "strike": row["strike"], "expiry": ex.isoformat(), "ltp": float(o["ltp"]), "lot": lot}
 
+    async def _keep_chain(self, today: dt.date) -> None:
+        try:
+            from app.options import api as options_api, master
+            info = await asyncio.to_thread(master.load_underlying, SYMBOL)
+            ex = pick_expiry(master.expiries(info), today)
+            if ex is not None:
+                await options_api.live_chain(symbol=SYMBOL, expiry=ex.isoformat())
+        except Exception as exc:
+            log.debug("channel break: chain refresh failed: %s", exc)
+
     async def option_charts(self, now: dt.datetime) -> dict:
         """The ATM CALL and PUT (strike nearest NIFTY; the open trade's own option for its side), 3-minute premium candles from Angel One
         (asked at most once a minute per option) with the live ticks on the newest one: {CALL: {symbol, ltp, candles}, PUT: {...}}."""
@@ -603,6 +613,11 @@ class Runner:
         self.feed.subscribe("NFO", str(self.fut["token"]))
         self.feed.subscribe("NSE", INDEX_TOKEN)
         self._bg_history(now)
+        if time.monotonic() - self._chain_at > 30:              # the ATM call / put kept subscribed all day: a break finds a live price at once
+            self._chain_at = time.monotonic()
+            t = getattr(self, "_chain_task", None)
+            if t is None or t.done():
+                self._chain_task = asyncio.create_task(self._keep_chain(today))
         await asyncio.to_thread(self._day_lines, today)
         st = load_state()
         if await self.step(st, now):
