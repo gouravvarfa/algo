@@ -72,6 +72,8 @@ async def lifespan(_: FastAPI):
         logging.getLogger(__name__).warning("options journal backfill failed: %s", e)
     asyncio.create_task(options_api.warm())
     asyncio.create_task(option_collector.loop(provider))   # daily after-close 1-minute option download (REST only; the WebSocket feed is untouched)
+    from app import nifty_fut_candles
+    asyncio.create_task(nifty_fut_candles.loop(provider))  # NIFTY futures 15-minute candles into the candle store, hourly, same session (charts / research)
     asyncio.create_task(_selftest_loop())                  # known-answer checks every 10 minutes (developer panel)
     from app.ops import market_calendar
     asyncio.create_task(market_calendar.loop())             # NSE trading holidays into the market calendar (at start, then every 12 h)
