@@ -33,12 +33,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(nam
 engine: "data_source.EngineGroup | None" = None     # the Angel One engine (+ the Sahi engine once a Sahi key exists): see app/data_source.py
 hub: live_stream.StreamHub | None = None
 hedge_runner = None                                   # Weekly Hedge (app/hedge.py): paper only
-channel_runner = None                                 # Channel Break (app/channel_break.py): NIFTY future setups, ATM call / put, paper only
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine, hub, hedge_runner, channel_runner
+    global engine, hub, hedge_runner
     from app.ops import logbuffer
     logbuffer.install()                   # the developer's Live logs page reads this copy (the server's logs go to the journal)
     provider = AngelOneProvider()
@@ -82,8 +81,7 @@ async def lifespan(_: FastAPI):
     hedge_runner = hedge.Runner(angel)
     asyncio.create_task(hedge_runner.loop())               # Weekly Hedge: entries, 15-minute line checks and expiry settlement (paper only)
     from app import channel_break
-    channel_runner = channel_break.Runner(angel)
-    asyncio.create_task(channel_runner.loop())             # Channel Break: NIFTY future 15-min setups, 3-min channel break, ATM call / put (paper only)
+    channel_break.start(engine)                            # Channel Break: one runner per data source (Angel One / Sahi), ATM call / put (paper only)
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -523,23 +521,22 @@ class ChannelSettings(BaseModel):
     risk_pct: float | None = None
 
 
-def _channel_lock():
-    return channel_runner.lock if channel_runner is not None else asyncio.Lock()
-
-
 @app.get("/api/channel-break")
 async def channel_view(request: Request):
-    """Channel Break (app/channel_break.py): the person's paper book, today's lines, setups and the future's 15 / 3-minute candles."""
+    """Channel Break (app/channel_break.py): the person's paper book, today's lines, setups and the future's 15 / 3-minute candles, from
+    their own data source (Sahi or Angel One). Read from memory: no lock, no file, nothing the trading loop waits for."""
     me = _logged_in(request)
     from app import channel_break as cb
     from app.paper_trading.engine import now_ist
-    async with _channel_lock():
-        st = cb.load_state()
-        u = cb.user_state(st, me["id"])
-        out = cb.view(st, u, channel_runner, now_ist())
+    now = now_ist()
+    r = cb.runner_for(me["id"])
+    st = cb.BOOK.state()
+    u = cb.user_state(st, me["id"])
+    out = cb.view(st, u, r, now)
     try:
-        out["options"] = await channel_runner.option_charts(now_ist()) if channel_runner is not None else {}
+        out["options"] = r.option_charts(now) if r is not None else {}
     except Exception:
+        logging.getLogger(__name__).exception("channel break option charts")
         out["options"] = {}
     return out
 
@@ -550,20 +547,19 @@ async def channel_settings(body: ChannelSettings, request: Request):
     from app import channel_break as cb
     from app.paper_trading.engine import now_ist
     now = now_ist()
-    async with _channel_lock():
-        st = cb.load_state()
-        u = cb.user_state(st, me["id"])
-        if body.capital is not None and body.capital >= 10_000:
-            u["capital"] = float(body.capital)
-            cb.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
-        if body.risk_pct is not None and 0 < body.risk_pct <= 10:
-            u["risk_pct"] = float(body.risk_pct)
-            cb.note(u, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade)", now)
-        if body.enabled is not None and body.enabled != u["enabled"]:
-            u["enabled"] = body.enabled
-            cb.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
-        cb.save_state(st)
-        return cb.view(st, u, channel_runner, now)
+    st = cb.BOOK.state()                       # the runners' own book in memory (a copy read from the file would be overwritten by them)
+    u = cb.user_state(st, me["id"])
+    if body.capital is not None and body.capital >= 10_000:
+        u["capital"] = float(body.capital)
+        cb.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
+    if body.risk_pct is not None and 0 < body.risk_pct <= 10:
+        u["risk_pct"] = float(body.risk_pct)
+        cb.note(u, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade)", now)
+    if body.enabled is not None and body.enabled != u["enabled"]:
+        u["enabled"] = body.enabled
+        cb.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
+    cb.BOOK.save()
+    return cb.view(st, u, cb.runner_for(me["id"]), now)
 
 
 @app.get("/api/auto-picks")

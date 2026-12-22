@@ -7,7 +7,8 @@ id,isin,symbol,company_name,series,underlying_symbol,exchange,segment,token,inst
 
 Tokens handed to the rest of the app are "S" + id ("S1963491"): they can never be mistaken for an Angel One token in the shared candle
 store, the live-price maps or the browser stream. Only NSE cash / indices and NFO futures are kept: Sahi's tick stream has no MCX segment
-(its ExchangeSegment enum is NSE, BSE, NFO, BFO), so gold and silver stay on Angel One. Options are not loaded (they are most of the file).
+(its ExchangeSegment enum is NSE, BSE, NFO, BFO), so gold and silver stay on Angel One. Of the options (most of the file) only the NIFTY
+index options are kept (Channel Break's ATM call / put for a person on Sahi, owner 22 Dec 2026), with their strike and CE / PE.
 """
 from __future__ import annotations
 
@@ -27,9 +28,10 @@ from app.providers.angelone_scrip_master import FutureContract, ScripMatch
 log = logging.getLogger("sahi")
 URL = "https://assets.sahi.com/external/instruments.csv"
 CACHE_PATH = Path("data/sahi/instruments.json")
-CACHE_VERSION = 2                     # raised whenever parse_csv keeps different rows (2: SENSEX, 5 Dec 2026): an older copy is read again from Sahi
+CACHE_VERSION = 3                     # raised whenever parse_csv keeps different rows (2: SENSEX, 5 Dec 2026; 3: NIFTY options, 22 Dec 2026): an older copy is read again
 PREFIX = "S"
 KEEP_TYPES = {"IDX", "STK", "FUTSTK", "FUTIDX"}
+OPTION_UNDERLYINGS = {"NIFTY"}        # index options kept (OPTIDX on NFO): Channel Break (app/channel_break.py)
 INDEX_NAMES = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FIN SERVICE", "MIDCPNIFTY": "NIFTY MID SELECT",
                "INDIAVIX": "INDIA VIX", "NIFTYIT": "NIFTY IT"}      # Sahi's company_name of each index (checked in instruments.csv, 5 Dec 2026)
 # The market bar's indices (engine.TICKER_INDICES keys) by their name in Sahi's list; SENSEX is the one BSE index kept.
@@ -85,13 +87,16 @@ def _num(raw, cast=float, default=0):
 
 
 def parse_csv(text: str) -> list[dict]:
-    """The rows the app needs, as small dicts (NSE cash + indices, NFO futures)."""
+    """The rows the app needs, as small dicts (NSE cash + indices, NFO futures, the NIFTY index options with strike / opt)."""
     out = []
     for r in csv.DictReader(io.StringIO(text)):
         it = (r.get("instrument_type") or "").strip().upper()
-        if it not in KEEP_TYPES:
+        opt = it == "OPTIDX" and (r.get("underlying_symbol") or "").strip().upper() in OPTION_UNDERLYINGS
+        if it not in KEEP_TYPES and not opt:
             continue
         seg = (r.get("segment") or "").strip().upper()
+        if opt and seg != "NFO":
+            continue
         if it == "STK" and seg != "NSE":
             continue
         if it == "IDX" and not (seg == "NSE" or (seg == "BSE" and (r.get("company_name") or "").strip().upper() in BSE_INDICES)):
@@ -102,11 +107,21 @@ def parse_csv(text: str) -> list[dict]:
             iid = int(r["id"])
         except (KeyError, TypeError, ValueError):
             continue
-        out.append({"id": iid, "symbol": (r.get("symbol") or "").strip().upper(), "name": (r.get("company_name") or "").strip().upper(),
-                    "underlying": (r.get("underlying_symbol") or "").strip().upper(), "segment": seg, "type": it,
-                    "expiry": _iso_expiry(r.get("expiry_date") or ""), "lot_size": _num(r.get("lot_size"), int, 0),
-                    "tick_size": round(_num(r.get("tick_size"), float, 0.0), 4), "series": (r.get("series") or "").strip().upper()})
+        row = {"id": iid, "symbol": (r.get("symbol") or "").strip().upper(), "name": (r.get("company_name") or "").strip().upper(),
+               "underlying": (r.get("underlying_symbol") or "").strip().upper(), "segment": seg, "type": it,
+               "expiry": _iso_expiry(r.get("expiry_date") or ""), "lot_size": _num(r.get("lot_size"), int, 0),
+               "tick_size": round(_num(r.get("tick_size"), float, 0.0), 4), "series": (r.get("series") or "").strip().upper()}
+        if opt:
+            row["strike"] = round(_num(r.get("strike_price"), float, 0.0), 2)
+            row["opt"] = (r.get("option_type") or "").strip().upper()
+            if row["opt"] not in ("CE", "PE") or row["strike"] <= 0 or not row["expiry"]:
+                continue
+        out.append(row)
     return out
+
+
+def _read_cache() -> dict:
+    return json.loads(CACHE_PATH.read_text())
 
 
 async def _download(transport: httpx.AsyncBaseTransport | None = None) -> str:
@@ -126,7 +141,7 @@ async def rows(transport: httpx.AsyncBaseTransport | None = None, now: dt.dateti
         if _rows is not None and _loaded_for == day:
             return _rows
         try:
-            cached = json.loads(CACHE_PATH.read_text())
+            cached = await asyncio.to_thread(_read_cache)          # ~10 MB: off the event loop, so live ticks never wait for it
             if cached.get("day") == day and cached.get("rows") and cached.get("version") == CACHE_VERSION:
                 _rows, _loaded_for = cached["rows"], day
                 return _rows
@@ -134,7 +149,7 @@ async def rows(transport: httpx.AsyncBaseTransport | None = None, now: dt.dateti
             pass
         t0 = time.monotonic()
         try:
-            parsed = parse_csv(await _download(transport))
+            parsed = await asyncio.to_thread(parse_csv, await _download(transport))   # ~110k lines: off the event loop
         except Exception as exc:
             if _rows is not None:                    # yesterday's list is still right for every contract that has not expired
                 log.warning("Sahi scrip master download failed (%s); keeping the previous list", str(exc)[:80])
@@ -190,6 +205,12 @@ async def resolve_equity(symbol: str) -> ScripMatch | None:
     hits = [r for r in await rows() if r["type"] == "STK" and r["symbol"] == s]
     hits.sort(key=lambda r: r["series"] != "EQ")      # the EQ series first
     return ScripMatch(token=token_of(hits[0]["id"]), trading_symbol=s, exch_seg="NSE") if hits else None
+
+
+async def option_rows(underlying: str) -> list[dict]:
+    """The kept index options of an underlying (OPTION_UNDERLYINGS): rows with id, symbol, expiry (ISO), strike, opt (CE / PE), lot_size."""
+    u = underlying.upper()
+    return [r for r in await rows() if r["type"] == "OPTIDX" and r["underlying"] == u]
 
 
 async def get_future_contracts(underlying: str) -> list[FutureContract]:

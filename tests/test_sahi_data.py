@@ -41,9 +41,11 @@ def master():
     sahi_scrip_master._reset_for_tests()
 
 
-def test_the_scrip_master_keeps_nse_cash_indices_and_nfo_futures_only():
+def test_the_scrip_master_keeps_nse_cash_indices_nfo_futures_and_the_nifty_options_only():
     rows = sahi_scrip_master.parse_csv(CSV)
-    assert {r["type"] for r in rows} == {"IDX", "STK", "FUTSTK", "FUTIDX"}            # no options, no MCX (Sahi streams no MCX)
+    assert {r["type"] for r in rows} == {"IDX", "STK", "FUTSTK", "FUTIDX", "OPTIDX"}  # no MCX (Sahi streams no MCX)
+    opt = next(r for r in rows if r["type"] == "OPTIDX")                              # NIFTY index options only (Channel Break)
+    assert (opt["underlying"], opt["strike"], opt["opt"], opt["expiry"]) == ("NIFTY", 25000.0, "CE", "2026-10-27")
     fut = next(r for r in rows if r["id"] == 1963491)
     assert fut["expiry"] == "2026-11-23" and fut["lot_size"] == 500 and fut["tick_size"] == 0.1 and fut["underlying"] == "RELIANCE"
 

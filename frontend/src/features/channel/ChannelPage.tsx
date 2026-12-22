@@ -15,7 +15,8 @@ interface Trade { id: string; entered: string; exited: string; kind: string; sid
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
   options?: Record<'CALL' | 'PUT', { symbol: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles3: Candle[]
-  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number } }
+  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number }
+  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number } }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
@@ -124,6 +125,9 @@ export default function ChannelPage() {
           <div><div className="sub">Net of est. costs</div><b style={{ color: tone(d.net) }}>{rs(d.net)}</b></div>
           <div><div className="sub">Trades / wins</div><b>{d.count} / {d.wins}</b></div>
           <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
+          <div><div className="sub">Data (future, index, options)</div><b>{d.source ?? 'Angel One'}</b></div>
+          <div><div className="sub">Decision at a candle close</div><b>{d.speed?.last_us != null ? `${d.speed.last_us.toLocaleString('en-IN')} µs` : '–'}</b>
+            {d.speed?.max_us ? <span className="sub"> (max {d.speed.max_us.toLocaleString('en-IN')} µs)</span> : null}</div>
           <div>
             <div className="sub">Capital (risk per trade {rs(d.capital * d.risk_pct / 100)})</div>
             <div className="row" style={{ gap: 6 }}>
@@ -157,12 +161,12 @@ export default function ChannelPage() {
 
       <div className="card">
         <h3 style={{ margin: 0 }}>15 minute · {d.future?.symbol ?? 'NIFTY future'} · support / resistance</h3>
-        {d.lines.length === 0 && <p className="sub">The lines come from the stored 15-minute future candles (market hours).</p>}
+        <p className="sub" style={{ margin: '4px 0 0' }}>{d.lines.length ? `${d.lines.length} lines from ${d.lines_from || 'the 15-minute history'} before today` : 'The lines are worked out from the 15-minute history before today (loading).'}</p>
         <Chart candles={d.candles15} lines={[...srLines, ...tradeLines]} segs={[]} fitKey="c15" height={360} />
       </div>
 
       <div className="card">
-        <h3 style={{ margin: 0 }}>3 minute · today · {shown ? `channel of ${shown.kind} ${shown.t.slice(11)}` : 'channel appears when a setup breaks'}</h3>
+        <h3 style={{ margin: 0 }}>3 minute · today · {(d.live_channels ?? []).length ? `watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')} (orange)` : 'a channel appears when a setup is watched'}{shown ? ` · last break ${shown.kind} ${shown.t.slice(11)} (purple)` : ''}</h3>
         <Chart candles={d.candles3} lines={tradeLines} segs={segs} fitKey="c3" height={320} />
       </div>
 
