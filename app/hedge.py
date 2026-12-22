@@ -8,7 +8,10 @@ Rules (as the owner decided them; the weekly cycle as changed on 16 Dec 2026)
     The hedge therefore never outlives the position: everything is closed on the morning the hedge expires.
   * Both sides: SELL the OTM option priced closest to Rs 15.5; BUY a hedge priced closest to Rs 4 (Rs 3-5) at the sold strike or
     further out (strictly further when both are the same expiry), call and put.
-  * Lines: each person draws any number of lines on the daily / weekly chart and drags them; the system reads them, it never draws them.
+  * Lines: each person draws any number of lines on the daily / weekly chart and drags them. The SYSTEM also draws lines (owner,
+    22 Dec 2026): 3 resistances + 3 supports on the daily and on the weekly chart (auto_levels: the research recipe), worked out at the
+    entry and kept for the week; and on the entry day the nearest 15-minute resistance above / support below, if one formed that day,
+    kept for the week too. A 15-minute close beyond ANY of these lines (the person's or the system's) is a break.
   * A 15-minute candle CLOSING below a line (support broken): the put side is closed; the call side is closed and a fresh Rs 15.5 call
     + Rs 4 hedge is sold (same expiry). Closing above a line (resistance broken): the call side is closed; the put side is closed and a
     fresh Rs 15.5 put + Rs 4 hedge is sold. Every further break does the same. There is no stop-loss: only the lines move the position.
@@ -103,6 +106,115 @@ def crossed(prev: float | None, close: float, lines: list[float]) -> str | None:
     if any(prev <= x < close for x in lines):
         return "resistance"
     return None
+
+
+def auto_levels(o, h, l, c, sw: int, half_life: float, n_each: int = 3, max_dist_atr: float = 6.0) -> list[dict]:
+    """The research recipe (22 Dec 2026) for one timeframe's support / resistance LINES, as arrays of open/high/low/close:
+    swing highs / lows (sw bars a side), each weighed by recency (half-life in bars; Chung & Bellotti 2021: bounce odds fall with the
+    time since the last bounce) x reaction (how far price went away, in ATR, 0.3-3); a level = a peak of the weighted density of the pivot
+    prices (bandwidth 0.25 ATR) with 2+ pivots within 0.5 ATR (more earlier bounces -> more likely again); the line snaps to a round
+    100 / 50 within 0.25 ATR (Osler 2003: orders cluster at round numbers). n_each resistances above the last close, n_each supports
+    below, within max_dist_atr ATR of it (a line further away does not matter to a week), at least 1 ATR apart, best score first."""
+    import numpy as np
+    o, h, l, c = (np.asarray(x, dtype=float) for x in (o, h, l, c))
+    n = len(c)
+    if n < 2 * sw + 15:
+        return []
+    tr = np.maximum(h[1:] - l[1:], np.maximum(abs(h[1:] - c[:-1]), abs(l[1:] - c[:-1])))
+    atr = np.r_[np.full(14, tr[:14].mean()), np.convolve(tr, np.ones(14) / 14, "valid")]
+    a = float(atr[-1])
+    piv = []
+    for i in range(sw, n - sw):
+        for v, high in ((h[i], True), (l[i], False)):
+            w = (h if high else l)[i - sw:i + sw + 1]
+            if v != (w.max() if high else w.min()):
+                continue
+            j = slice(i + 1, min(n, i + 3 * sw + 1))
+            away = (v - l[j].min()) if high else (h[j].max() - v)
+            piv.append((float(v), i, 0.5 ** ((n - 1 - i) / half_life) * min(3.0, max(0.3, away / atr[i]))))
+    if not piv:
+        return []
+    p = np.array([x[0] for x in piv]); wt = np.array([x[2] for x in piv])
+    grid = np.arange(l.min() - a, h.max() + a, a / 20)
+    dens = (wt[None, :] * np.exp(-0.5 * ((grid[:, None] - p[None, :]) / (0.25 * a)) ** 2)).sum(axis=1)
+    found = []
+    for k in range(1, len(grid) - 1):
+        if not (dens[k] >= dens[k - 1] and dens[k] > dens[k + 1]):
+            continue
+        near = [x for x in piv if abs(x[0] - grid[k]) <= 0.5 * a]
+        if len(near) < 2:
+            continue
+        line = float(grid[k])
+        for step in (100, 50):
+            r = round(line / step) * step
+            if abs(r - line) <= 0.25 * a:
+                line = float(r); break
+        found.append({"price": round(line, 2), "score": float(dens[k]) + (0.5 if line % 50 == 0 else 0), "touches": len(near),
+                      "last": max(x[1] for x in near)})
+    out = []
+    found = [x for x in found if abs(x["price"] - c[-1]) <= max_dist_atr * a]
+    for kind, side in (("R", [x for x in found if x["price"] > c[-1]]), ("S", [x for x in found if x["price"] < c[-1]])):
+        pick: list[dict] = []
+        for x in sorted(side, key=lambda x: -x["score"]):
+            if all(abs(x["price"] - y["price"]) >= a for y in pick):
+                pick.append(x)
+            if len(pick) == n_each:
+                break
+        out += [{**x, "kind": kind, "rank": i + 1, "score": round(x["score"], 2)} for i, x in enumerate(pick)]
+    return out
+
+
+def system_lines(daily: list[tuple]) -> list[dict]:
+    """The system's daily and weekly lines from daily NIFTY candles (date, open, high, low, close), before today: 3 resistances and 3
+    supports on each chart; a daily line within 0.5 daily ATR of a weekly one is left out (the weekly one is kept)."""
+    if len(daily) < 60:
+        return []
+    import pandas as pd
+    df = pd.DataFrame(daily, columns=["d", "o", "h", "l", "c"]).set_index("d")
+    df.index = pd.to_datetime(df.index)
+    wk = df.resample("W-FRI").agg({"o": "first", "h": "max", "l": "min", "c": "last"}).dropna()
+    dl = auto_levels(df.o, df.h, df.l, df.c, 5, 120)
+    wl = auto_levels(wk.o, wk.h, wk.l, wk.c, 3, 26)
+    tr = (df.h - df.l).tail(14).mean()
+    out = [{"id": f"auto-W-{x['kind']}{x['rank']}", "price": x["price"], "tf": "W", "auto": True, "kind": x["kind"], "touches": x["touches"]} for x in wl]
+    for x in dl:
+        if all(abs(x["price"] - y["price"]) > 0.5 * tr for y in out):
+            out.append({"id": f"auto-D-{x['kind']}{x['rank']}", "price": x["price"], "tf": "D", "auto": True, "kind": x["kind"], "touches": x["touches"]})
+    return sorted(out, key=lambda x: -x["price"])
+
+
+M15_AWAY = 30.0                      # points: a 15-minute turn counts when price went at least this far away from it
+
+
+def nearby_15m(minutes: list[tuple], day: dt.date, price: float) -> dict:
+    """Entry day's nearby 15-minute support / resistance (owner, 22 Dec 2026: "ajj entry li toh ajj ke near by support or resystance mark
+    kardenge agar ban rahe ha toh nhi toh nhi"): that day's 15-minute candles; a turn = a high above (low below) the 2 candles before and
+    the 2 after, from which price went M15_AWAY points away; the nearest turn above the price is the resistance, below it the support."""
+    bars: dict[dt.datetime, list[float]] = {}
+    for m in minutes:
+        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
+        if t.date() != day or not (SESSION_OPEN <= t.time() < SESSION_CLOSE):
+            continue
+        k = (t.hour * 60 + t.minute - 555) // 15
+        b = bars.setdefault(k, [m[1], m[2], m[3], m[4]])
+        b[1], b[2], b[3] = max(b[1], m[2]), min(b[2], m[3]), m[4]
+    ks = sorted(bars)
+    H = [bars[k][1] for k in ks]; L = [bars[k][2] for k in ks]
+    res = sup = None
+    for i in range(2, len(ks) - 2):
+        if H[i] > max(H[i - 2:i] + H[i + 1:i + 3]) and H[i] - min(L[i + 1:i + 5]) >= M15_AWAY and H[i] > price:
+            res = H[i] if res is None else min(res, H[i])
+        if L[i] < min(L[i - 2:i] + L[i + 1:i + 3]) and max(H[i + 1:i + 5]) - L[i] >= M15_AWAY and L[i] < price:
+            sup = L[i] if sup is None else max(sup, L[i])
+    return {"R": round(res, 2) if res is not None else None, "S": round(sup, 2) if sup is not None else None}
+
+
+def all_lines(u: dict, pos: dict | None) -> list[float]:
+    """Every line a 15-minute close is checked against: the person's own, the system's daily / weekly ones and the entry day's 15-minute ones."""
+    out = [x["price"] for x in u.get("lines", [])]
+    if pos:
+        out += [x["price"] for x in pos.get("auto_lines", [])] + [x["price"] for x in pos.get("m15_lines", [])]
+    return out
 
 
 def plan(event: str) -> tuple[str, str]:
@@ -489,6 +601,9 @@ class Runner:
             for opt in list(pos.get("pending", [])):
                 if now.time() < dt.time(15, 25):
                     changed |= await self.open_side(u, opt, now, "retry")
+            if "auto_lines" not in pos:                  # a position opened before the system drew lines (22 Dec 2026): its lines now
+                await self._set_system_lines(u, pos, now)
+                changed = True
             if "prev_close" not in pos:
                 changed |= await self._entry_bar_catch_up(u, pos, today, bars, now)
             opt = REPICK.get(pos.get("id"))
@@ -500,7 +615,7 @@ class Runner:
                 if last and key <= last:
                     continue
                 close = bars[b]
-                lines = [x["price"] for x in u["lines"]]
+                lines = all_lines(u, pos)
                 prev = pos.get("last_close")
                 w = pos.get("wait_break")
                 if w and ((close > w["line"]) if w["event"] == "support" else (close < w["line"])):   # back across the line before the trigger broke
@@ -513,6 +628,8 @@ class Runner:
                     await self._broken(u, pos, ev, prev, close, lines, b, b)
                 pos["last_bar"], pos["last_close"] = key, close
                 changed = True
+            if pos.get("opened", "")[:10] == today.isoformat():
+                changed |= self._mark_15m(u, pos, today, bars)       # after the break check: a line broken by this close is acted on first
             w = pos.get("wait_break")
             if w and w["bar"][:10] != today.isoformat():
                 pos.pop("wait_break")
@@ -558,6 +675,49 @@ class Runner:
             log.exception("hedge: previous NIFTY close not read")
             return None
 
+    def _daily(self, day: dt.date) -> list[tuple]:
+        """Stored daily NIFTY candles before `day` (date, open, high, low, close)."""
+        try:
+            from app.live import candle_store
+            df = candle_store.get(NIFTY_TOKEN, "ONE_DAY", dt.datetime(2015, 1, 1))
+            return [(t.date(), r.open, r.high, r.low, r.close) for t, r in df.iterrows() if t.date() < day]
+        except Exception:
+            log.exception("hedge: daily NIFTY candles not read")
+            return []
+
+    def system_lines_for(self, day: dt.date) -> list[dict]:
+        """The system's daily / weekly lines for `day` (worked out once a day)."""
+        cache = getattr(self, "_sys_lines", None)
+        if cache and cache[0] == day:
+            return cache[1]
+        lines = system_lines(self._daily(day))
+        if lines:
+            self._sys_lines = (day, lines)
+        return lines
+
+    async def _set_system_lines(self, u: dict, pos: dict, now: dt.datetime) -> None:
+        """The system's daily / weekly lines for this week (owner, 22 Dec 2026: "weekly or daily me support abb tumh khud mark karoge"):
+        drawn at the entry and kept for the whole week, so a roll is never decided by a line that moved."""
+        lines = await asyncio.to_thread(self.system_lines_for, now.date())
+        pos["auto_lines"] = lines
+        if lines:
+            note(u, "system lines for this week: " + ", ".join(f"{x['price']:.0f} ({'weekly' if x['tf'] == 'W' else 'daily'} "
+                                                              f"{'resistance' if x['kind'] == 'R' else 'support'})" for x in lines), now)
+
+    def _mark_15m(self, u: dict, pos: dict, today: dt.date, bars: dict) -> bool:
+        """On the entry day only: the nearest 15-minute resistance above / support below (if one formed), kept for the week."""
+        done = sorted(bars)
+        if not done:
+            return False
+        last = max(done)
+        nb = nearby_15m([m for m in self._minutes() if (m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]) < last], today, bars[last])
+        new = [{"id": f"m15-{k}", "price": v, "tf": "15", "auto": True, "kind": k} for k, v in (("R", nb["R"]), ("S", nb["S"])) if v is not None]
+        if new == pos.get("m15_lines", []):
+            return False
+        pos["m15_lines"] = new
+        note(u, "15-minute nearby lines: " + (", ".join(f"{x['price']:.0f} ({'resistance' if x['kind'] == 'R' else 'support'})" for x in new) or "none"), last)
+        return True
+
     def _stored_close(self, b: dt.datetime) -> float | None:
         """The close of the stored 15-minute NIFTY candle that ENDS at `b` (the store keys a candle by its start)."""
         try:
@@ -582,7 +742,7 @@ class Runner:
         pos["prev_close"] = prev
         if close is None or prev is None:
             return True
-        lines = [x["price"] for x in u["lines"]]
+        lines = all_lines(u, pos)
         ev = crossed(prev, close, lines)
         if ev:
             note(u, f"the 09:30 entry candle closed {close:.2f} beyond a line (previous close {prev:.2f}); missed then, acted on now", now)
@@ -609,6 +769,7 @@ class Runner:
         if u.get("position"):
             u.pop("carry", None)
             pos = u["position"]
+            await self._set_system_lines(u, pos, now)
             last = max((b for b in done), default=None)
             pos["prev_close"] = None
             if last == bar:
@@ -658,7 +819,15 @@ def view(u: dict, runner: Runner | None) -> dict:
     booked = sum(c.get("realized") or 0.0 for c in u.get("cycles", []))
     from app.paper_trading.engine import now_ist
     month = month_view(u, u.get("capital", DEFAULT_CAPITAL), (out_pos or {}).get("total") or 0.0, now_ist().date())   # open week incl. its rolls
-    return {"month_target": month, "enabled": u.get("enabled", False), "capital": u.get("capital", DEFAULT_CAPITAL), "lines": u.get("lines", []), "position": out_pos,
+    if pos:
+        sys_lines = list(pos.get("auto_lines", [])) + list(pos.get("m15_lines", []))
+    else:                                           # no open week: the lines the next entry would use (today's, worked out once a day)
+        try:
+            sys_lines = runner.system_lines_for(now_ist().date()) if runner is not None else []
+        except Exception:
+            sys_lines = []
+    return {"month_target": month, "enabled": u.get("enabled", False), "capital": u.get("capital", DEFAULT_CAPITAL), "lines": u.get("lines", []),
+            "system_lines": sys_lines, "position": out_pos,
             "cycles": u.get("cycles", [])[:52], "booked": round(booked, 2), "log": u.get("log", [])[:100],
             "rules": {"sell": SELL_TARGET, "hedge": HEDGE_TARGET, "vix_cut": VIX_CUT, "risk": RISK_SHARE, "sell_band": list(SELL_BAND),
                       "hedge_band": list(HEDGE_BAND), "max_lots": lots_for(u.get("capital", DEFAULT_CAPITAL), 65, []), "lots_per_crore": LOTS_PER_CRORE, "month_target": MONTH_TARGET, "min_width": MIN_WIDTH, "entry": ENTRY_BAR.strftime("%H:%M"),

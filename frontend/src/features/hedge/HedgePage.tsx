@@ -4,13 +4,15 @@ import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
 
 export interface HLine { id: string; price: number; tf: 'D' | 'W' }
+/** A line the system drew itself (daily / weekly at the entry, the entry day's nearby 15-minute ones): shown dashed, never dragged. */
+export interface SysLine { id: string; price: number; tf: 'D' | 'W' | '15'; kind: 'R' | 'S'; touches?: number }
 interface Leg { strike: number; token: string; symbol: string; price: number; ltp?: number | null }
 interface Side { opt: 'CE' | 'PE'; qty: number; opened: string; pnl: number | null; sell: Leg; hedge: Leg }
 interface Position { id: string; expiry: string; hedge_expiry?: string; close_on?: string; vix: number; lots: number; lot_size: number; opened: string; realized: number; open_pnl: number; total: number
   rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
 interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
 export interface MonthTarget { month: string; target: number; booked: number; pnl: number; points_month: number }
-export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; position: Position | null; cycles: Cycle[]; booked: number
+export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; position: Position | null; cycles: Cycle[]; booked: number
   log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number; sell_band?: [number, number]; hedge_band?: [number, number]
     max_lots?: number; min_width?: number; entry?: string; last_entry?: string; lots_per_crore?: number; month_target?: number } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
@@ -43,8 +45,9 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
         {step(3, 'What is sold and bought: both sides, call and put',
           <>SELL the out-of-the-money option priced closest to ₹{r.sell} (refused if it is not between ₹{r.sell_band?.[0] ?? 8} and ₹{r.sell_band?.[1] ?? 30}).
             BUY a hedge priced closest to ₹{r.hedge} (₹{r.hedge_band?.[0] ?? 1}–₹{r.hedge_band?.[1] ?? 9}) at the sold strike or further out (strictly further when both are the same expiry).</>)}
-        {step(4, 'Your lines decide the moves (you draw them, the system only reads them)',
-          <>Every 15-minute candle CLOSE is checked against your support / resistance lines (daily and weekly charts).
+        {step(4, 'The lines decide the moves: yours and the system\'s',
+          <>Every 15-minute candle CLOSE is checked against your support / resistance lines AND the system\'s own (dashed on the chart): 3 resistances + 3 supports it marks on the daily and on the weekly chart at each entry
+            (where price turned most often, recent turns weigh more, snapped to a round 50 / 100), kept for the whole week; and on the entry day the nearest 15-minute resistance above / support below, if one formed that day, also kept for the week.
             GAP day (NIFTY opens below a support / above a resistance): the first 15-minute candle (09:15–09:30) must close beyond the line, and then the system WAITS until the price
             breaks that candle's LOW (gap down) / HIGH (gap up); only then it rolls. A 15-minute close back across the line first = no roll.
             <br />• Close BELOW a line (support broken): the PUT side is closed; the CALL side is closed and a fresh ₹{r.sell} call + ₹{r.hedge} hedge is sold (same expiry).
@@ -133,7 +136,7 @@ export default function HedgePage() {
           </div>
         </div>
         <div className="sub" style={{ marginTop: 6 }}>Touch / move on the chart: the + beside the price scale goes to that level and stays there; press it to put a line (or type a price). Drag a line up / down to move it; tap a line and press the red × to remove it.</div>
-        <LineChart tf={tf} lines={lines} position={p} drawing={drawing}
+        <LineChart tf={tf} lines={lines} system={d.system_lines ?? []} position={p} drawing={drawing}
           onAdd={(price) => { commit([...lines, { id: newId(), price: Math.round(price * 100) / 100, tf: lineTf }]); setDrawing(false) }}
           onCancel={() => setDrawing(false)}
           onMove={(id, price) => commit(lines.map((l) => (l.id === id ? { ...l, price: Math.round(price * 100) / 100 } : l)))}
@@ -147,10 +150,18 @@ export default function HedgePage() {
               {l.price.toFixed(2)}
               <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove" onClick={() => commit(lines.filter((x) => x.id !== l.id))}>×</button>
             </span>))}
-          {!lines.length && <span className="sub">No line yet: press the + beside the price scale where your support / resistance is.</span>}
+          {!lines.length && <span className="sub">No line of your own yet: press the + beside the price scale where your support / resistance is.</span>}
           {saveLines.isPending && <span className="sub">saving…</span>}
           {dirty && !saveLines.isPending && <span className="sub" style={{ color: 'var(--danger)' }}>not saved</span>}
         </div>
+        {!!d.system_lines?.length && <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8, alignItems: 'center' }}>
+          <span className="sub">System lines{p ? ' (this week)' : ' (for the next entry)'}:</span>
+          {[...d.system_lines].sort((a, b) => b.price - a.price).map((l) => (
+            <span key={l.id} className="chip" title={l.touches ? `${l.touches} turns` : undefined}
+              style={{ borderStyle: 'dashed', borderColor: l.kind === 'R' ? 'var(--danger)' : 'var(--success)' }}>
+              {l.tf === 'W' ? 'Weekly' : l.tf === 'D' ? 'Daily' : '15-min'} {l.kind === 'R' ? 'resistance' : 'support'} {l.price.toFixed(0)}
+            </span>))}
+        </div>}
       </div>
 
       <div className="card">
@@ -194,7 +205,7 @@ export default function HedgePage() {
 }
 
 /** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */
-function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDelete, onToggle }: { tf: string; lines: HLine[]; position: Position | null; drawing: boolean
+function LineChart({ tf, lines, system = [], position, drawing, onAdd, onMove, onCancel, onDelete, onToggle }: { tf: string; lines: HLine[]; system?: SysLine[]; position: Position | null; drawing: boolean
   onAdd: (price: number) => void; onMove: (id: string, price: number) => void; onCancel: () => void; onDelete: (id: string) => void; onToggle: (id: string) => void }) {
   const host = useRef<HTMLDivElement>(null)
   const plus = useRef<HTMLButtonElement>(null)
@@ -203,6 +214,7 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const pls = useRef<{ id: string; pl: IPriceLine }[]>([])
   const legs = useRef<IPriceLine[]>([])
+  const sysPls = useRef<IPriceLine[]>([])
   const drag = useRef<{ id: string; moved: boolean } | null>(null)
   const preview = useRef<IPriceLine | null>(null)
   const fitted = useRef(false)
@@ -344,12 +356,14 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
   useEffect(() => {                             // drawing cancelled from the buttons: the dashed preview goes away
     if (!drawing && preview.current && series.current) { series.current.removePriceLine(preview.current); preview.current = null }
   }, [drawing])
-  // the lines (and the sold strikes of the open position) on the chart
+  // the lines (and the sold strikes of the open position) on the chart; the system's lines by value (a new array every poll)
+  const sysKey = JSON.stringify(system)
   useEffect(() => {
     const s = series.current
     if (!s || drag.current || hdrag.current) return
     for (const x of pls.current) s.removePriceLine(x.pl)
     for (const x of legs.current) s.removePriceLine(x)
+    for (const x of sysPls.current) s.removePriceLine(x)
     const css = getComputedStyle(document.documentElement)
     const accent = css.getPropertyValue('--accent').trim() || '#1456f0', purple = css.getPropertyValue('--purple').trim() || '#6d4aff'
     const warn = css.getPropertyValue('--warning').trim() || '#c77700'
@@ -357,7 +371,10 @@ function LineChart({ tf, lines, position, drawing, onAdd, onMove, onCancel, onDe
       axisLabelVisible: true, title: l.tf === 'W' ? 'weekly' : 'daily' }) }))
     legs.current = (position?.sides ?? []).map((x) => s.createPriceLine({ price: x.sell.strike, color: warn, lineWidth: 1, lineStyle: 2, axisLabelVisible: true,
       title: `sold ${x.opt}` }))
-  }, [lines, position, tick, sel])
+    const ok = css.getPropertyValue('--success').trim() || '#16a34a', bad = css.getPropertyValue('--danger').trim() || '#dc2626'
+    sysPls.current = system.map((l) => s.createPriceLine({ price: l.price, color: l.kind === 'R' ? bad : ok, lineWidth: l.tf === '15' ? 1 : 2, lineStyle: 2,
+      axisLabelVisible: true, title: `system ${l.tf === 'W' ? 'weekly' : l.tf === 'D' ? 'daily' : '15m'}` }))
+  }, [lines, sysKey, position, tick, sel])
 
   if (q.isError) return <p className="sub">NIFTY chart not available right now; it is tried again soon.</p>
   // the selected line: a round handle on it (drag it) and a toolbar above it (Daily / Weekly, remove), as in TradingView

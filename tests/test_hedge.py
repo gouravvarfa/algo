@@ -96,6 +96,9 @@ class FakeRunner(hedge.Runner):
     def pin(self, tokens):
         pass
 
+    def system_lines_for(self, day):
+        return []                                  # the system's daily / weekly lines: none unless a test sets them
+
     def symbol_of(self, token):
         return token
 
@@ -349,3 +352,75 @@ def test_the_one_time_repick_resells_the_call_near_15_once():
         assert len(pos["closed_legs"]) == 1
     finally:
         hedge.REPICK.pop(pos["id"], None)
+
+
+# ---------------------------------------------------------------------------------------------------- the system's own lines (22 Dec 2026)
+def _wave_days(n=400):
+    """Daily candles swinging between about 24000 and 25000 (turns near 24000 and 25000 many times), last close 24500."""
+    import math
+    out, d = [], dt.date(2025, 1, 1)
+    for i in range(n):
+        mid = 24500 + 480 * math.sin(i / 8)
+        out.append((d, mid - 20, mid + 60, mid - 60, mid + 20))
+        d += dt.timedelta(days=1)
+    out[-1] = (d, 24480, 24560, 24440, 24500)
+    return out
+
+
+def test_auto_levels_finds_the_repeated_turns_and_snaps_to_round_numbers():
+    days = _wave_days()
+    o, h, l, c = ([x[k] for x in days] for k in (1, 2, 3, 4))
+    lv = hedge.auto_levels(o, h, l, c, 5, 120)
+    r = [x for x in lv if x["kind"] == "R"]; s = [x for x in lv if x["kind"] == "S"]
+    assert r and s and len(r) <= 3 and len(s) <= 3
+    assert abs(r[0]["price"] - 25000) <= 150 and abs(s[0]["price"] - 24000) <= 150 and r[0]["touches"] >= 2
+    assert all(x["price"] > 24500 for x in r) and all(x["price"] < 24500 for x in s)
+
+
+def test_system_lines_has_daily_and_weekly_lines_without_near_duplicates():
+    lines = hedge.system_lines(_wave_days())
+    assert lines and all(x["auto"] and x["tf"] in ("D", "W") for x in lines)
+    ps = sorted(x["price"] for x in lines)
+    assert all(b - a > 50 for a, b in zip(ps, ps[1:]))
+
+
+def test_nearby_15m_marks_only_a_turn_that_formed_today():
+    day = dt.date(2026, 12, 22)
+    at = lambda h, m: dt.datetime.combine(day, dt.time(h, m))
+    # 15-min highs: rise to 25471 at the 10:45 candle, then a fall of 180 points; no low turn (it keeps falling)
+    hs = [25609, 25474, 25451, 25441, 25456, 25442, 25471, 25462, 25421, 25410, 25392, 25373, 25350, 25315]
+    mins = []
+    for i, hi in enumerate(hs):
+        t = at(9, 15) + dt.timedelta(minutes=15 * i)
+        mins.append((t, hi - 10, hi, hi - 40, hi - 30))
+    nb = hedge.nearby_15m(mins, day, 25285.7)
+    assert nb["R"] == 25471 and nb["S"] is None
+    assert hedge.nearby_15m(mins, dt.date(2026, 12, 23), 25285.7) == {"R": None, "S": None}
+
+
+def test_a_break_of_a_system_line_rolls_like_a_drawn_line():
+    r, u, at = _entry_day_runner()
+    u["lines"] = []                                                    # no line of the person's own
+    asyncio.run(r.enter(u, at(9, 30, 5), 14.0, 26000))
+    pos = u["position"]
+    pos["prev_close"] = None
+    pos["auto_lines"] = [{"id": "auto-D-S1", "price": 25800.0, "tf": "D", "auto": True, "kind": "S"}]
+    pos["last_bar"], pos["last_close"] = "2026-12-22 10:00", 25900.0
+    r.market(25750)
+    bars = {at(10, 15): 25750.0}
+    asyncio.run(r._user_step(u, at(10, 16), sorted(bars), bars, False))
+    assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1
+
+
+def test_an_open_position_without_system_lines_gets_them_once():
+    r, u, at = _entry_day_runner()
+    r.system_lines_for = lambda day: [{"id": "auto-W-R1", "price": 26300.0, "tf": "W", "auto": True, "kind": "R", "touches": 6}]
+    asyncio.run(r.enter(u, at(9, 30, 5), 14.0, 26000))
+    pos = u["position"]
+    pos["prev_close"] = None
+    pos["last_bar"], pos["last_close"] = "2026-12-22 10:00", 26000.0
+    bars = {at(10, 15): 26010.0}
+    asyncio.run(r._user_step(u, at(10, 16), sorted(bars), bars, False))
+    assert pos["auto_lines"][0]["price"] == 26300.0 and "system lines for this week" in " ".join(x["msg"] for x in u["log"])
+    v = hedge.view(u, None)
+    assert any(x["price"] == 26300.0 for x in v["system_lines"])
