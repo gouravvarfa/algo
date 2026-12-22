@@ -330,3 +330,22 @@ def test_the_catch_up_reads_the_stored_0930_candle_after_a_restart():
     bars = {at(14, 15): 25690.0}
     asyncio.run(r._user_step(u, at(14, 16), sorted(bars), bars, False))
     assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1
+
+
+def test_the_one_time_repick_resells_the_call_near_15_once():
+    r, u, at = _entry_day_runner()
+    asyncio.run(r.enter(u, at(9, 30, 5), 14.0, 25750))
+    pos = u["position"]
+    pos["prev_close"] = None
+    pos["sides"]["CE"]["sell"]["price"] = 10.0
+    hedge.REPICK[pos["id"]] = "CE"
+    try:
+        r.market(26000)
+        bars = {at(14, 30): 26000.0}
+        pos["last_bar"], pos["last_close"] = "2026-12-22 14:30", 26000.0
+        asyncio.run(r._user_step(u, at(14, 31), sorted(bars), bars, False))
+        assert pos["repicked"] and 14 <= pos["sides"]["CE"]["sell"]["price"] <= 17 and len(pos["closed_legs"]) == 1
+        asyncio.run(r._user_step(u, at(14, 32), sorted(bars), bars, False))
+        assert len(pos["closed_legs"]) == 1
+    finally:
+        hedge.REPICK.pop(pos["id"], None)

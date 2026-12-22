@@ -53,6 +53,10 @@ LAST_ENTRY = dt.time(15, 0)          # an entry missed at 09:30 (app restarted) 
 MIN_WIDTH = 100.0                    # points: the sizing never treats a hedge closer than this as a cap (a calendar hedge can sit at the sold strike)
 MAX_LINES = 40
 POLL_SECONDS = 3.0
+# one-time (owner, 22 Dec 2026: "pehle user ki call 15 ke paas shift kardo"): this position's call, sold at Rs 10 by the 14:23 catch-up roll
+# while the chain lacked prices, is closed and sold again near Rs 15.5 once a Rs 14-17 call is in the live chain
+REPICK = {"58f60c014b": "CE"}
+REPICK_BAND = (14.0, 17.0)
 
 
 # ------------------------------------------------------------------------------------------------------------------ pure rules (tested)
@@ -302,6 +306,22 @@ class Runner:
                 f"{pos['lots']} lot ({qty} qty), NIFTY {spot:.2f}", now)
         return True
 
+    async def repick(self, u: dict, opt: str, now: dt.datetime) -> bool:
+        """Once: the side is closed and sold again near Rs 15.5, only when the live chain has a sell priced Rs 14-17 (else the next poll)."""
+        pos = u["position"]
+        spot, _lot, rows = await self.chain(dt.date.fromisoformat(pos["expiry"]))
+        hx, sx = pos.get("hedge_expiry") or pos["expiry"], pos["expiry"]
+        hrows = [r for r in (await self.chain(dt.date.fromisoformat(hx)))[2] if r["opt"] == opt] if hx != sx else None
+        pk = pick_legs([r for r in rows if r["opt"] == opt], spot, opt, hrows)
+        if not pk or not (REPICK_BAND[0] <= pk[0]["ltp"] <= REPICK_BAND[1]):
+            return False
+        why = f"re-sold near Rs 15 (owner, 22 Dec 2026: the 14:23 roll sold {opt} at Rs {pos['sides'][opt]['sell']['price']:.2f})"
+        if not self.close_side(u, opt, now, why):
+            return False
+        pos["repicked"] = True
+        await self.open_side(u, opt, now, why)
+        return True
+
     def close_side(self, u: dict, opt: str, now: dt.datetime, why: str, settle: float | None = None) -> bool:
         pos = u["position"]
         s = pos["sides"].get(opt)
@@ -471,6 +491,9 @@ class Runner:
                     changed |= await self.open_side(u, opt, now, "retry")
             if "prev_close" not in pos:
                 changed |= await self._entry_bar_catch_up(u, pos, today, bars, now)
+            opt = REPICK.get(pos.get("id"))
+            if opt and not pos.get("repicked") and opt in pos["sides"] and now.time() < dt.time(15, 25):
+                changed |= await self.repick(u, opt, now)
             last = pos.get("last_bar")
             for b in done:
                 key = b.strftime("%Y-%m-%d %H:%M")
