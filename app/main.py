@@ -33,13 +33,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(nam
 engine: "data_source.EngineGroup | None" = None     # the Angel One engine (+ the Sahi engine once a Sahi key exists): see app/data_source.py
 hub: live_stream.StreamHub | None = None
 hedge_runner = None                                   # Weekly Hedge (app/hedge.py): paper only
-one_red_runner = None                                 # One Red (app/one_red.py): NIFTY ATM call, paper only
-red_stocks_runner = None                              # One Red Stocks (app/red_stocks.py): live-picked F&O stock futures, paper only
+channel_runner = None                                 # Channel Break (app/channel_break.py): NIFTY future setups, ATM call / put, paper only
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine, hub, hedge_runner, one_red_runner, red_stocks_runner
+    global engine, hub, hedge_runner, channel_runner
     from app.ops import logbuffer
     logbuffer.install()                   # the developer's Live logs page reads this copy (the server's logs go to the journal)
     provider = AngelOneProvider()
@@ -82,12 +81,9 @@ async def lifespan(_: FastAPI):
     from app import hedge
     hedge_runner = hedge.Runner(angel)
     asyncio.create_task(hedge_runner.loop())               # Weekly Hedge: entries, 15-minute line checks and expiry settlement (paper only)
-    from app import one_red
-    one_red_runner = one_red.Runner(angel)
-    asyncio.create_task(one_red_runner.loop())             # One Red: NIFTY 3-minute setups, ATM call entries and exits (paper only)
-    from app import red_stocks
-    red_stocks_runner = red_stocks.Runner(engine)
-    asyncio.create_task(red_stocks_runner.loop())          # One Red Stocks: live-picked F&O stocks, their futures (paper only)
+    from app import channel_break
+    channel_runner = channel_break.Runner(angel)
+    asyncio.create_task(channel_runner.loop())             # Channel Break: NIFTY future 15-min setups, 3-min channel break, ATM call / put (paper only)
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -521,152 +517,48 @@ async def hedge_settings(body: HedgeSettings, request: Request):
     return hedge.view(u, hedge_runner)
 
 
-class OneRedSettings(BaseModel):
+class ChannelSettings(BaseModel):
     enabled: bool | None = None
     capital: float | None = None
     risk_pct: float | None = None
 
 
-def _one_red_lock():
-    return one_red_runner.lock if one_red_runner is not None else asyncio.Lock()
+def _channel_lock():
+    return channel_runner.lock if channel_runner is not None else asyncio.Lock()
 
 
-@app.get("/api/one-red")
-async def one_red_view(request: Request):
-    """One Red (owner, 18 Dec 2026): the live setup with its lots worked out, the person's paper trade and history."""
-    from app import one_red
-    from app.paper_trading.engine import now_ist
+@app.get("/api/channel-break")
+async def channel_view(request: Request):
+    """Channel Break (app/channel_break.py): the person's paper book, today's lines, setups and the future's 15 / 3-minute candles."""
     me = _logged_in(request)
-    async with _one_red_lock():
-        st = one_red.load_state()
-        u = one_red.user_state(st, me["id"])
-        today = now_ist().date()
-        cmp = one_red.compare(st, me["id"], one_red_runner, today)     # the 3 / 5 / 15-minute books side by side (owner, 19 Dec 2026)
-    return {**one_red.view(st, u, one_red_runner, today), "compare": cmp}
-
-
-@app.get("/api/one-red/chart")
-async def one_red_chart(request: Request, tf: int = 3):
-    """One Red: the ATM call's chart (the person's open call, else today's watched ATM call) and NIFTY's, in 1, 3, 5 or 15-minute candles. 5 and 15
-    show that timeframe's own book: its call, its trade's lines or its setup (owner, 19 Dec 2026: "5 minute rahe toh waha par uska atm ka chart or index")."""
-    from app import one_red
+    from app import channel_break as cb
     from app.paper_trading.engine import now_ist
+    async with _channel_lock():
+        st = cb.load_state()
+        u = cb.user_state(st, me["id"])
+        return cb.view(st, u, channel_runner, now_ist())
+
+
+@app.post("/api/channel-break/settings")
+async def channel_settings(body: ChannelSettings, request: Request):
     me = _logged_in(request)
-    async with _one_red_lock():
-        st = one_red.load_state()
-        u = one_red.user_state(st, me["id"])
-        tf = tf if tf in (1, 3, 5, 15) else 3
-        today = now_ist().date()
-        if tf in (5, 15):
-            sig = one_red.signal_of(st, tf)
-            u = one_red.book(st, me["id"], tf)                # that timeframe's own trade and setup
-            watch = sig.get("watch") if sig.get("day") == today.isoformat() else None
-        else:
-            sig, watch = None, None
-    out = one_red.chart(u, one_red_runner, today, tf, watch)
-    out["source"] = "ticks"
-    if out["call"]:
-        # the person's own data source (owner: "jab angel one karu toh angel one ka aye"): the day's candles from Sahi or Angel One,
-        # with the live ticks moving the newest candle
-        from app import data_source
-        sahi = data_source.source_of(me["id"]) == data_source.SAHI
-        tok = out["call"]["token"]
-        got = one_red.history_now(("call", sahi, tok, tf, today), (lambda: one_red.sahi_candles(engine, tok, tf, today)) if sahi
-                                  else (lambda: one_red.angel_candles(getattr(engine, "angel", None), tok, tf, today)))
-        out["source"] = "Sahi" if sahi else "Angel One"
-        out["candles"] = one_red.merge_live(got or [], out["candles"], out.get("ltp"))
-    # NIFTY's own 3-minute chart with the trade's lines (entry with lots, the trailing stop, the next level) or the setup's lines
-    from app import data_source
-    sahi = data_source.source_of(me["id"]) == data_source.SAHI
-    live_n = one_red.candles(one_red_runner.feed.builder.minutes(one_red.TOKEN), today, tf) if one_red_runner is not None else []
-    hist = one_red.history_now(("nifty", sahi, tf, today), (lambda: one_red.sahi_index_candles(engine, tf, today)) if sahi
-                               else (lambda: one_red.angel_candles(getattr(engine, "angel", None), one_red.TOKEN, tf, today, exch="NSE")))
-    out["nifty"] = {"candles": one_red.merge_live(hist or [], live_n, one_red_runner.ltp() if one_red_runner is not None else None),
-                    "lines": one_red.nifty_lines(st, u, today)}
-    out["lines"] = one_red.call_lines(st, u, out.get("ltp"), today, sig)
-    out["tf"] = tf
-    return out
-
-
-@app.post("/api/one-red/settings")
-async def one_red_settings(body: OneRedSettings, request: Request):
-    from app import one_red
+    from app import channel_break as cb
     from app.paper_trading.engine import now_ist
-    me = _logged_in(request)
-    async with _one_red_lock():
-        st = one_red.load_state()
-        u = one_red.user_state(st, me["id"])
-        now = now_ist()
-        if body.capital is not None:
-            if not 100_000 <= body.capital <= 1_000_000_000:
-                raise HTTPException(400, "capital must be between Rs 1 lakh and Rs 100 crore")
-            u["capital"] = round(body.capital)
-            one_red.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
-        if body.risk_pct is not None:
-            if not 0.1 <= body.risk_pct <= 5:
-                raise HTTPException(400, "risk must be between 0.1% and 5% of the capital")
-            u["risk_pct"] = round(body.risk_pct, 2)
-            one_red.note(u, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade)", now)
+    now = now_ist()
+    async with _channel_lock():
+        st = cb.load_state()
+        u = cb.user_state(st, me["id"])
+        if body.capital is not None and body.capital >= 10_000:
+            u["capital"] = float(body.capital)
+            cb.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
+        if body.risk_pct is not None and 0 < body.risk_pct <= 10:
+            u["risk_pct"] = float(body.risk_pct)
+            cb.note(u, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade)", now)
         if body.enabled is not None and body.enabled != u["enabled"]:
             u["enabled"] = body.enabled
-            one_red.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
-        one_red.save_state(st)
-        cmp = one_red.compare(st, me["id"], one_red_runner, now.date())
-    return {**one_red.view(st, u, one_red_runner, now.date()), "compare": cmp}
-
-
-def _red_stocks_lock():
-    return red_stocks_runner.lock if red_stocks_runner is not None else asyncio.Lock()
-
-
-@app.get("/api/red-stocks")
-async def red_stocks_view(request: Request):
-    """One Red Stocks (owner, 19 Dec 2026): the live list of bullish F&O stocks, their 5-minute setups and the person's paper futures trades,
-    on the person's own data source (Sahi or Angel One)."""
-    from app import red_stocks
-    from app.paper_trading.engine import now_ist
-    me = _logged_in(request)
-    async with _red_stocks_lock():
-        st = red_stocks.load_state()
-        return red_stocks.view(st, me["id"], red_stocks_runner, now_ist().date())
-
-
-@app.get("/api/red-stocks/chart")
-async def red_stocks_chart(request: Request, stock: str):
-    """One Red Stocks: one stock's future, 5-minute candles from the person's own data source, with its trade's or setup's lines
-    (owner, 19 Dec 2026: "alag alag stock dikhe ... or chart bhi dikhe")."""
-    from app import red_stocks
-    from app.paper_trading.engine import now_ist
-    me = _logged_in(request)
-    async with _red_stocks_lock():
-        st = red_stocks.load_state()
-        return red_stocks.chart(st, me["id"], red_stocks_runner, stock.strip().upper()[:40], now_ist().date())
-
-
-@app.post("/api/red-stocks/settings")
-async def red_stocks_settings(body: OneRedSettings, request: Request):
-    from app import one_red, red_stocks
-    from app.paper_trading.engine import now_ist
-    me = _logged_in(request)
-    async with _red_stocks_lock():
-        st = red_stocks.load_state()
-        u = red_stocks.user_state(st, me["id"])
-        now = now_ist()
-        if body.capital is not None:
-            if not 100_000 <= body.capital <= 1_000_000_000:
-                raise HTTPException(400, "capital must be between Rs 1 lakh and Rs 100 crore")
-            u["capital"] = round(body.capital)
-            one_red.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
-        if body.risk_pct is not None:
-            if not 0.1 <= body.risk_pct <= 5:
-                raise HTTPException(400, "risk must be between 0.1% and 5% of the capital")
-            u["risk_pct"] = round(body.risk_pct, 2)
-            one_red.note(u, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade)", now)
-        if body.enabled is not None and body.enabled != u["enabled"]:
-            u["enabled"] = body.enabled
-            one_red.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
-        red_stocks.save_state(st)
-        return red_stocks.view(st, me["id"], red_stocks_runner, now.date())
+            cb.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
+        cb.save_state(st)
+        return cb.view(st, u, channel_runner, now)
 
 
 @app.get("/api/auto-picks")
