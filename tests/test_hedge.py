@@ -75,11 +75,11 @@ def test_bar_closes_from_minutes():
     assert b[dt.datetime.combine(day, dt.time(9, 45))] == 500
 
 
-def test_set_lines_cleans_and_logs():
+def test_set_lines_cleans_and_does_not_log():
     u = hedge.user_state({}, "u1")
     hedge.set_lines(u, [{"price": "26100.5", "tf": "W"}, {"price": 5}, {"x": 1}], dt.datetime(2026, 12, 16, 10))
     assert [(x["price"], x["tf"]) for x in u["lines"]] == [(26100.5, "W")]
-    assert "26100" in u["log"][0]["msg"]
+    assert u["log"] == []
 
 
 # ---------------------------------------------------------------------------------------------------- a full paper week with a fake market
@@ -269,3 +269,64 @@ def test_a_gap_up_waits_for_the_first_15_minute_high():
     r.mins.append((at2(10, 5), 0, 26460, 26410, 26455))
     asyncio.run(r._user_step(u, at2(10, 6), sorted(bars2), bars2, False))
     assert "PE" in pos["sides"] and "CE" not in pos["sides"] and "wait_break" not in pos
+
+
+def _entry_day_runner():
+    r = FakeRunner()
+    r.market(26000)
+    r._vix = lambda: 14.0
+    r._prev_close = lambda day: 25900.0                       # yesterday closed above support 25800
+    day = dt.date(2026, 12, 22)
+    at = lambda h, m, s=0: dt.datetime.combine(day, dt.time(h, m, s))
+    r.mins = [(at(9, 15), 25890, 25895, 25740, 25750), (at(9, 29), 0, 25760, 25745, 25750)]   # opened above the line: no gap
+    r._minutes = lambda: r.mins
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}]
+    return r, u, at
+
+
+def test_a_line_broken_by_the_0930_entry_candle_itself_is_rolled():
+    # 22 Dec 2026: the 09:30 candle closed below support 25472 and the entry was made on that close; the break was never seen
+    r, u, at = _entry_day_runner()
+    bars = {at(9, 30): 25750.0}
+    asyncio.run(r._user_step(u, at(9, 30, 5), sorted(bars), bars, True))
+    pos = u["position"]
+    assert set(pos["sides"]) == {"CE", "PE"} and pos["prev_close"] == 25900.0
+    r.market(25750)
+    asyncio.run(r._user_step(u, at(9, 30, 8), sorted(bars), bars, True))
+    assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1 and len(pos["breaks"]) == 1
+
+
+def test_an_entry_candle_that_broke_nothing_does_nothing():
+    r, u, at = _entry_day_runner()
+    u["lines"] = [{"id": "a", "price": 25600.0, "tf": "D"}]
+    bars = {at(9, 30): 25750.0}
+    asyncio.run(r._user_step(u, at(9, 30, 5), sorted(bars), bars, True))
+    asyncio.run(r._user_step(u, at(9, 30, 8), sorted(bars), bars, True))
+    assert set(u["position"]["sides"]) == {"CE", "PE"} and u["position"]["rolls"] == 0
+
+
+def test_a_position_entered_before_the_fix_catches_the_missed_entry_break_once():
+    r, u, at = _entry_day_runner()
+    asyncio.run(r.enter(u, at(9, 30, 5), 14.0, 25750))
+    pos = u["position"]
+    pos["last_bar"], pos["last_close"] = "2026-12-22 14:00", 25700.0            # as the live position stood
+    r.market(25750)
+    bars = {at(9, 30): 25750.0, at(14, 0): 25700.0}
+    asyncio.run(r._user_step(u, at(14, 10), sorted(bars), bars, False))
+    assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1 and "missed then, acted on now" in " ".join(x["msg"] for x in u["log"])
+    asyncio.run(r._user_step(u, at(14, 11), sorted(bars), bars, False))
+    assert pos["rolls"] == 1
+
+
+def test_the_catch_up_reads_the_stored_0930_candle_after_a_restart():
+    r, u, at = _entry_day_runner()
+    asyncio.run(r.enter(u, at(9, 30, 5), 14.0, 25750))
+    pos = u["position"]
+    pos["last_bar"], pos["last_close"] = "2026-12-22 14:00", 25700.0
+    r._stored_close = lambda b: 25750.0 if b == at(9, 30) else None       # the 1-minute bars start after the restart
+    r.market(25750)
+    bars = {at(14, 15): 25690.0}
+    asyncio.run(r._user_step(u, at(14, 16), sorted(bars), bars, False))
+    assert set(pos["sides"]) == {"CE"} and pos["rolls"] == 1

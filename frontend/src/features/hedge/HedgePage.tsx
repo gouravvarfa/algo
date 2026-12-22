@@ -189,11 +189,6 @@ export default function HedgePage() {
                 <td style={{ color: tone(c.realized) }}>{rs(c.realized)}</td></tr>))}</tbody>
           </table>)}
       </div>
-
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Log</h3>
-        {!d.log.length ? <p className="sub">Nothing yet.</p> : d.log.map((l, i) => <div key={i} className="sub"><b>{l.t}</b> · {l.msg}</div>)}
-      </div>
     </div>
   )
 }

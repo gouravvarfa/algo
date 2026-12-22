@@ -211,11 +211,7 @@ def set_lines(u: dict, lines: list[dict], now: dt.datetime) -> None:
         if not 1000 < p < 200000:
             continue
         clean.append({"id": str(x.get("id") or uuid.uuid4().hex[:8]), "price": p, "tf": "W" if x.get("tf") == "W" else "D"})
-    before = {(x["id"], x["price"]) for x in u["lines"]}
-    after = {(x["id"], x["price"]) for x in clean}
-    u["lines"] = clean
-    if before != after:
-        note(u, "lines: " + (", ".join(f"{x['price']:.0f} ({'weekly' if x['tf'] == 'W' else 'daily'})" for x in sorted(clean, key=lambda x: -x["price"])) or "none"), now)
+    u["lines"] = clean                   # a line drawn / dragged is no longer written to the log (owner, 22 Dec 2026: "jo log hai unhe hatado")
 
 
 # ------------------------------------------------------------------------------------------------------------------ the runner (paper)
@@ -473,6 +469,8 @@ class Runner:
             for opt in list(pos.get("pending", [])):
                 if now.time() < dt.time(15, 25):
                     changed |= await self.open_side(u, opt, now, "retry")
+            if "prev_close" not in pos:
+                changed |= await self._entry_bar_catch_up(u, pos, today, bars, now)
             last = pos.get("last_bar")
             for b in done:
                 key = b.strftime("%Y-%m-%d %H:%M")
@@ -489,18 +487,7 @@ class Runner:
                             f"the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} broke: no roll", b)
                 ev = crossed(prev, close, lines)
                 if ev:
-                    hit = [x for x in lines if (prev >= x > close) or (prev <= x < close)]
-                    line = max(hit) if ev == "support" else min(hit)
-                    c = candle_ohl(self._minutes(), b) if b.time() == FIRST_BAR else None
-                    if c and ((c[0] < line) if ev == "support" else (c[0] > line)):
-                        # GAP (owner, 21 Dec 2026): the day OPENED beyond the line -> wait until the first 15-minute candle's low (gap down)
-                        # / high (gap up) is broken, then roll; a normal break during the day rolls at once on its 15-minute close
-                        trig = c[2] if ev == "support" else c[1]
-                        pos["wait_break"] = {"event": ev, "line": line, "bar": key, "trigger": trig}
-                        note(u, f"gap {'down below support' if ev == 'support' else 'up above resistance'} {line:g} (open {c[0]:.2f}): waiting until "
-                                f"the first 15-minute {'low' if ev == 'support' else 'high'} {trig:g} breaks", b)
-                    else:
-                        await self.on_break(u, ev, close, line, b)
+                    await self._broken(u, pos, ev, prev, close, lines, b, b)
                 pos["last_bar"], pos["last_close"] = key, close
                 changed = True
             w = pos.get("wait_break")
@@ -517,6 +504,67 @@ class Runner:
                     changed = True
             return changed
         return await self._entry(u, now, done, bars, roll_day)
+
+    async def _broken(self, u: dict, pos: dict, ev: str, prev: float, close: float, lines: list[float], b: dt.datetime, at: dt.datetime) -> None:
+        """A 15-minute close (bar `b`) beyond a line: roll at once, or on a GAP day wait for the first 15-minute low / high."""
+        hit = [x for x in lines if (prev >= x > close) or (prev <= x < close)]
+        line = max(hit) if ev == "support" else min(hit)
+        c = candle_ohl(self._minutes(), b) if b.time() == FIRST_BAR else None
+        if c and ((c[0] < line) if ev == "support" else (c[0] > line)):
+            # GAP (owner, 21 Dec 2026): the day OPENED beyond the line -> wait until the first 15-minute candle's low (gap down)
+            # / high (gap up) is broken, then roll; a normal break during the day rolls at once on its 15-minute close
+            trig = c[2] if ev == "support" else c[1]
+            pos["wait_break"] = {"event": ev, "line": line, "bar": b.strftime("%Y-%m-%d %H:%M"), "trigger": trig}
+            note(u, f"gap {'down below support' if ev == 'support' else 'up above resistance'} {line:g} (open {c[0]:.2f}): waiting until "
+                    f"the first 15-minute {'low' if ev == 'support' else 'high'} {trig:g} breaks", at)
+        else:
+            await self.on_break(u, ev, close, line, at)
+
+    def _prev_close(self, day: dt.date) -> float | None:
+        """NIFTY's last 15-minute close before `day` (the stored candles; the daily close if there is none)."""
+        try:
+            from app.live import candle_store
+            since = dt.datetime.combine(day - dt.timedelta(days=12), dt.time())
+            df = candle_store.get(NIFTY_TOKEN, "FIFTEEN_MINUTE", since)
+            df = df[[t.date() < day and t.time() < SESSION_CLOSE for t in df.index]]
+            if df.empty:
+                df = candle_store.get(NIFTY_TOKEN, "ONE_DAY", since)
+                df = df[[t.date() < day for t in df.index]]
+            return float(df["close"].iloc[-1]) if not df.empty else None
+        except Exception:
+            log.exception("hedge: previous NIFTY close not read")
+            return None
+
+    def _stored_close(self, b: dt.datetime) -> float | None:
+        """The close of the stored 15-minute NIFTY candle that ENDS at `b` (the store keys a candle by its start)."""
+        try:
+            from app.live import candle_store
+            start = b - dt.timedelta(minutes=15)
+            df = candle_store.get(NIFTY_TOKEN, "FIFTEEN_MINUTE", start)
+            df = df[df.index == start]
+            return float(df["close"].iloc[0]) if not df.empty else None
+        except Exception:
+            log.exception("hedge: stored 15-minute close not read")
+            return None
+
+    async def _entry_bar_catch_up(self, u: dict, pos: dict, today: dt.date, bars: dict, now: dt.datetime) -> bool:
+        """Once, for a position entered before the entry-bar check existed (22 Dec 2026): a line the 09:30 entry candle itself closed
+        beyond (against the previous day's close) was never seen; it is acted on now, at live prices."""
+        pos["prev_close"] = None
+        b = dt.datetime.combine(today, ENTRY_BAR)
+        if pos.get("opened") != b.strftime("%Y-%m-%d %H:%M") or pos.get("breaks"):
+            return True
+        close = bars.get(b) or await asyncio.to_thread(self._stored_close, b)      # after a restart the 1-minute bars may start later
+        prev = await asyncio.to_thread(self._prev_close, today)
+        pos["prev_close"] = prev
+        if close is None or prev is None:
+            return True
+        lines = [x["price"] for x in u["lines"]]
+        ev = crossed(prev, close, lines)
+        if ev:
+            note(u, f"the 09:30 entry candle closed {close:.2f} beyond a line (previous close {prev:.2f}); missed then, acted on now", now)
+            await self._broken(u, pos, ev, prev, close, lines, b, now)
+        return True
 
     async def _entry(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool) -> bool:
         today = now.date()
@@ -539,6 +587,15 @@ class Runner:
             u.pop("carry", None)
             pos = u["position"]
             last = max((b for b in done), default=None)
+            pos["prev_close"] = None
+            if last == bar:
+                # entered on the 09:30 close: that candle itself is checked against the previous day's close at the next poll, so a line
+                # it closed beyond is acted on (owner, 22 Dec 2026: support 25472 broken by the 09:30 candle was never rolled)
+                prev = await asyncio.to_thread(self._prev_close, today)
+                pos["prev_close"] = prev
+                if prev is not None:
+                    pos["last_bar"], pos["last_close"] = (bar - dt.timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M"), prev
+                    return True
             if last is not None:
                 pos["last_bar"], pos["last_close"] = last.strftime("%Y-%m-%d %H:%M"), bars[last]
             return True
