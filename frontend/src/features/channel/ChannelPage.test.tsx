@@ -74,4 +74,16 @@ describe('Channel Break tabs (owner, 23 Dec 2026: "option buying" / "option sell
     await waitFor(() => expect(calls.some((c) => c.method === 'POST')).toBe(true))
     expect(JSON.parse(calls.find((c) => c.method === 'POST')!.body!)).toEqual({ enabled: false, book: 'sell' })
   })
+
+  it("draws the channel the trade came from, not only the newest break's (owner, 23 Dec 2026: \"trend channel ke andar hi liya usne\")", async () => {
+    const brk = (t: string, start: string) => ({ t, side: 'CALL', entry: 25460, stop: 25387.4, target: 25605.2, upper: 25456.88, lower: 25388.4, start, slope: -4.344 })
+    const setups = [
+      { t: '2026-12-23 10:00', kind: '1R', run_t: '2026-12-23 09:15', high: 1, low: 0, mirror: false, state: 'CALL entry', sell_state: 'CALL entry', break: brk('2026-12-23 10:42', '2026-12-23 10:03') },
+      { t: '2026-12-23 11:00', kind: '1G', run_t: '2026-12-23 10:15', high: 1, low: 0, mirror: true, state: 'not taken: a trade is open', sell_state: 'not taken: a trade is open', break: brk('2026-12-23 11:15', '2026-12-23 10:33') }]
+    vi.mocked(globalThis.fetch).mockImplementation((u) => ok(String(u).includes('b=sell') ? { ...SELL, setups } : { ...BUY, setups }))
+    localStorage.setItem('channel.book', 'sell')
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ChannelPage /></QueryClientProvider>)
+    // the open trade came from the 1R setup at 10:00: its channel (broken at 10:42) is the purple one, the later 1G break is grey
+    expect(await screen.findByText(/the trade's channel 1R 10:42 \(purple\), other breaks grey/)).toBeInTheDocument()
+  })
 })

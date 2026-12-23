@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi } from 'lightweight-charts'
+import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type Time } from 'lightweight-charts'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { post } from '../../lib/api'
 import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
@@ -20,7 +20,7 @@ interface Pos extends PosBase { symbol: string; token?: string; entry: number; p
 interface Leg { symbol: string; token: string; strike: number; entry: number; ltp?: number | null }
 /** Option Selling's open trade: the hedge bought, then the option sold. */
 interface SellPos extends PosBase { type: 'CE' | 'PE'; sell: Leg; hedge: Leg; credit: number; margin_rs: number; max_loss_rs: number }
-interface Trade { id: string; entered: string; exited: string; kind: string; side: string; symbol: string; entry: number; exit: number; fut_entry: number
+interface Trade { id: string; entered: string; exited: string; kind: string; setup?: string; side: string; symbol: string; entry: number; exit: number; fut_entry: number
   fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number
   type?: string; hedge_symbol?: string; sell_entry?: number; sell_exit?: number; hedge_entry?: number; hedge_exit?: number }
 interface Panel { symbol: string; token?: string; strike?: number; ltp: number | null; held: boolean; candles: Candle[]
@@ -42,8 +42,8 @@ const ts = (s: string) => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(
  * prices (default: every line); other lines show when they fall inside it. Smooth (owner, 23 Dec 2026: "chart bhot smooth hone chahiye"):
  * a poll moves only the candles that changed, the pushed ticks of `spec` (EXCH:TOKEN) move the newest candle as they come, lines and
  * channel sides are moved in place, the zoom / scroll stay where they are. The wheel scrolls the page; click the chart to zoom with it. */
-function Chart({ candles, lines, segs, fitKey, height, fit, spec, step, start, bars, right = 4 }: { candles: Candle[]; lines: Line[]; segs: Seg[]; fitKey: string
-  height: number; fit?: number[]; spec?: string | null; step: number; start: Start; bars: number; right?: number }) {
+function Chart({ candles, lines, segs, fitKey, height, fit, spec, step, start, bars, right = 4, marks }: { candles: Candle[]; lines: Line[]; segs: Seg[]; fitKey: string
+  height: number; fit?: number[]; spec?: string | null; step: number; start: Start; bars: number; right?: number; marks?: SeriesMarker<Time>[] }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -148,6 +148,12 @@ function Chart({ candles, lines, segs, fitKey, height, fit, spec, step, start, b
     })
     while (cur.length > want.length) c.removeSeries(cur.pop()!.s)
   }, [segsKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // arrows on candles (the breaks): set again only when one changed; only on a candle the chart has
+  const first = candles[0]?.time ?? Infinity
+  const mk = (marks ?? []).filter((m) => (m.time as number) >= first)
+  const marksKey = mk.map((m) => `${m.time}|${m.text}|${m.color}|${m.shape}`).join(';')
+  useEffect(() => { series.current?.setMarkers(mk) }, [marksKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return <div ref={host} className={'cbchart' + (focused ? ' focused' : '')} style={{ height, marginTop: 8 }} />
 }
@@ -327,11 +333,23 @@ function Content({ book }: { book: Book }) {
     const atEnd = (v: number) => v + c.slope * 6
     segs.push({ from, to, a: c.upper - c.slope * (m - 6), b: atEnd(c.upper), color: '#f59e0b' }, { from, to, a: c.lower - c.slope * (m - 6), b: atEnd(c.lower), color: '#f59e0b' })
   }
-  const shown = [...d.setups].reverse().find((s) => s.break) ?? null
-  if (shown?.break) {
-    const b = shown.break, from = ts(b.start), to = ts(b.t), m = (to - from) / 180
-    segs.push({ from, to, a: b.upper - b.slope * m, b: b.upper, color: '#9333ea' }, { from, to, a: b.lower - b.slope * m, b: b.lower, color: '#9333ea' })
+  // every break of the day with its own channel (owner, 23 Dec 2026: "trend channel ke andar hi liya usne": only the newest break's channel
+  // was drawn, a later setup's, and the trade sat inside it): the channel the trade came from purple, the others grey, an arrow on each
+  // break candle (ENTRY where this tab traded)
+  const brks = d.setups.filter((s) => s.break)
+  const took = (s: Setup) => /entry$/.test((sell ? s.sell_state : s.state) ?? '')
+  const today = d.setups[0]?.t.slice(0, 10)
+  const lastTrade = d.trades.find((t) => t.entered.slice(0, 10) === today && t.setup)
+  const ref = p ? { setup: p.setup, kind: p.kind } : lastTrade ? { setup: lastTrade.setup!, kind: lastTrade.kind } : null
+  const shown = (ref ? brks.find((s) => s.t === ref.setup && s.kind === ref.kind) : undefined) ?? [...brks].reverse().find(took) ?? brks[brks.length - 1] ?? null
+  const marks: SeriesMarker<Time>[] = []
+  for (const s of brks) {
+    const b = s.break!, from = ts(b.start), to = ts(b.t), m = (to - from) / 180, color = s === shown ? '#9333ea' : '#94a3b8'
+    segs.push({ from, to, a: b.upper - b.slope * m, b: b.upper, color }, { from, to, a: b.lower - b.slope * m, b: b.lower, color })
+    const up = b.side === 'CALL'
+    marks.push({ time: to as Time, position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown', color, text: `${s.kind} ${took(s) ? 'ENTRY' : 'break'}` })
   }
+  marks.sort((x, y) => (x.time as number) - (y.time as number))
   const name = sell ? 'Option Selling' : 'Option Buying'
 
   return (
@@ -422,9 +440,9 @@ function Content({ book }: { book: Book }) {
       </div>
 
       <div className="card">
-        <h3 style={{ margin: 0 }}>3 minute · today · {(d.live_channels ?? []).length ? `watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')} (orange)` : 'a channel appears when a setup is watched'}{shown ? ` · last break ${shown.kind} ${shown.t.slice(11)} (purple)` : ''}</h3>
+        <h3 style={{ margin: 0 }}>3 minute · today · {(d.live_channels ?? []).length ? `watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')} (orange)` : 'a channel appears when a setup is watched'}{shown?.break ? ` · ${took(shown) ? 'the trade\'s channel' : 'break'} ${shown.kind} ${shown.break.t.slice(11)} (purple)${brks.length > 1 ? ', other breaks grey' : ''}` : ''}</h3>
         <p className="sub" style={{ margin: '4px 0 0' }}>15-minute support (green) / resistance (red) lines drawn here too{above || below ? `: nearest ${below ? `S1 ${num(below.price)}` : ''}${above && below ? ' · ' : ''}${above ? `R1 ${num(above.price)}` : ''}` : ''}</p>
-        <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
+        <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} marks={marks} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
       </div>
 
       <div className="cbopts">{/* never wider than a phone; a long name is cut, never widening its chart */}
