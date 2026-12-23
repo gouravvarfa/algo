@@ -12,11 +12,9 @@ interface Candle { time: number; open: number; high: number; low: number; close:
 interface Line { price: number; title: string; color: string; dash?: boolean }       // dash: a trade's own line (S / R lines are solid)
 interface Seg { from: number; to: number; a: number; b: number; color: string }
 interface Break { t: string; side: 'CALL' | 'PUT'; entry: number; stop: number; target: number; upper: number; lower: number; start: string; slope: number }
-interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; sell_state?: string; break?: Break
-  one?: { t: string; high: number; low: number } | null; entry?: { t: string; one: string; fut: number; stop: number } }   // rule 4b: the One Red armed / taken
+interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; sell_state?: string; break?: Break }
 interface PosBase { entered: string; kind: string; setup: string; side: 'CALL' | 'PUT'; fut_entry: number; stop: number; target: number
-  lots: number; qty: number; risk_rs: number; fut: number | null; open_pnl: number | null; exit_due?: string
-  r_pts?: number; level?: number }   // rule 5: the trailing ladder (a trade without r_pts keeps its fixed 1:2 target)
+  lots: number; qty: number; risk_rs: number; fut: number | null; open_pnl: number | null; exit_due?: string }
 /** Option Buying's open trade: the ATM CALL / PUT bought. */
 interface Pos extends PosBase { symbol: string; token?: string; entry: number; premium_rs: number; ltp: number | null }
 interface Leg { symbol: string; token: string; strike: number; entry: number; ltp?: number | null }
@@ -30,8 +28,7 @@ interface Panel { symbol: string; token?: string; strike?: number; ltp: number |
 interface Data { book?: Book; enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null; token?: string } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | SellPos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
   options?: Record<'CALL' | 'PUT', Panel>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
-  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number; sell_otm?: number; hedge_gap?: number
-    first_level?: number; nft_points?: number; last_entry?: string }
+  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number; sell_otm?: number; hedge_gap?: number }
   source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number; sell_entries?: number; sell_last_us?: number | null }
   keys?: { hist: string; trades: string } }
 
@@ -195,23 +192,6 @@ const expiryOf = (sym?: string) => {
   const m = sym?.match(/(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}/)
   return m && MONTHS.includes(m[2]) ? `${Number(m[1])} ${m[2][0]}${m[2].slice(1).toLowerCase()}` : ''
 }
-/** Rule 5's ladder step n as a ratio: 1 -> "1:1.5", 2 -> "1:2", 3 -> "1:3" ... */
-const rrText = (n: number, first = 1.5) => `1:${n <= 1 ? first : n}`
-/** The stop's name: where the ladder has locked it (rule 5). `card`: the open-trade card's longer label. */
-const stopTitle = (p: PosBase, first?: number, card = false) =>
-  p.r_pts != null && (p.level ?? 0) > 0 ? `${card ? 'Stop (future), locked at' : 'SL'} ${rrText(p.level!, first)}` : card ? 'Stop (future)' : 'SL'
-/** The level the stop moves to next (rule 5); a trade of the old rule: its fixed 1:2 target. */
-const nextTitle = (p: PosBase, first?: number, card = false) =>
-  p.r_pts != null ? `${card ? 'Next level (the stop moves there) ' : 'next '}${rrText((p.level ?? 0) + 1, first)}${card ? ' (future)' : ''}` : card ? 'Target 1:2 (future)' : '1:2'
-/** The setups table's last cell: the One Red (One Green) armed, or the entry it gave. */
-const oneCell = (s: Setup, state: string) => {
-  const up = s.break?.side === 'CALL', one = up ? 'One Red' : 'One Green'
-  // a setup that shared its One Red with the trade taken (one trade at a time) shows the cross, not an entry of its own
-  if (s.entry) return /entry$/.test(state) ? `${one} ${s.entry.one.slice(11)} → in ${s.entry.t.slice(0, 8)} @ ${num(s.entry.fut)} · stop ${num(s.entry.stop)}`
-    : `${one} ${s.entry.one.slice(11)} crossed ${s.entry.t.slice(0, 8)} @ ${num(s.entry.fut)} (not taken)`
-  if (s.one) return `${one} ${s.one.t.slice(11)}: in ${up ? 'above' : 'under'} ${num(up ? s.one.high : s.one.low)} · stop ${num(up ? s.one.low : s.one.high)}`
-  return s.break && /entry$/.test(state) ? `${num(s.break.stop)} / ${num(s.break.target)} (old rule)` : '–'
-}
 const px2 = (v: number) => '₹' + v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 /** "CALL 25,450" for an option (its strike), else its symbol. */
 const optName = (type: 'CALL' | 'PUT', o: { symbol: string; strike?: number }) => (o.strike ? `${type} ${o.strike.toLocaleString('en-IN')}` : o.symbol)
@@ -254,7 +234,7 @@ function Rules({ d, sell }: { d: Data; sell: boolean }) {
       </div>
       <div className="cbr-grid">
         <div className="cbr-side up">
-          <div className="cbr-side-h"><b>▲ Break UP</b><small>3-min close above the channel, then a One Red: in when the next candle crosses its high</small></div>
+          <div className="cbr-side-h"><b>▲ Break UP</b><small>3-min close above the channel: in at that close</small></div>
           <ol className="cbr-steps" aria-label="Break UP steps">
             {sell ? (<>
               <Step n={1} act="Buy hedge" note={`${gap} pts lower`} type="PUT" o={put?.hedge} />
@@ -263,7 +243,7 @@ function Rules({ d, sell }: { d: Data; sell: boolean }) {
           </ol>
         </div>
         <div className="cbr-side down">
-          <div className="cbr-side-h"><b>▼ Break DOWN</b><small>3-min close below the channel, then a One Green: in when the next candle crosses its low</small></div>
+          <div className="cbr-side-h"><b>▼ Break DOWN</b><small>3-min close below the channel: in at that close</small></div>
           <ol className="cbr-steps" aria-label="Break DOWN steps">
             {sell ? (<>
               <Step n={1} act="Buy hedge" note={`${gap} pts higher`} type="CALL" o={call?.hedge} />
@@ -273,15 +253,14 @@ function Rules({ d, sell }: { d: Data; sell: boolean }) {
         </div>
       </div>
       <dl className="cbr-facts">
-        <div><dt>Exit</dt><dd>Stop at the One Red's low (One Green's high) · at {rrText(1, r.first_level)} the stop moves to {rrText(1, r.first_level)}, then 1:2, 1:3 … · out at {r.exit_at}, read on the NIFTY future
+        <div><dt>Exit</dt><dd>Stop 1 pt beyond the other side of the channel · <b>profit booked at 1:{r.rr}</b> · out at {r.exit_at}, read on the NIFTY future
           <span className="ord">{sell ? '1) Buy back the sold option → 2) Sell the hedge' : 'Sell the option'}</span></dd></div>
         <div><dt>Size</dt><dd>{risk} ({d.risk_pct}% of the capital) is lost if the stop is hit{sell ? '' : ` (${r.delta} × stop points × lot)`} · one trade at a time
           {sell ? ' · never sold without the hedge' : ''} · its own trades and P&amp;L</dd></div>
       </dl>
       <p className="sub cbr-foot">Setups on the 15-min {d.future?.symbol ?? 'NIFTY future'}: One Red ({r.run_greens}+ greens, {r.run_points}+ pts, then a red),
-        One Green (the mirror), or a red candle rejected at a resistance → the 3-min channel of that move. After its break, on 3 minutes: a
-        One Red = a red candle after green ones, its high outside the channel; no follow-through: the next candle opens above its low, goes at
-        most {r.nft_points ?? 1} pt under it and crosses its high (One Green the mirror). Entries until {r.last_entry ?? r.last_break}. Both tabs take the same entries.</p>
+        One Green (the mirror), or a red candle rejected at a resistance → the 3-min channel of that move; entries until {r.last_break}.
+        Both tabs take the same breaks.</p>
     </div>
   )
 }
@@ -347,9 +326,8 @@ function Content({ book }: { book: Book }) {
   // the 3-minute chart: the same 15-minute lines; its scale takes in the nearest resistance above and support below the price (owner, 23 Dec)
   const above = named.find((l) => l.name === 'R1')
   const below = named.find((l) => l.name === 'S1')
-  const first = d.rules.first_level
   const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: sp ? `SELL ${sp.type === 'PE' ? 'PUT' : 'CALL'} ${p.lots} lots` : `${p.side} ${p.lots} lots`, color: '#2563eb', dash: true },
-    { price: p.stop, title: stopTitle(p, first), color: '#6b7280', dash: true }, { price: p.target, title: nextTitle(p, first), color: '#0a8a58', dash: true }] : []
+    { price: p.stop, title: 'SL', color: '#6b7280', dash: true }, { price: p.target, title: `target 1:${d.rules.rr}`, color: '#0a8a58', dash: true }] : []
   for (const c of d.live_channels ?? []) {
     const from = ts(c.start), to = ts(c.t) + 180 * 6, m = (to - from) / 180
     const atEnd = (v: number) => v + c.slope * 6
@@ -364,31 +342,14 @@ function Content({ book }: { book: Book }) {
   const lastTrade = d.trades.find((t) => t.entered.slice(0, 10) === today && t.setup)
   const ref = p ? { setup: p.setup, kind: p.kind } : lastTrade ? { setup: lastTrade.setup!, kind: lastTrade.kind } : null
   const shown = (ref ? brks.find((s) => s.t === ref.setup && s.kind === ref.kind) : undefined) ?? [...brks].reverse().find(took) ?? brks[brks.length - 1] ?? null
-  // after a break the channel runs on (rule 4b: a One Red's high must be outside it): to the newest candle while its One Red is awaited,
-  // to the entry candle once taken; marks on the break, the One Red and the entry candle; the armed One Red's entry / stop as lines
   const marks: SeriesMarker<Time>[] = []
-  const armed: Line[] = []
-  const newest = d.candles3.length ? d.candles3[d.candles3.length - 1].time : 0
   for (const s of brks) {
-    const b = s.break!, from = ts(b.start), at = ts(b.t), color = s === shown ? '#9333ea' : '#94a3b8'
-    const up = b.side === 'CALL', one = up ? 'One Red' : 'One Green'
-    const waiting = /^waiting for/.test(sell ? (s.sell_state ?? s.state) : s.state)
-    const to = Math.max(at, s.entry ? ts(s.entry.one) + 180 : waiting ? newest : at), m = (at - from) / 180, k = (to - at) / 180
-    segs.push({ from, to, a: b.upper - b.slope * m, b: b.upper + b.slope * k, color }, { from, to, a: b.lower - b.slope * m, b: b.lower + b.slope * k, color })
-    const old = took(s) && !s.entry                                  // a trade of the old rule: taken at the break's close
-    marks.push({ time: at as Time, position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown', color, text: `${s.kind} ${old ? 'ENTRY' : 'break'}` })
-    if (s.entry) {
-      marks.push({ time: ts(s.entry.one) as Time, position: up ? 'aboveBar' : 'belowBar', shape: 'circle', color: '#f59e0b', text: one })
-      if (took(s)) marks.push({ time: (ts(s.entry.one) + 180) as Time, position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown', color: '#2563eb', text: `ENTRY ${s.entry.t.slice(0, 5)}` })
-    }
-    if (waiting && s.one) {
-      marks.push({ time: ts(s.one.t) as Time, position: up ? 'aboveBar' : 'belowBar', shape: 'circle', color: '#f59e0b', text: one })
-      armed.push({ price: up ? s.one.high : s.one.low, title: `${one} ${s.one.t.slice(11)}: in ${up ? 'above' : 'under'}`, color: '#f59e0b', dash: true },
-        { price: up ? s.one.low : s.one.high, title: `${one}: stop`, color: '#6b7280', dash: true })
-    }
+    const b = s.break!, from = ts(b.start), to = ts(b.t), m = (to - from) / 180, color = s === shown ? '#9333ea' : '#94a3b8'
+    segs.push({ from, to, a: b.upper - b.slope * m, b: b.upper, color }, { from, to, a: b.lower - b.slope * m, b: b.lower, color })
+    const up = b.side === 'CALL'
+    marks.push({ time: to as Time, position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown', color, text: `${s.kind} ${took(s) ? 'ENTRY' : 'break'}` })
   }
-  const shownMarks = marks.filter((x) => (x.time as number) <= newest).sort((x, y) => (x.time as number) - (y.time as number))
-  const ones = d.setups.filter((s) => s.one && /^waiting for/.test(sell ? (s.sell_state ?? s.state) : s.state))
+  marks.sort((x, y) => (x.time as number) - (y.time as number))
   const name = sell ? 'Option Selling' : 'Option Buying'
 
   return (
@@ -432,8 +393,8 @@ function Content({ book }: { book: Book }) {
             <div><div className="sub">Now</div><b><LivePx spec={optSpec} fallback={bp.ltp} /></b></div>
             <div><div className="sub">Lots (qty)</div><b>{bp.lots} ({bp.qty})</b></div>
             <div><div className="sub">Future in / now</div><b>{num(bp.fut_entry)} / <LivePx spec={futSpec} fallback={bp.fut} /></b></div>
-            <div><div className="sub">{stopTitle(bp, first, true)}</div><b style={{ color: 'var(--danger)' }}>{num(bp.stop)}</b></div>
-            <div><div className="sub">{nextTitle(bp, first, true)}</div><b>{num(bp.target)}</b></div>
+            <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(bp.stop)}</b></div>
+            <div><div className="sub">Profit booked at 1:{d.rules.rr} (future)</div><b>{num(bp.target)}</b></div>
             <div><div className="sub">Setup</div><b>{bp.kind} {bp.setup.slice(11)}</b></div>
             <div><div className="sub">Open P&amp;L</div><LivePx spec={optSpec} fallback={bp.ltp} render={(v) => {
               const pnl = v != null ? Math.round((v - bp.entry) * bp.qty * 100) / 100 : bp.open_pnl
@@ -457,8 +418,8 @@ function Content({ book }: { book: Book }) {
             <div><div className="sub">In at</div><b>{sp.entered.slice(11, 16)}</b></div>
             <div><div className="sub">Lots (qty)</div><b>{sp.lots} ({sp.qty})</b></div>
             <div><div className="sub">Future in / now</div><b>{num(sp.fut_entry)} / <LivePx spec={futSpec} fallback={sp.fut} /></b></div>
-            <div><div className="sub">{stopTitle(sp, first, true)}</div><b style={{ color: 'var(--danger)' }}>{num(sp.stop)}</b></div>
-            <div><div className="sub">{nextTitle(sp, first, true)}</div><b>{num(sp.target)}</b></div>
+            <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(sp.stop)}</b></div>
+            <div><div className="sub">Profit booked at 1:{d.rules.rr} (future)</div><b>{num(sp.target)}</b></div>
             <div><div className="sub">At risk at the stop · margin (est.)</div><b>{rs(sp.risk_rs)} · {rs(sp.margin_rs)}</b></div>
             <div><div className="sub">Setup</div><b>{sp.kind} {sp.setup.slice(11)}</b></div>
             <div><div className="sub">Open P&amp;L</div><SpreadPnl p={sp} sellSpec={sellSpec} hedgeSpec={hedgeSpec} /></div>
@@ -481,12 +442,7 @@ function Content({ book }: { book: Book }) {
       <div className="card">
         <h3 style={{ margin: 0 }}>3 minute · today · {(d.live_channels ?? []).length ? `watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')} (orange)` : 'a channel appears when a setup is watched'}{shown?.break ? ` · ${took(shown) ? 'the trade\'s channel' : 'break'} ${shown.kind} ${shown.break.t.slice(11)} (purple)${brks.length > 1 ? ', other breaks grey' : ''}` : ''}</h3>
         <p className="sub" style={{ margin: '4px 0 0' }}>15-minute support (green) / resistance (red) lines drawn here too{above || below ? `: nearest ${below ? `S1 ${num(below.price)}` : ''}${above && below ? ' · ' : ''}${above ? `R1 ${num(above.price)}` : ''}` : ''}</p>
-        {ones.map((s) => {
-          const up = s.break?.side === 'CALL'
-          return <p key={s.t + s.kind} className="sub" style={{ margin: '4px 0 0', color: '#b45309', fontWeight: 600 }}>{s.kind} {s.t.slice(11)}: {up ? 'One Red' : 'One Green'} {s.one!.t.slice(11)} armed:
-            {' '}{up ? 'BUY CALL' : 'BUY PUT'} on the tick the next candle crosses {num(up ? s.one!.high : s.one!.low)}, stop {num(up ? s.one!.low : s.one!.high)}</p>
-        })}
-        <Chart candles={d.candles3} lines={[...srLines, ...armed, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...armed.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} marks={shownMarks} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
+        <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} marks={marks} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
       </div>
 
       <div className="cbopts">{/* never wider than a phone; a long name is cut, never widening its chart */}
@@ -538,7 +494,7 @@ function Content({ book }: { book: Book }) {
         {d.setups.length === 0 ? <p className="sub">None yet: waiting for a One Red, a One Green or a rejection at a resistance on the 15-minute future.</p> : (
           <div style={{ overflowX: 'auto' }}>
             <table className="table">
-              <thead><tr><th>15-min candle</th><th>Setup</th><th>High / low</th><th>State ({name})</th><th>3-min break</th><th>Side</th><th>One Red / One Green → entry (future)</th></tr></thead>
+              <thead><tr><th>15-min candle</th><th>Setup</th><th>High / low</th><th>State ({name})</th><th>3-min break</th><th>Side</th><th>Stop / target (future)</th></tr></thead>
               <tbody>{d.setups.map((s) => {
                 const state = sell ? (s.sell_state ?? s.state) : s.state
                 return (
@@ -546,7 +502,7 @@ function Content({ book }: { book: Book }) {
                     <td>{s.t.slice(11)}</td><td>{s.kind}</td><td>{num(s.high)} / {num(s.low)}</td><td>{STATE[state] ?? state}</td>
                     <td>{s.break ? `${s.break.t.slice(11)} close ${num(s.break.entry)}` : '–'}</td>
                     <td style={{ color: s.break?.side === 'PUT' ? 'var(--danger)' : 'var(--success)', fontWeight: 700 }}>{s.break ? (sell ? (s.break.side === 'CALL' ? '▲ sell PUT' : '▼ sell CALL') : s.break.side) : '–'}</td>
-                    <td>{oneCell(s, state)}</td></tr>)
+                    <td>{s.break ? `${num(s.break.stop)} / ${num(s.break.target)}` : '–'}</td></tr>)
               })}</tbody>
             </table>
           </div>

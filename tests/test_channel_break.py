@@ -59,22 +59,11 @@ def _pullback(then):
 SETUP = {"t": T(9, 30), "run_t": T(9, 15), "mirror": False, "kind": "1R"}
 
 
-def _with_one(m3, call=True):
-    """After the 10:00 break of _pullback (190 UP / 150 DOWN): a candle with the trend, then a One Red (One Green), then the candle that
-    crosses it: UP 10:03 green, 10:06 red (high 197, low 191), 10:09 opens 193, goes to 198 (the entry, over 197), never under 191.5;
-    DOWN 10:03 red, 10:06 green (high 149, low 143), 10:09 opens 147, at most 148, down to 142 (the entry, under 143)."""
-    if call:
-        more = [bar(T(10, 3), 190, 196, 189, 195), bar(T(10, 6), 195, 197, 191, 192), bar(T(10, 9), 193, 198, 191.5, 197.8)]
-    else:
-        more = [bar(T(10, 3), 150, 151, 144, 145), bar(T(10, 6), 145, 149, 143, 148), bar(T(10, 9), 147, 148, 142, 142.5)]
-    return m3 + more
-
-
 def test_a_close_above_the_channel_is_a_call_and_below_it_a_put():
     m3, t = _pullback(190.0)
     br = cb.first_break(m3, SETUP, 20.0)
     assert br is not None and br["side"] == "CALL" and br["t"] == t and br["entry"] == 190.0
-    assert br["stop"] == round(br["lower"] - 1, 2) and abs(br["target"] - (190.0 + 2 * (190.0 - br["stop"]))) < 0.02
+    assert br["stop"] == round(br["lower"] - 1, 2) and abs(br["target"] - (190.0 + 1.5 * (190.0 - br["stop"]))) < 0.02   # profit booked at 1:1.5
     m3, t = _pullback(150.0)
     br = cb.first_break(m3, SETUP, 20.0)
     assert br["side"] == "PUT" and br["stop"] == round(br["upper"] + 1, 2) and br["target"] < 150.0
@@ -102,69 +91,12 @@ def test_the_channel_worked_out_before_the_close_gives_the_same_break_as_the_who
             assert got == ref
 
 
-def test_after_a_break_the_one_red_is_a_red_after_greens_outside_the_channel_and_its_next_candle_must_do_the_work():
-    # owner, 23 Dec 2026: "entry 3 minute chart par hogi one red par", "jo no follow de wahi one red le" (19 Dec)
-    brk = {"t": T(10, 0), "side": "CALL", "upper": 181.67, "lower": 165.33, "slope": -1.833}
-    up = [bar(T(10, 0), 188, 190, 160, 190)]                                # the breaking candle (green: it counts for the run)
-    one = bar(T(10, 3), 195, 197, 191.5, 192)                               # red right after it: a One Red (high 197 over the line 179.84)
-    r = cb.one_red_scan(up + [one], brk)
-    assert r["one"] == {"t": T(10, 3), "high": 197, "low": 191.5} and r["fired"] is None
-    for nxt, why in ((bar(T(10, 6), 191.5, 199, 191, 198), "opened at 191.50, not above the One Red's low 191.50"),
-                     (bar(T(10, 6), 193, 199, 190.4, 198), "follow-through: 190.40 is more than 1 pt under the One Red's low 191.50"),
-                     (bar(T(10, 6), 193, 196.9, 191, 196), "did not cross the One Red's high 197.00")):
-        r = cb.one_red_scan(up + [one, nxt], brk)
-        assert r["fired"] is None and r["one"] is None and why in r["dropped"][0][1], why
-    r = cb.one_red_scan(up + [one, bar(T(10, 6), 193, 198, 190.6, 197.5)], brk)           # within 1 pt of the low, over the high
-    assert r["fired"][0]["t"] == T(10, 3) and r["fired"][1]["t"] == T(10, 6)
-    # a dropped One Red: the next green + red is the next One Red; a red after a red is none
-    seq = up + [one, bar(T(10, 6), 193, 196.9, 191, 196.5), bar(T(10, 9), 196, 198, 194, 195)]
-    assert cb.one_red_scan(seq, brk)["one"]["t"] == T(10, 9)
-    seq = up + [one, bar(T(10, 6), 193, 196.9, 191, 192), bar(T(10, 9), 192, 194, 190, 191)]
-    assert cb.one_red_scan(seq, brk)["one"] is None
-    # never inside the channel: a red whose high is under the upper line carried on is no One Red
-    low = [bar(T(10, 0), 170, 186, 169, 185), bar(T(10, 3), 178, 179, 172, 176)]            # line at 10:03: 179.84
-    assert cb.one_red_scan(low, brk)["one"] is None
-    # the red at the break itself is none; and its next candle must end by 14:30
-    assert cb.one_red_scan([bar(T(10, 0), 192, 196, 189, 190)], brk)["one"] is None
-    late = {**brk, "t": T(14, 21)}
-    assert cb.one_red_scan([bar(T(14, 21), 188, 190, 186, 190), bar(T(14, 24), 195, 197, 189, 192)], late)["one"]["t"] == T(14, 24)
-    assert cb.one_red_scan([bar(T(14, 21), 188, 190, 186, 190), bar(T(14, 24), 190, 192, 189, 191), bar(T(14, 27), 191, 197, 189, 190)],
-                           late)["one"] is None                                                # 14:27's next candle would end at 14:33
-
-
-def test_a_break_down_waits_for_a_one_green_under_the_channel_crossed_at_its_low():
-    brk = {"t": T(10, 0), "side": "PUT", "upper": 181.67, "lower": 165.33, "slope": -1.833}
-    seq = [bar(T(10, 0), 160, 161, 149, 150), bar(T(10, 3), 150, 151, 144, 145), bar(T(10, 6), 145, 149, 143, 148)]
-    r = cb.one_red_scan(seq, brk)
-    assert r["one"] == {"t": T(10, 6), "high": 149, "low": 143}
-    assert cb.one_red_scan(seq + [bar(T(10, 9), 147, 149.9, 142, 142.5)], brk)["fired"][0]["t"] == T(10, 6)
-    r = cb.one_red_scan(seq + [bar(T(10, 9), 147, 150.5, 142, 142.5)], brk)
-    assert r["fired"] is None and "more than 1 pt over the One Green's high 149.00" in r["dropped"][0][1]
-    r = cb.one_red_scan(seq + [bar(T(10, 9), 149, 149.5, 142, 142.5)], brk)
-    assert "opened at 149.00, not under the One Green's high 149.00" in r["dropped"][0][1]
-
-
-def test_the_stop_trails_along_the_r_ladder_and_old_trades_keep_their_target():
-    p = {"side": "CALL", "fut_entry": 100.0, "r_pts": 10.0, "level": 0, "stop": 90.0, "target": 115.0, "entered": "2026-12-23 10:00:00"}
-    assert cb.trail(p, 114.9) == [] and p["stop"] == 90.0 and p["target"] == 115.0
-    assert cb.trail(p, 131.0) == [1, 2, 3] and p["stop"] == 130.0 and p["target"] == 140.0          # 1:1.5, 1:2, 1:3 at once
-    assert cb.exit_reason(p, 130.0, T(11, 0, dt.date(2026, 12, 23))) == "TRAIL 1:3" and cb.exit_reason(p, 135.0, T(11, 0, dt.date(2026, 12, 23))) is None
-    q = {"side": "PUT", "fut_entry": 100.0, "r_pts": 10.0, "level": 0, "stop": 110.0, "target": 85.0, "entered": "2026-12-23 10:00:00"}
-    assert cb.trail(q, 85.0) == [1] and q["stop"] == 85.0 and q["target"] == 80.0
-    assert cb.exit_reason(q, 85.0, T(11, 0, dt.date(2026, 12, 23))) == "TRAIL 1:1.5"
-    q2 = {**q, "level": 0, "stop": 110.0}
-    assert cb.exit_reason(q2, 110.0, T(11, 0, dt.date(2026, 12, 23))) == "STOP"
-    old = {"side": "CALL", "stop": 90.0, "target": 120.0, "entered": "2026-12-23 10:00:00"}         # opened before the ladder
-    assert cb.trail(old, 200.0) == [] and cb.exit_reason(old, 120.0, T(11, 0, dt.date(2026, 12, 23))) == "TARGET 1:2"
-    assert [cb.rr_text(n) for n in (1, 2, 3, 4)] == ["1:1.5", "1:2", "1:3", "1:4"]
-
-
 def test_sizing_and_exits():
     z = cb.sizing(10_000_000, 1.0, 40.0, 65, 120.0)
     assert z["lots"] == 76 and z["qty"] == 76 * 65 and z["risk_rs"] == 76 * 0.5 * 40 * 65
     assert cb.sizing(100_000, 1.0, 40.0, 65, 120.0)["lots"] == 0
     p = {"side": "PUT", "stop": 210.0, "target": 170.0, "entered": "2026-12-22 10:00:00"}
-    assert cb.exit_reason(p, 211.0, T(10, 30)) == "STOP" and cb.exit_reason(p, 169.0, T(10, 30)) == "TARGET 1:2"
+    assert cb.exit_reason(p, 211.0, T(10, 30)) == "STOP" and cb.exit_reason(p, 169.0, T(10, 30)) == "TARGET 1:1.5"
     assert cb.exit_reason(p, 190.0, T(15, 15)) == "15:15" and cb.exit_reason(p, 190.0, T(11, 0)) is None
 
 
@@ -268,49 +200,21 @@ def _state(setup=None, users=None):
     return st
 
 
-def test_after_the_break_the_one_red_is_bought_on_the_tick_that_crosses_its_high_and_the_stop_is_its_low(tmp_path):
-    # owner, 23 Dec 2026: "entry 3 minute chart par hogi one red par": the break is no entry; the One Red after it is
+def test_the_runner_buys_the_atm_call_at_the_close_in_microseconds_and_exits_at_the_stop(tmp_path):
     r, feed = _runner(tmp_path)
     m3, t = _pullback(190.0)
     st = _state(SETUP, {"a": {"enabled": True}, "b": {"enabled": False}})
-    _play(r, feed, st, _minutes(m3))                                        # the 10:00 close breaks the channel UP
-    s = st["signal"]["setups"][0]
-    assert s["state"] == "waiting for a One Red" and s["break"]["t"] == cb._key(t) and st["users"]["a"]["position"] is None
-    (tmp_path / "x").mkdir()
-    r, feed = _runner(tmp_path / "x")
-    st = _state(SETUP, {"a": {"enabled": True}, "b": {"enabled": False}})
-    _play(r, feed, st, _minutes(_with_one(m3)))
+    _play(r, feed, st, _minutes(m3))
     a, b = st["users"]["a"], st["users"]["b"]
     s = st["signal"]["setups"][0]
-    assert s["state"] == "CALL entry" and s["entry"]["one"] == "2026-12-22 10:06" and s["entry"]["t"] == "10:09:15"
-    p = a["position"]
-    assert p["side"] == "CALL" and p["symbol"] == "NIFTY 200 CE" and p["entry"] == 100.0 and b["position"] is None
-    assert p["fut_entry"] == 198.0 and p["stop"] == 191.0 and p["r_pts"] == 7.0 and p["level"] == 0 and p["target"] == 208.5   # 1:1.5 next
-    assert p["src"] == "angel" and s["decide_us"] < 50_000 and r.stats["entries"] == 1     # decided at once (a few ms at most in CI)
-    assert any("One Red 10:06 (high 197.00, low 191.00): BUY when the next candle crosses 197.00" in x["msg"] for x in st["signal"]["log"])
-    feed.push("C200", 80.0, T(10, 12, s=5))
-    feed.push("F", 190.5, T(10, 12, s=5))                                   # the future falls through the One Red's low
-    r.step(st, T(10, 12, s=5.05))
+    assert s["state"] == "CALL entry" and s["break"]["t"] == cb._key(t)
+    assert a["position"]["side"] == "CALL" and a["position"]["symbol"] == "NIFTY 200 CE" and a["position"]["entry"] == 100.0 and b["position"] is None
+    assert a["position"]["src"] == "angel" and s["lag_ms"] < 1000 and s["decide_us"] < 50_000          # decided at once (a few ms at most in CI)
+    assert r.stats["boundaries"] > 0 and r.stats["entries"] == 1
+    feed.push("C200", 80.0, T(10, 3, s=5))
+    feed.push("F", a["position"]["stop"] - 0.5, T(10, 3, s=5))              # the future falls through the stop
+    r.step(st, T(10, 3, s=5.05))
     assert a["position"] is None and a["trades"][0]["why"] == "STOP" and a["trades"][0]["pnl"] == round(-20.0 * a["trades"][0]["qty"], 2)
-
-
-def test_the_stop_trails_at_one_and_a_half_r_then_two_then_three(tmp_path):
-    # owner, 23 Dec 2026: "1.5 2 3 target", "uss samay toh exit hojana chahiye" (today the future reached 1:1.5 and came back)
-    r, feed = _runner(tmp_path)
-    m3, _ = _pullback(190.0)
-    st = _state(SETUP, {"a": {"enabled": True}})
-    _play(r, feed, st, _minutes(_with_one(m3)))
-    a = st["users"]["a"]
-    p = a["position"]                                                       # in at 198, stop 191: R = 7
-    for px, sec in ((208.4, 1), (208.6, 2), (212.0, 3)):
-        feed.push("F", px, T(10, 15, s=sec))
-        r.step(st, T(10, 15, s=sec + 0.05))
-    assert p["level"] == 2 and p["stop"] == 212.0 and p["target"] == 219.0  # 1:1.5 (208.5) then 1:2 (212) reached: next 1:3 at 219
-    assert any("reached 1:2: stop locked at 212.00, next 1:3 at 219.00" in x["msg"] for x in a["log"])
-    feed.push("C200", 107.0, T(10, 15, s=4))
-    feed.push("F", 211.9, T(10, 15, s=4))
-    r.step(st, T(10, 15, s=4.05))
-    assert a["position"] is None and a["trades"][0]["why"] == "TRAIL 1:2" and a["trades"][0]["level"] == 2
 
 
 def test_only_the_people_this_runner_serves_are_traded(tmp_path):
@@ -318,28 +222,28 @@ def test_only_the_people_this_runner_serves_are_traded(tmp_path):
     m3, _ = _pullback(190.0)
     st = _state(SETUP, {"a": {"enabled": True}, "b": {"enabled": True}})
     r._mine = {"b"}                                                         # "a" is on the other data source
-    _play(r, feed, st, _minutes(_with_one(m3)))
+    _play(r, feed, st, _minutes(m3))
     assert st["users"]["a"]["position"] is None and st["users"]["b"]["position"]["side"] == "CALL"
 
 
 def test_no_live_option_price_means_no_trade(tmp_path):
     r, feed = _runner(tmp_path)
     m3, _ = _pullback(190.0)
-    m3 = _with_one(m3)
     st = _state(SETUP)
     _play(r, feed, st, _minutes(m3[:-1]))
-    for k in STRIKES:                                                       # the options' last prices are 20 s old at the entry
-        feed.push(f"C{k:.0f}", 100.0, T(10, 8), recv=time.time() - 20)
-        feed.push(f"P{k:.0f}", 100.0, T(10, 8), recv=time.time() - 20)
-    feed.push("F", 193.0, T(10, 9, s=0.2))
-    r.step(st, T(10, 9, s=0.25))
-    feed.push("F", 198.0, T(10, 9, s=15))                                   # crosses the One Red's high
-    r.step(st, T(10, 9, s=15.05))
+    for k in STRIKES:                                                       # the options' last prices are 20 s old at the close
+        feed.push(f"C{k:.0f}", 100.0, T(10, 2), recv=time.time() - 20)
+        feed.push(f"P{k:.0f}", 100.0, T(10, 2), recv=time.time() - 20)
+    for (t0, o, h, l, c) in _minutes(m3[-1:]):
+        for sec, px in ((0.2, o), (15, h), (30, l), (45, c)):
+            feed.push("F", px, t0 + dt.timedelta(seconds=sec))
+    feed.push("F", 190.0, T(10, 3, s=0.2))
+    r.step(st, T(10, 3, s=0.25))
     s = st["signal"]["setups"][0]
-    assert st["users"]["a"]["position"] is None and s["state"] == "CALL One Red: no live option price, not taken"
+    assert st["users"]["a"]["position"] is None and s["state"] == "CALL break: no live option price, not taken"
 
 
-def test_a_late_start_waits_for_the_candle_api_and_an_entry_it_did_not_see_is_missed(tmp_path):
+def test_a_late_start_waits_for_the_candle_api_and_a_break_it_did_not_see_is_missed(tmp_path):
     r, feed = _runner(tmp_path)
     m3, t = _pullback(190.0)
     mins = _minutes(m3) + [(T(10, 3) + dt.timedelta(minutes=k), 190, 191, 189, 190) for k in range(3)]
@@ -350,23 +254,13 @@ def test_a_late_start_waits_for_the_candle_api_and_an_entry_it_did_not_see_is_mi
     r._apply_hist([m for m in mins if m[0] <= T(10, 4)], D)                 # the candle API's minutes (up to the one it had closed)
     r.step(st, T(10, 6, s=0.3))                                             # the 10:03 candle (closed at 10:06) is judged now
     s = st["signal"]["setups"][0]
-    assert s["state"] == "waiting for a One Red" and s["break"]["t"] == cb._key(t)   # the break is no entry: its One Red is still to come
-    # an entry crossed while the app was down is never traded late
-    (tmp_path / "x").mkdir()
-    r, feed = _runner(tmp_path / "x")
-    mins = _minutes(_with_one(m3)) + [(T(10, 12) + dt.timedelta(minutes=k), 198, 199, 197, 198) for k in range(3)]
-    st = _state(SETUP)
-    _play(r, feed, st, [m for m in mins if m[0] >= T(10, 12)])
-    r._apply_hist([m for m in mins if m[0] <= T(10, 13)], D)
-    r.step(st, T(10, 15, s=0.3))
-    s = st["signal"]["setups"][0]
-    assert s["state"].startswith("missed: the One Red 10:06 was crossed in the 10:09 candle") and st["users"]["a"]["position"] is None
+    assert s["state"].startswith("missed") and s["break"]["t"] == cb._key(t) and st["users"]["a"]["position"] is None
 
 
 def test_a_feed_gap_stops_the_judging_until_the_minutes_are_complete(tmp_path):
     r, feed = _runner(tmp_path)
     m3, _ = _pullback(190.0)
-    mins = _minutes(_with_one(m3))
+    mins = _minutes(m3)
     st = _state(SETUP)
     _play(r, feed, st, [m for m in mins if m[0] < T(9, 51)])
     feed.push("F", 186.0, T(9, 51, s=40), recv=time.time() + 30)            # 30 s without a tick: the 09:51 minute may be incomplete
@@ -376,7 +270,7 @@ def test_a_feed_gap_stops_the_judging_until_the_minutes_are_complete(tmp_path):
     assert r._b3 == T(9, 51) and any("read from Angel One first" in x["msg"] for x in st["signal"]["log"])
     r._apply_hist([m for m in mins if m[0] <= T(9, 53)], D)
     _play(r, feed, st, [m for m in mins if m[0] >= T(9, 54)])
-    assert st["signal"]["setups"][0]["state"] == "CALL entry"               # the One Red crossed at 10:09 is on time again: traded
+    assert st["signal"]["setups"][0]["state"] == "CALL entry"               # the break at 10:03 is on time again: traded
 
 
 def test_the_exit_waits_for_a_live_option_price_and_15_15_needs_no_future_price(tmp_path):
@@ -410,7 +304,7 @@ def test_option_now_takes_the_strike_nearest_the_index(tmp_path):
 
 
 def test_the_live_runner_finds_exactly_what_the_rule_finds_on_random_days(tmp_path):
-    found = entries = 0
+    found = 0
     for seed in range(8):
         rnd = random.Random(seed)
         px, mins, drift = 25_000.0, [], 0.0
@@ -441,21 +335,7 @@ def test_the_live_runner_finds_exactly_what_the_rule_finds_on_random_days(tmp_pa
             else:
                 found += 1
                 assert s["break"] == cb._brk(ref), (seed, s)
-                # rule 4b: the live runner's One Red outcome is the day's own (it enters on a tick inside the candle, the replay reads the
-                # closed candle, so a live entry may be on a One Red the replay drops for a later dip, never on one it does not know)
-                scan = cb.one_red_scan(m3, ref)
-                ones = {cb._key(o["t"]) for o, _ in scan["dropped"]} | ({cb._key(scan["fired"][0]["t"])} if scan["fired"] else set())
-                name = "One Red" if ref["side"] == "CALL" else "One Green"
-                if s.get("entry"):
-                    entries += 1
-                    assert s["entry"]["one"] in ones and s["state"] == f"{ref['side']} {name} (nobody switched on)", (seed, s)
-                    assert not scan["fired"] or s["entry"]["one"] <= cb._key(scan["fired"][0]["t"]), (seed, s)
-                elif scan["fired"]:
-                    assert s["state"].startswith("missed"), (seed, s)        # crossed late in a minute it judged only at the minute's start
-                else:
-                    assert s["state"] == f"no {name} entry by 14:30", (seed, s)
     assert found >= 3                                                       # the days did make breaks to compare
-    assert entries >= 3                                                     # ... and One Red entries
 
 
 def test_sahi_keeps_the_nifty_index_options_with_strike_and_side():
@@ -557,7 +437,7 @@ def test_option_selling_takes_the_same_break_hedge_first_with_its_own_book_and_p
     r, feed = _runner(tmp_path, strikes=WIDE)
     m3, t = _pullback(190.0)
     st = _state(SETUP, {"a": {"enabled": True}})                            # Option Buying on: Option Selling is made on too
-    _play(r, feed, st, _minutes(_with_one(m3)), strikes=WIDE, prices=PRICES)
+    _play(r, feed, st, _minutes(m3), strikes=WIDE, prices=PRICES)
     a = st["users"]["a"]
     s = st["signal"]["setups"][0]
     assert s["state"] == "CALL entry" and s["sell_state"] == "CALL entry" and r.stats["entries"] == 1 and r.stats["sell_entries"] == 1
@@ -569,11 +449,11 @@ def test_option_selling_takes_the_same_break_hedge_first_with_its_own_book_and_p
     msg = a["sell"]["log"][0]["msg"]
     assert msg.index("1) BUY NIFTY 50 PE") < msg.index("2) SELL NIFTY 150 PE")             # the hedge is bought first
     assert {"P150", "P50"} <= r.src.pinned
-    feed.push("C200", 80.0, T(10, 12, s=5))
-    feed.push("P150", 20.0, T(10, 12, s=5))
-    feed.push("P50", 1.0, T(10, 12, s=5))
-    feed.push("F", p["stop"] - 0.5, T(10, 12, s=5))                         # the future falls through the stop: both books leave
-    r.step(st, T(10, 12, s=5.05))
+    feed.push("C200", 80.0, T(10, 3, s=5))
+    feed.push("P150", 20.0, T(10, 3, s=5))
+    feed.push("P50", 1.0, T(10, 3, s=5))
+    feed.push("F", p["stop"] - 0.5, T(10, 3, s=5))                          # the future falls through the stop: both books leave
+    r.step(st, T(10, 3, s=5.05))
     bt, sl = a["trades"], a["sell"]["trades"]
     assert a["position"] is None and a["sell"]["position"] is None and len(bt) == 1 and len(sl) == 1
     assert bt[0]["pnl"] == round(-20.0 * bt[0]["qty"], 2)                   # Option Buying's P&L ...
@@ -587,25 +467,26 @@ def test_option_selling_runs_on_its_own_switch_and_never_without_the_hedge(tmp_p
     monkeypatch.setattr(cb, "HEDGE_GAP", 100.0)
     r, feed = _runner(tmp_path, strikes=WIDE)
     m3, _ = _pullback(150.0)                                                # a break DOWN: sell the CALL over the ATM, hedge higher
-    m3 = _with_one(m3, call=False)                                          # ... entered on the One Green after it
     st = _state(SETUP, {"a": {"enabled": False, "sell": {"enabled": True}}})
     _play(r, feed, st, _minutes(m3), strikes=WIDE, prices=DOWN)
     a = st["users"]["a"]
     s = st["signal"]["setups"][0]
-    assert a["position"] is None and s["state"] == "PUT One Green (nobody switched on)"
+    assert a["position"] is None and s["state"] == "PUT break (nobody switched on)"
     p = a["sell"]["position"]
     assert p["side"] == "PUT" and p["type"] == "CE" and p["sell"]["symbol"] == "NIFTY 200 CE" and p["hedge"]["symbol"] == "NIFTY 300 CE"
-    assert p["stop"] == 149.0 and p["fut_entry"] == 142.0 and p["r_pts"] == 7.0 and p["target"] == 131.5   # the One Green's high; 1:1.5 under
     (tmp_path / "x").mkdir()
     r2, feed2 = _runner(tmp_path / "x", strikes=WIDE)
     st2 = _state(SETUP, {"a": {"enabled": False, "sell": {"enabled": True}}})
     _play(r2, feed2, st2, _minutes(m3[:-1]), strikes=WIDE, prices=DOWN)
-    feed2.push("C300", 0.6, T(10, 8), recv=time.time() - 30)                # the hedge's price is 30 s old at the entry
-    feed2.push("C200", 9.0, T(10, 9))
-    feed2.push("F", 142.0, T(10, 9, s=15))                                  # crosses the One Green's low
-    r2.step(st2, T(10, 9, s=15.05))
+    feed2.push("C300", 0.6, T(10, 2), recv=time.time() - 30)                # the hedge's price is 30 s old at the break
+    for (t0, o, h, l, c) in _minutes(m3[-1:]):
+        for sec, px in ((0.2, o), (15, h), (30, l), (45, c)):
+            feed2.push("F", px, t0 + dt.timedelta(seconds=sec))
+    feed2.push("C200", 9.0, T(10, 3))
+    feed2.push("F", 150.0, T(10, 3, s=0.2))
+    r2.step(st2, T(10, 3, s=0.25))
     s2 = st2["signal"]["setups"][0]
-    assert st2["users"]["a"]["sell"]["position"] is None and s2["sell_state"].startswith("PUT One Green: no live price")
+    assert st2["users"]["a"]["sell"]["position"] is None and s2["sell_state"].startswith("PUT break: no live price")
 
 
 def test_the_selling_exit_waits_for_both_legs(tmp_path):
@@ -632,14 +513,14 @@ def test_the_page_shows_each_tab_its_own_book(tmp_path, monkeypatch):
     m3, _ = _pullback(190.0)
     st = r.book.state()
     st.update(_state(SETUP, {"a": {"enabled": True}}))
-    _play(r, feed, st, _minutes(_with_one(m3)), strikes=WIDE, prices=PRICES)
+    _play(r, feed, st, _minutes(m3), strikes=WIDE, prices=PRICES)
     u = st["users"]["a"]
     u["sell"]["trades"] = [{"id": "s1", "entered": "2026-12-19 10:00:00", "exited": "2026-12-19 11:00:00", "kind": "1R", "side": "CALL", "type": "PE",
                             "symbol": "NIFTY 150 PE", "hedge_symbol": "NIFTY 50 PE", "entry": 7.5, "exit": 4.0, "fut_entry": 1.0, "fut_exit": 2.0,
                             "lots": 1, "qty": 65, "why": "15:15", "pnl": 227.5, "charges": 30.0, "slippage": 130.0}]
 
     async def go():
-        return (json.loads(cb.page_json(st, u, r, T(10, 13), book="sell")), json.loads(cb.page_json(st, u, r, T(10, 13))))
+        return (json.loads(cb.page_json(st, u, r, T(10, 4), book="sell")), json.loads(cb.page_json(st, u, r, T(10, 4))))
 
     sell, buy = asyncio.run(go())
     assert sell["book"] == "sell" and buy["book"] == "buy" and sell["enabled"] and buy["enabled"]
