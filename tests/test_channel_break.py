@@ -531,3 +531,70 @@ def test_the_page_shows_each_tab_its_own_book(tmp_path, monkeypatch):
     assert sell["options"]["CALL"]["symbol"] == "NIFTY 250 CE" and sell["options"]["CALL"]["hedge"]["symbol"] == "NIFTY 350 CE"
     assert buy["options"]["CALL"]["symbol"] == "NIFTY 200 CE" and "hedge" not in buy["options"]["CALL"]
     assert sell["candles3"] == buy["candles3"] and sell["setups"] == buy["setups"]                             # the same breaks
+
+
+# ------------------------------------------------------------------------------------------------- the option charts hold their strike
+def test_the_option_charts_hold_their_strike_near_the_halfway_mark(tmp_path):
+    # owner, 23 Dec 2026: "ajj put ki candel sari nhi dikh rahi", "wah uppar niche horaha hai": the charts flipped between two strikes
+    r, feed = _runner(tmp_path)
+    r.index_tok = "I"
+    at = T(11, 40)
+    seen = []
+    for px in (170, 180, 186, 170, 166, 164):                   # 175 is halfway between 150 and 200: it moves 10 pts past it (185 / 165)
+        feed.push("I", px, at)
+        seen.append(r._chart_atm(D))
+    assert seen == [150, 150, 200, 200, 200, 150]
+    assert cb.ATM_HOLD == 10.0
+    # NIFTY's tick a minute old: its own price still counts (before, the future, ~35 pts higher, stood in and moved the charts a strike)
+    feed.push("I", 160, at, recv=time.time() - 120)
+    feed.push("F", 205, at)
+    assert r._chart_atm(D) == 150
+    # the entry is unchanged: the strike nearest NIFTY at the break, from a fresh price only (here the future, NIFTY's tick being old)
+    feed.push("C200", 12.5, at)
+    assert r.option_now("CALL", D)["strike"] == 200
+
+
+def test_without_a_nifty_price_the_option_charts_read_the_future(tmp_path):
+    r, feed = _runner(tmp_path)
+    r.index_tok = "I"
+    feed.push("F", 205, T(9, 20))
+    assert r._chart_atm(D) == 200
+    r._book = None
+    assert r._chart_atm(D) is None
+
+
+def test_an_empty_or_failed_option_candle_ask_keeps_the_minutes_and_asks_again_soon(tmp_path):
+    import asyncio
+    import pandas as pd
+    import pytest
+
+    r, _ = _runner(tmp_path)
+    rows = [(T(9, 15), 100.0, 101.0, 99.0, 100.5), (T(9, 16), 100.5, 102.0, 100.0, 101.5)]
+    r._opt_cache["P150"] = (time.monotonic() - 700, rows, {x[0]: x for x in rows}, rows[-1][0])
+
+    class Engine:
+        def __init__(self, out):
+            self.out = out
+
+        async def _candles(self, *_a, **_k):
+            if isinstance(self.out, Exception):
+                raise self.out
+            return self.out
+
+    def again_in():
+        return cb.OPT_REFRESH - (time.monotonic() - r._opt_cache["P150"][0])
+
+    r.src.engine = Engine(pd.DataFrame())                        # nothing came back
+    asyncio.run(r._load_opt("P150", 1))
+    assert r._opt_cache["P150"][1] == rows and r._opt_cache["P150"][3] == rows[-1][0]        # the morning's minutes stay
+    assert 0 < again_in() <= cb.OPT_RETRY                                                     # asked again in 30 s, not in 10 minutes
+
+    r.src.engine = Engine(RuntimeError("Angel One refused (HTTP 403)"))
+    with pytest.raises(RuntimeError):
+        asyncio.run(r._load_opt("P150", 1))
+    assert r._opt_cache["P150"][1] == rows and 0 < again_in() <= cb.OPT_RETRY
+
+    idx = pd.DatetimeIndex([pd.Timestamp(T(9, 15)), pd.Timestamp(T(9, 17))])
+    r.src.engine = Engine(pd.DataFrame({"open": [1.0, 2.0], "high": [1.5, 2.5], "low": [0.5, 1.5], "close": [1.2, 2.2]}, index=idx))
+    asyncio.run(r._load_opt("P150", 1))
+    assert [x[0] for x in r._opt_cache["P150"][1]] == [T(9, 15), T(9, 17)] and again_in() > cb.OPT_REFRESH - 5

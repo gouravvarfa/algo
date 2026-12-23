@@ -78,6 +78,9 @@ PIN_STRIKES = 5                # strikes each side of the ATM kept subscribed: t
 SELL_OTM = 50.0                # the strike sold: one strike out of the money (the PUT under the ATM on a break up, the CALL over it on a break down)
 HEDGE_GAP = 300.0              # the hedge bought: this many points farther out than the strike sold
 EXPOSURE_PCT = 3.0             # margin estimate (the cap on lots): the spread's most loss + this % of NIFTY on the sold leg (exposure margin)
+ATM_HOLD = 10.0                # the option charts move to the next strike only when NIFTY is this many points past the halfway mark (display only)
+OPT_REFRESH = 600.0            # an option chart's minutes are asked from the candle API again after this many seconds (when the live ones miss the day)
+OPT_RETRY = 30.0               # ... and after only this many when the last ask failed or gave nothing
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 _M1, _M3, _M15 = dt.timedelta(minutes=1), dt.timedelta(minutes=3), dt.timedelta(minutes=15)
 
@@ -741,6 +744,7 @@ class Runner:
         self._listening = None
         self._wake: asyncio.Event | None = None
         self._opt_cache: dict[str, tuple[float, list]] = {}
+        self._atm_shown: tuple[dt.date, float] | None = None   # the ATM the option charts show (_chart_atm)
         self._tasks: dict[str, asyncio.Task] = {}
         self._fails: dict[str, float] = {}
         self.stats = {"boundaries": 0, "last_us": None, "max_us": 0, "entries": 0, "sell_entries": 0, "sell_last_us": None}
@@ -794,6 +798,32 @@ class Runner:
             return None
         i = bisect.bisect_left(keys, spot)
         return min(keys[max(0, i - 1):i + 1], key=lambda k: abs(k - spot))
+
+    def _chart_atm(self, today: dt.date) -> float | None:
+        """The ATM strike the option charts and the rules card show (owner, 23 Dec 2026: "ajj put ki candel sari nhi dikh rahi", "wah uppar
+        niche horaha hai"). Picked afresh on every poll, it flipped the CALL / PUT charts between two strikes every few seconds, each time
+        with another option's candles: when NIFTY hovered at the halfway mark between two strikes, and when NIFTY's tick was a minute old
+        so the future (about 35 pts higher) stood in for it. Now it is read on NIFTY's own latest price of today, whatever its age (the
+        future only while NIFTY has none), and kept until NIFTY is ATM_HOLD points past the halfway mark to another strike. Display only:
+        an entry still takes the strike nearest NIFTY at the break (option_now / spread_now)."""
+        b = self._book
+        if b is None:
+            return None
+        spot = self.live_ltp(self.index_tok, today, max_age=float("inf")) if self.index_tok else None
+        if spot is None:
+            spot = self._spot(today)
+        if spot is None:                                              # no live price at all (the market closed): the newest future candle
+            day = self._chart_day(today)
+            n = self._fut_newest(day)
+            m = self._minute(n) if n is not None else None
+            spot = m[4] if m else (self.hist15[-1]["close"] if self.hist15 else None)
+        k = self._nearest(spot) if spot is not None else None
+        held = self._atm_shown
+        cur = held[1] if held is not None and held[0] == b["day"] and held[1] in b["strikes"] else None
+        if k is not None and (cur is None or abs(spot - cur) - abs(spot - k) >= 2 * ATM_HOLD):
+            cur = k
+        self._atm_shown = (b["day"], cur) if cur is not None else None
+        return cur
 
     def option_now(self, side: str, today: dt.date) -> dict | None:
         """The ATM CALL / PUT (strike nearest NIFTY now) at its live price, from memory: {symbol, token, strike, expiry, ltp, lot}."""
@@ -1461,9 +1491,23 @@ class Runner:
         return hit[3], hit[2], self._pg_c15.json(key, day, newest, self._minute), self._pg_c3.json(key, day, newest, self._minute)
 
     async def _load_opt(self, tok: str, days: int) -> None:
-        df = await self.src.engine._candles("NFO", tok, "ONE_MINUTE", days, include_partial=True)
-        rows = _rows1(df)
-        self._opt_cache[tok] = (time.monotonic(), rows, {r[0]: r for r in rows}, rows[-1][0] if rows else None)
+        """One option's minutes from the candle API, for its chart. A failed or empty answer (Angel One's 403 in market hours, a Sahi
+        hiccup) keeps the minutes it had (before, an empty one wiped the chart's morning until the next ask 10 minutes later) and is
+        asked again in OPT_RETRY seconds."""
+        try:
+            df = await self.src.engine._candles("NFO", tok, "ONE_MINUTE", days, include_partial=True)
+            rows = _rows1(df) if df is not None else []
+        except Exception:
+            self._opt_again_soon(tok)
+            raise
+        if not rows:
+            self._opt_again_soon(tok)
+            return
+        self._opt_cache[tok] = (time.monotonic(), rows, {r[0]: r for r in rows}, rows[-1][0])
+
+    def _opt_again_soon(self, tok: str) -> None:
+        old = self._opt_cache.get(tok)
+        self._opt_cache[tok] = (time.monotonic() - OPT_REFRESH + OPT_RETRY, *(old[1:] if old else ([], {}, None)))
 
     def _opt_json(self, tok: str, now: dt.datetime, feed) -> str:
         """One option's 3-minute premium candles as JSON text: the live ticks' minutes, the candle API's minutes (asked in the background, at
@@ -1478,7 +1522,7 @@ class Runner:
             return (k, v[0], v[1], v[2], v[3]) if v is not None else None
 
         hit = self._opt_cache.get(tok)
-        if live(open_m) is None and (hit is None or time.monotonic() - hit[0] > 600):
+        if live(open_m) is None and (hit is None or time.monotonic() - hit[0] > OPT_REFRESH):
             self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
             self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
         rmap, rlast = (hit[2], hit[3]) if hit else (_NO_ROWS, None)
@@ -1521,13 +1565,7 @@ class Runner:
             p = (u.get("sell") or {}).get("position") if sell else u.get("position")
             if p and p.get("src", ANGEL) == self.source:
                 held["CALL" if (p["type"] == "CE" if sell else p["side"] == "CALL") else "PUT"] = p
-        spot = self._spot(today)
-        if spot is None:
-            day = self._chart_day(today)
-            n = self._fut_newest(day)
-            m = self._minute(n) if n is not None else None
-            spot = m[4] if m else (self.hist15[-1]["close"] if self.hist15 else None)
-        atm = self._nearest(spot) if spot is not None else None
+        atm = self._chart_atm(today)                                  # held near the halfway mark: the charts do not flip between strikes
         out = []
         def hedge_text(sym: str, tok: str, k) -> str:
             return (',"hedge":{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"strike":' + json.dumps(k)
