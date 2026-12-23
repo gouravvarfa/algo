@@ -16,15 +16,23 @@ Rules (as researched with the owner on the futures chart, 22 Dec 2026)
   4. Entry (owner: "3 minute par trend line break par karo", "agar niche tute toh put side me entry ho"): on 3-minute candles from the turn
      (the pullback's top / the move's low) the channel = the line through the turn and the tightest swing (wicks, 2+ touches) and the
      parallel line through the other side (1+ touch); all closes inside; not steeper than 0.25 x the 15-minute ATR a candle.
-     A 3-minute CLOSE above the channel -> BUY the ATM CALL; a close below -> BUY the ATM PUT. At the close of that candle, until 14:30.
-  5. Stop: 1 point beyond the other side of the channel, read on the FUTURE. Target 1:2 on the future. Out at 15:15. One trade at a time:
-     a break while a trade is open is not taken.
+     A 3-minute CLOSE above the channel is a break UP (the CALL side), a close below it a break DOWN (the PUT side); until 14:30.
+  4b. Entry (owner, 23 Dec 2026: "entry 3 minute chart par hogi one red par", the One Red rules of 17-19 Dec): after a break UP, a ONE RED
+     on 3-minute candles = a red candle after one or more green ones (the breaking candle counts), from the candle after the break on, its
+     high above the channel's upper line carried on (never an entry inside the channel). No follow-through ("jo no follow de wahi one red
+     le"): only the candle right after it may enter: it must open above the One Red's low, never trade more than NFT_POINTS under that low,
+     and cross its HIGH: the tick that crosses it is the entry (BUY the ATM CALL). Otherwise that One Red is dropped and the next one is
+     waited for, until 14:30. A break DOWN is the mirror: a ONE GREEN after red candles, crossed at its LOW (BUY the ATM PUT).
+  5. Stop: the One Red's low (the One Green's high), read on the FUTURE. Trailing by R (R = the future at the entry - the stop; owner: "1.5
+     2 3 target", "uss samay toh exit hojana chahiye"): at 1:1.5 the stop moves to 1:1.5, at 1:2 to 1:2, at 1:3 to 1:3 ...; no fixed
+     target. Out at the stop or at 15:15. One trade at a time: an entry while a trade is open is not taken. (Trades opened before 23 Dec
+     2026 evening keep their channel stop and 1:2 target.)
   6. Size: risk % of the capital (default 1 % of Rs 1 crore): lots = risk / (DELTA x stop points x lot), never more than the capital pays
      for in premium.
   7. Option Selling (owner, 23 Dec 2026: "directional hedging", "usme hame time decay ka paisa bhi milega", "dono ke P&L alag alag rahe"):
      a second paper book on the SAME breaks, shown as its own tab. A break up -> SELL the PUT one strike under the ATM and BUY the PUT
      HEDGE_GAP points lower (the hedge); a break down -> SELL the CALL one strike over the ATM and BUY the CALL HEDGE_GAP points higher.
-     Same stop / 1:2 target / 15:15 on the future; same risk % of the capital = the spread's loss at the stop (Black-76 with each leg's
+     Same entry, stop, trail and 15:15 on the future; same risk % of the capital = the spread's loss at the stop (Black-76 with each leg's
      implied vol), never more lots than an estimated margin the capital covers. Its own switch, position, trades, log and P&L, never mixed
      with Option Buying's. Decided right after the buying entries, so Option Buying's decision time is unchanged.
 
@@ -65,6 +73,10 @@ RUN_GREENS, RUN_POINTS = 3, 60.0
 REJ_MOVE = 40.0
 RR = 2.0
 SESSION_OPEN, LAST_BREAK, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(14, 30), dt.time(15, 15), dt.time(15, 30)
+LAST_ENTRY = dt.time(14, 30)   # rule 4b: a One Red's next candle (the one that may enter) must end by then
+FIRST_LEVEL = 1.5              # rule 5: the stop trails at 1:1.5, then 1:2, 1:3 ... (owner, 23 Dec 2026)
+NFT_POINTS = 1.0               # rule 4b, no follow-through: the next candle may go at most this many future points past the One Red's low
+WAIT_ONE = {"CALL": "waiting for a One Red", "PUT": "waiting for a One Green"}   # a broken setup's state until its entry (rule 4b)
 ANGEL, SAHI = "angel", "sahi"
 POLL_SECONDS = 1.0             # the loop wakes on every tick of the future; with no tick, once a second (exits at 15:15 etc.)
 FRESH_SECONDS = 10.0           # a break is traded only when seen within this many seconds of its candle's close
@@ -290,6 +302,87 @@ def first_break(m3: list[dict], setup: dict, a: float) -> dict | None:
     return None
 
 
+def nft_drop(one: dict, c: dict, call: bool) -> str | None:
+    """Rule 4b, no follow-through: why the candle after a One Red (CALL) / One Green (PUT) may no longer enter, or None. `c` = that candle
+    so far (or closed): it must open above the One Red's low and never trade more than NFT_POINTS under it (the One Green: under its high,
+    never more than NFT_POINTS over it)."""
+    if call:
+        if c["open"] <= one["low"]:
+            return f"the next candle opened at {c['open']:,.2f}, not above the One Red's low {one['low']:,.2f}"
+        if c["low"] < one["low"] - NFT_POINTS:
+            return f"follow-through: {c['low']:,.2f} is more than {NFT_POINTS:g} pt under the One Red's low {one['low']:,.2f}"
+        return None
+    if c["open"] >= one["high"]:
+        return f"the next candle opened at {c['open']:,.2f}, not under the One Green's high {one['high']:,.2f}"
+    if c["high"] > one["high"] + NFT_POINTS:
+        return f"follow-through: {c['high']:,.2f} is more than {NFT_POINTS:g} pt over the One Green's high {one['high']:,.2f}"
+    return None
+
+
+def crossed(one: dict, c: dict, call: bool) -> bool:
+    """The candle after a One Red traded above its high (a One Green: under its low): the entry (rule 4b)."""
+    return c["high"] > one["high"] if call else c["low"] < one["low"]
+
+
+def one_red_scan(m3: list[dict], brk: dict) -> dict:
+    """Rule 4b over the closed 3-minute candles of a broken setup. brk: {t (the breaking candle), side, upper, lower, slope} (the channel at
+    the breaking candle, its slope a candle). From the breaking candle on: a CALL side counts green candles; a red one after one or more of
+    them, after the breaking candle, with its high above the upper line carried on and its next candle ending by LAST_ENTRY, is a One Red
+    (a PUT side: reds, then a One Green under the lower line). Its next candle enters (nft_drop / crossed) or drops it; then the next one.
+    -> {"one": the One Red the next candle may enter on (the newest closed candle is one) or None, "fired": (one, the candle that entered on
+    it) or None, "dropped": [(one, why), ...]}. The live runner enters on the very tick that crosses; this replays the day (after a restart)
+    and arms the next One Red at each close."""
+    call = brk["side"] == "CALL"
+    t0 = brk["t"]
+    base = brk["upper"] if call else brk["lower"]
+    run, one, dropped = 0, None, []
+    for c in m3:
+        if c["t"] < t0:
+            continue
+        if one is not None:                               # the candle right after a One Red: it enters, or the One Red is dropped
+            why = nft_drop(one, c, call)
+            if why is None and crossed(one, c, call):
+                return {"one": None, "fired": (one, c), "dropped": dropped}
+            dropped.append((one, why or ("the next candle did not cross the One Red's high " if call else
+                                         "the next candle did not cross the One Green's low ") + f"{one['high' if call else 'low']:,.2f}"))
+            one = None
+        up, down = c["close"] > c["open"], c["close"] < c["open"]
+        if up if call else down:
+            run += 1
+        elif down if call else up:
+            line = base + brk["slope"] * round((c["t"] - t0) / _M3)
+            outside = c["high"] > line if call else c["low"] < line
+            if run and c["t"] > t0 and outside and (c["t"] + 2 * _M3).time() <= LAST_ENTRY:
+                one = {"t": c["t"], "high": c["high"], "low": c["low"]}
+            run = 0
+    return {"one": one, "fired": None, "dropped": dropped}
+
+
+def level_mult(n: int) -> float:
+    """The R multiple of ladder step n (rule 5): 1 -> 1.5, 2 -> 2, 3 -> 3, ... (0 -> 0, the entry)."""
+    return 0.0 if n <= 0 else FIRST_LEVEL if n == 1 else float(n)
+
+
+def rr_text(n: int) -> str:
+    return f"1:{level_mult(n):g}"
+
+
+def trail(p: dict, fut: float) -> list[int]:
+    """Rule 5: the stop moved along the R ladder for every level the future has reached: 1:1.5 -> the stop at 1:1.5, 1:2 -> at 1:2, ...
+    (a PUT the mirror). p: side, fut_entry, r_pts, level, stop, target (the next level). Returns the steps reached now."""
+    r = p.get("r_pts") or 0
+    if r <= 0:
+        return []
+    e, sg = p["fut_entry"], 1.0 if p["side"] == "CALL" else -1.0
+    hit = []
+    while sg * (fut - e) >= level_mult(p.get("level", 0) + 1) * r:
+        p["level"] = p.get("level", 0) + 1
+        p["stop"] = round(e + sg * level_mult(p["level"]) * r, 2)
+        hit.append(p["level"])
+    p["target"] = round(e + sg * level_mult(p.get("level", 0) + 1) * r, 2)
+    return hit
+
+
 def boundary(t: dt.datetime, tf: int) -> dt.datetime | None:
     """The newest tf-minute candle boundary (09:15 + n x tf) at or before t (capped at the close); None before the open."""
     open_ = dt.datetime.combine(t.date(), SESSION_OPEN)
@@ -322,10 +415,12 @@ def sizing(capital: float, risk_pct: float, fut_pts: float, lot: int, premium: f
 
 
 def exit_reason(p: dict, fut: float, now: dt.datetime) -> str | None:
+    """Rule 5, read on the future: the stop (moved up the ladder by trail(): "TRAIL 1:1.5" ...), 15:15, never overnight. A trade opened
+    before the ladder (no r_pts) keeps its fixed 1:2 target."""
     call = p["side"] == "CALL"
     if (fut <= p["stop"]) if call else (fut >= p["stop"]):
-        return "STOP"
-    if (fut >= p["target"]) if call else (fut <= p["target"]):
+        return f"TRAIL {rr_text(p['level'])}" if p.get("r_pts") and p.get("level") else "STOP"
+    if not p.get("r_pts") and ((fut >= p["target"]) if call else (fut <= p["target"])):
         return "TARGET 1:2"
     if now.time() >= EXIT_AT:
         return "15:15"
@@ -519,6 +614,17 @@ def _skey(s: dict) -> str:
 
 def _brk(br: dict) -> dict:
     return {**br, "t": _key(br["t"]), "start": _key(br["start"])}
+
+
+def _ladder(br: dict, fut: float) -> dict:
+    """A new trade's trailing fields (rule 5): R from the future at the entry to the stop, ladder step 0, the One Red it came from."""
+    if "r_pts" not in br:
+        return {}
+    return {"r_pts": round(abs(fut - br["stop"]), 2), "level": 0, "one": br.get("one")}
+
+
+def _exit_text(br: dict) -> str:
+    return f"trailing from {rr_text(1)} at {br['target']:,.2f}" if "r_pts" in br else f"target {br['target']:,.2f}"
 
 
 class Book:
@@ -737,6 +843,7 @@ class Runner:
         self._m3: list[dict] = []
         self._m3_key = None
         self._arms: dict[str, dict] = {}
+        self._ones: dict[str, dict] = {}       # rule 4b: the One Reds / One Greens armed for the candle now forming (checked on every tick)
         self._b3: dt.datetime | None = None
         self._wait_note = None
         # housekeeping
@@ -1004,31 +1111,34 @@ class Runner:
 
     # ---- one wake
     def step(self, st: dict, now: dt.datetime) -> bool:
-        """Exits on every wake; when a 3-minute candle has closed: the breaks (entries) first, then the new 15-minute setups, then the
-        channels for the next candle. Returns True when the book changed."""
+        """Exits on every wake; when a 3-minute candle has closed: the breaks first, then the new 15-minute setups, the channels for the
+        next candle and the One Reds armed for it; then, on every wake, the armed One Reds' entry check (rule 4b). Returns True when the
+        book changed."""
         t0 = time.perf_counter()
         today = now.date()
         sig = self.sig(st)
         changed = False
         if sig.get("day") != today.isoformat():
             sig.update({"day": today.isoformat(), "setups": [], "last15": None, "last3": None, "log": (sig.get("log") or [])[:50]})
-            self._arms, self._m3, self._m3_key, self._b3 = {}, [], None, None
+            self._arms, self._m3, self._m3_key, self._b3, self._ones = {}, [], None, None, {}
             changed = True
         users = [(uid, user_state(st, uid)) for uid in list(st.get("users", {}))]
         changed |= self._exits(users, now, today)
         eff = self._eff_now(today)
         b3 = boundary(eff, 3) if eff is not None else None
-        if b3 is None or b3 == self._b3 or b3 <= dt.datetime.combine(today, SESSION_OPEN):
-            return changed
-        why = self._data_ok(today, b3)
-        if why:
-            if self._wait_note != why:
-                self._wait_note = why
-                note(sig, f"waiting: {why}; no candle is judged until then", now)
-                changed = True
-            return changed
-        self._wait_note = None
-        return self._on_boundary(sig, users, now, today, b3, t0) or changed
+        if b3 is not None and b3 != self._b3 and b3 > dt.datetime.combine(today, SESSION_OPEN):
+            why = self._data_ok(today, b3)
+            if why:
+                if self._wait_note != why:
+                    self._wait_note = why
+                    note(sig, f"waiting: {why}; no candle is judged until then", now)
+                    changed = True
+                return changed
+            self._wait_note = None
+            changed |= self._on_boundary(sig, users, now, today, b3, t0)
+        if self._ones and self._wait_note is None:
+            changed |= self._fire(sig, users, now, today, eff, t0)
+        return changed
 
     def _on_boundary(self, sig: dict, users: list, now: dt.datetime, today: dt.date, b3: dt.datetime, t0: float) -> bool:
         prev, self._b3 = self._b3, b3
@@ -1051,6 +1161,7 @@ class Runner:
         self.stats["last_us"], self.stats["max_us"] = us, max(self.stats["max_us"], us)
         changed |= self._new_setups(sig, now, today, b3, a)
         self._arm(sig, m3, a)
+        changed |= self._ones_step(sig, m3, now)
         k3 = _key(m3[-1]["t"])
         if sig.get("last3") != k3:
             sig["last3"] = k3
@@ -1068,6 +1179,13 @@ class Runner:
                     continue
                 if fut is None:
                     fut = self.live_ltp(self._fut_tok, today)
+                if fut is not None and p.get("r_pts") and not p.get("exit_due"):
+                    hit = trail(p, fut)                    # rule 5: the stop up the ladder before it is read
+                    if hit:
+                        lv = hit[-1]
+                        note(u if b is None else b, f"future {fut:,.2f} reached {rr_text(lv)}" + (f" ({rr_text(hit[0])} to {rr_text(lv)} at once)" if len(hit) > 1 else "")
+                             + f": stop locked at {p['stop']:,.2f}, next {rr_text(lv + 1)} at {p['target']:,.2f}", now)
+                        changed = True
                 why = p.get("exit_due") or (exit_reason(p, fut, now) if fut is not None else None)
                 if not why and now.time() >= EXIT_AT:
                     why = "15:15"
@@ -1119,8 +1237,11 @@ class Runner:
             else:                                                    # first look (after a restart / new minutes): the day so far
                 br = first_break(m3, _parse(s), a)
                 if br is not None and br["t"] != newest["t"]:
-                    s["break"], s["state"] = _brk(br), "missed (it broke while today's data was incomplete)"
-                    note(sig, f"{s['kind']} {s['t'][11:]}: broke at {_key(br['t'])[11:]} while today's data was incomplete: not traded", now)
+                    # the break itself is no entry (rule 4b): its One Red is still to come, or _ones_step finds it was crossed unseen
+                    w = WAIT_ONE[br["side"]]
+                    s["break"], s["state"], s["sell_state"], s["drops"] = _brk(br), w, w, 0
+                    note(sig, f"{s['kind']} {s['t'][11:]}: broke {'UP' if br['side'] == 'CALL' else 'DOWN'} at {_key(br['t'])[11:]} while today's "
+                              f"data was incomplete; {w}", now)
                     changed = True
                     continue
                 if br is None and newest["t"].time() > LAST_BREAK:
@@ -1130,34 +1251,123 @@ class Runner:
             if br is None:
                 continue
             changed = True
-            s["break"] = _brk(br)
             side = br["side"]
-            what = (f"{s['kind']} {s['t'][11:]}: the {_key(br['t'])[11:]} 3-minute close {br['entry']:,.2f} is "
-                    f"{'above' if side == 'CALL' else 'below'} the channel -> {side}")
-            late = (now - (br["t"] + _M3)).total_seconds()
-            if late > FRESH_SECONDS:
-                s["state"] = s["sell_state"] = f"missed: seen {late:.0f} s after the candle closed"
-                note(sig, f"{what}; not traded: seen {late:.0f} s late", now)
+            w = WAIT_ONE[side]
+            s["break"], s["state"], s["sell_state"], s["drops"] = _brk(br), w, w, 0
+            note(sig, f"{s['kind']} {s['t'][11:]}: the {_key(br['t'])[11:]} 3-minute close {br['entry']:,.2f} is "
+                      f"{'above' if side == 'CALL' else 'below'} the channel: a break {'UP' if side == 'CALL' else 'DOWN'} ({side} side); {w} "
+                      f"on 3 minutes, entered when the candle after it crosses its {'high' if side == 'CALL' else 'low'}", now)
+        return changed
+
+    def _ones_step(self, sig: dict, m3: list[dict], now: dt.datetime) -> bool:
+        """At each 3-minute close, every broken setup (rule 4b), from the candles since its break: the One Red (One Green) armed for the
+        candle now forming (its entry check runs on every tick: _fire), the ones dropped (logged once), an entry crossed while the app did
+        not see it live ("missed", never traded late), or the end at LAST_ENTRY."""
+        changed = False
+        ones: dict[str, dict] = {}
+        newest = m3[-1]["t"]
+        for s in sig.get("setups", []):
+            b = s.get("break")
+            if not b or s.get("state") != WAIT_ONE.get(b["side"]):
                 continue
+            call = b["side"] == "CALL"
+            name = "One Red" if call else "One Green"
+            brk = {"t": dt.datetime.strptime(b["t"], "%Y-%m-%d %H:%M"), "side": b["side"], "upper": b["upper"], "lower": b["lower"], "slope": b["slope"]}
+            r = one_red_scan(m3, brk)
+            for one, why in r["dropped"][s.get("drops", 0):]:
+                note(sig, f"{s['kind']} {s['t'][11:]}: {name} {_key(one['t'])[11:]} (high {one['high']:,.2f}, low {one['low']:,.2f}) dropped: {why}", now)
+                changed = True
+            s["drops"] = len(r["dropped"])
+            if r["fired"] is not None:
+                one, c = r["fired"]
+                s["state"] = s["sell_state"] = (f"missed: the {name} {_key(one['t'])[11:]} was crossed in the {_key(c['t'])[11:]} candle while the "
+                                                f"app did not see it live")
+                s["one"] = None
+                note(sig, f"{s['kind']} {s['t'][11:]}: {s['state']}; not traded", now)
+                changed = True
+                continue
+            one = r["one"]
+            if one is None:
+                if s.get("one") is not None:
+                    s["one"] = None
+                    changed = True
+                if (newest + 3 * _M3).time() > LAST_ENTRY:          # no later candle can be a One Red whose next candle ends in time
+                    s["state"] = s["sell_state"] = f"no {name} entry by {LAST_ENTRY:%H:%M}"
+                    changed = True
+                continue
+            k = _key(one["t"])
+            if (s.get("one") or {}).get("t") != k:
+                s["one"] = {"t": k, "high": one["high"], "low": one["low"]}
+                note(sig, f"{s['kind']} {s['t'][11:]}: {name} {k[11:]} (high {one['high']:,.2f}, low {one['low']:,.2f}): " + (
+                    f"BUY when the next candle crosses {one['high']:,.2f}; stop {one['low']:,.2f}" if call else
+                    f"BUY the PUT when the next candle crosses {one['low']:,.2f}; stop {one['high']:,.2f}"), now)
+                changed = True
+            t0 = one["t"] + _M3
+            ones[_skey(s)] = {"s": s, "t0": t0, "end": t0 + _M3, "high": one["high"], "low": one["low"], "call": call, "name": name,
+                              "one": k, "brk": b["t"]}
+        self._ones = ones
+        return changed
+
+    def _fire(self, sig: dict, users: list, now: dt.datetime, today: dt.date, eff: dt.datetime | None, t0: float) -> bool:
+        """Rule 4b on every tick: the candle after an armed One Red (One Green) so far, from its minutes: dropped the moment it breaks the no
+        follow-through rule; else the entry on the very tick that crosses the One Red's high (the One Green's low), at the live prices."""
+        if eff is None or not self._hist_ok(today):
+            return False
+        changed = False
+        for k, arm in list(self._ones.items()):
+            if eff < arm["t0"]:
+                continue
+            s = arm["s"]
+            side = "CALL" if arm["call"] else "PUT"
+            if eff >= arm["end"] or s.get("state") != WAIT_ONE[side]:
+                del self._ones[k]                                    # its candle is over: the close decides it (_ones_step)
+                continue
+            c = self._candle(arm["t0"])
+            if c is None:
+                continue
+            why = nft_drop(arm, c, arm["call"])
+            if why:
+                del self._ones[k]
+                s["one"], s["drops"] = None, s.get("drops", 0) + 1
+                note(sig, f"{s['kind']} {s['t'][11:]}: {arm['name']} {arm['one'][11:]} (high {arm['high']:,.2f}, low {arm['low']:,.2f}) dropped: {why}", now)
+                changed = True
+                continue
+            if not crossed(arm, c, arm["call"]):
+                continue
+            fut = self.live_ltp(self._fut_tok, today, ENTRY_TICK_AGE)
+            if fut is None:
+                continue
+            del self._ones[k]
+            stop = arm["low"] if arm["call"] else arm["high"]
+            r = abs(fut - stop)
+            br = {"t": arm["t0"], "side": side, "entry": round(fut, 2), "stop": round(stop, 2), "r_pts": round(r, 2), "one": arm["one"],
+                  "target": round(fut + FIRST_LEVEL * r if arm["call"] else fut - FIRST_LEVEL * r, 2)}
+            what = (f"{s['kind']} {s['t'][11:]}: after the {arm['brk'][11:]} break, the {arm['name']} {arm['one'][11:]} "
+                    f"{'high' if arm['call'] else 'low'} {arm['high'] if arm['call'] else arm['low']:,.2f} was crossed at {fut:,.2f} -> {side}")
+            s["one"] = None
+            s["entry"] = {"t": now.strftime("%H:%M:%S"), "one": arm["one"], "fut": br["entry"], "stop": br["stop"]}
+            late = max(0.0, (now - eff).total_seconds())
             self._buy_entry(sig, s, br, what, users, now, today, late, t0)     # Option Buying first: its decision time is as before
             self._sell_entry(sig, s, br, what, users, now, today, t0)          # then Option Selling (rule 7), its own book
+            changed = True
         return changed
 
     def _buy_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, late: float, t0: float) -> None:
         """Option Buying: the ATM CALL / PUT for everybody switched on (rules 4-6)."""
         side = br["side"]
+        ev = "One Red" if side == "CALL" else "One Green"
         if any(u.get("position") and u["position"].get("src", ANGEL) == self.source for _, u in users):
             s["state"] = "not taken: a trade is open"
             note(sig, f"{what}; not taken (a trade is open)", now)
             return
         want = [u for uid, u in users if u.get("enabled") and not u.get("position") and self._serves(uid)]
         if not want:
-            s["state"] = f"{side} break (nobody switched on)"
+            s["state"] = f"{side} {ev} (nobody switched on)"
             note(sig, f"{what}; nobody on {self.src.label} has Option Buying switched on", now)
             return
         opt = self.option_now(side, today)
         if opt is None:
-            s["state"] = f"{side} break: no live option price, not taken"
+            s["state"] = f"{side} {ev}: no live option price, not taken"
             note(sig, f"{what}; not taken: no live price of the ATM {side} on {self.src.label}", now)
             return
         for u in want:
@@ -1166,13 +1376,14 @@ class Runner:
         ms = round(max(late, 0.0) * 1000)
         s["state"], s["lag_ms"], s["decide_us"] = f"{side} entry", ms, us
         self.stats["entries"] += 1
-        note(sig, f"{what}: BUY {opt['symbol']} @ {opt['ltp']:,.2f}; decided {us} µs after the tick that closed the candle "
-                  f"({ms} ms after its close); stop {br['stop']:,.2f}, target {br['target']:,.2f} (future)", now)
+        note(sig, f"{what}: BUY {opt['symbol']} @ {opt['ltp']:,.2f}; decided {us} µs after the tick ({ms} ms after its exchange time); "
+                  f"stop {br['stop']:,.2f}, trailing from {rr_text(1)} at {br['target']:,.2f} (future)", now)
 
     def _sell_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, t0: float) -> None:
         """Option Selling (rule 7): the same break into everybody's selling book (switched on, flat, served here). Both legs need a live
         price: an option is never sold without its hedge (owner: "hedge proper buy hone chahiye")."""
         side = br["side"]
+        ev = "One Red" if side == "CALL" else "One Green"
         books = [(uid, sell_book(u), u) for uid, u in users]
         if any(b["position"] and b["position"].get("src", ANGEL) == self.source for _, b, _ in books):
             s["sell_state"] = "not taken: a trade is open"
@@ -1181,24 +1392,24 @@ class Runner:
             return
         want = [(b, u) for uid, b, u in books if b["enabled"] and not b["position"] and self._serves(uid)]
         if not want:
-            s["sell_state"] = f"{side} break (nobody switched on)"
+            s["sell_state"] = f"{side} {ev} (nobody switched on)"
             return
         sp = self.spread_now(side, today)
         if sp is None:
-            s["sell_state"] = f"{side} break: no live price of the option to sell or of its hedge, not taken"
+            s["sell_state"] = f"{side} {ev}: no live price of the option to sell or of its hedge, not taken"
             note(sig, f"{what}; option selling not taken: no live price of the {'PUT' if side == 'CALL' else 'CALL'} to sell or of its hedge "
                       f"on {self.src.label} (never sold without the hedge)", now)
             return
         opened = sum(self._open_sell(b, u, now, s, br, sp) for b, u in want)
         if not opened:
-            s["sell_state"] = f"{side} break: entry skipped (the size, see the log)"
+            s["sell_state"] = f"{side} {ev}: entry skipped (the size, see the log)"
             return
         us = round((time.perf_counter() - t0) * 1e6)
         s["sell_state"], s["sell_decide_us"] = f"{side} entry", us
         self.stats["sell_entries"] += 1
         self.stats["sell_last_us"] = us
         note(sig, f"{what}: option selling: BUY {sp['hedge']['symbol']} @ {sp['hedge']['entry']:,.2f} (hedge, first), then SELL "
-                  f"{sp['sell']['symbol']} @ {sp['sell']['entry']:,.2f}; decided {us} µs after the tick that closed the candle", now)
+                  f"{sp['sell']['symbol']} @ {sp['sell']['entry']:,.2f}; decided {us} µs after the tick", now)
 
     def _new_setups(self, sig: dict, now: dt.datetime, today: dt.date, b3: dt.datetime, a: float) -> bool:
         """Setups on the newest closed 15-minute candle (also any the app has not seen yet today, e.g. after a restart)."""
@@ -1216,8 +1427,9 @@ class Runner:
             s = {**x, "t": k, "run_t": _key(x["run_t"]), "state": "watching"}
             if x["t"] + _M15 < b3:                           # seen late (after a restart): it may have broken already
                 br = first_break(self._m3, x, a)
-                if br is not None:
-                    s["break"], s["state"] = _brk(br), "missed (it broke before the app saw the setup)"
+                if br is not None:                           # the break is no entry (rule 4b): _ones_step looks for its One Red
+                    w = WAIT_ONE[br["side"]]
+                    s["break"], s["state"], s["sell_state"], s["drops"] = _brk(br), w, w, 0
             sig.setdefault("setups", []).append(s)
             note(sig, f"setup {x['kind']} on the {k[11:]} 15-minute candle (high {x['high']:,.2f}, low {x['low']:,.2f}): "
                       + ("watching the 3-minute channel" if s["state"] == "watching" else s["state"]), now)
@@ -1269,16 +1481,16 @@ class Runner:
                          "side": br["side"], "fut_entry": round(fut, 2), "stop": br["stop"], "target": br["target"],
                          "symbol": opt["symbol"], "token": opt["token"], "strike": opt["strike"], "expiry": opt["expiry"], "entry": opt["ltp"],
                          "lots": z["lots"], "lot_size": opt["lot"], "qty": z["qty"], "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"],
-                         "src": self.source}
+                         "src": self.source, **_ladder(br, fut)}
         note(u, f"BUY {opt['symbol']} {z['lots']} lots ({z['qty']}) @ {opt['ltp']:,.2f} ({br['side']}, {s['kind']} {s['t'][11:]}, "
-                f"{self.src.label}); future {fut:,.2f}, stop {br['stop']:,.2f}, target {br['target']:,.2f}, Rs {z['risk_rs']:,.0f} at risk", now)
+                f"{self.src.label}); future {fut:,.2f}, stop {br['stop']:,.2f}, " + _exit_text(br) + f", Rs {z['risk_rs']:,.0f} at risk", now)
         self.src.pin({opt["token"]})
 
     def _close(self, u: dict, now: dt.datetime, fill: float, why: str, fut: float | None) -> None:
         p = u["position"]
         pts = round(fill - p["entry"], 2)
-        tr = {**{k: p.get(k) for k in ("id", "entered", "kind", "setup", "side", "symbol", "strike", "expiry", "entry", "fut_entry", "stop", "target",
-                                       "lots", "qty", "risk_rs", "premium_rs", "src")},
+        tr = {**{k: p.get(k) for k in ("id", "entered", "kind", "setup", "one", "side", "symbol", "strike", "expiry", "entry", "fut_entry", "stop",
+                                       "target", "level", "lots", "qty", "risk_rs", "premium_rs", "src")},
               "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "exit": round(fill, 2), "fut_exit": fut, "why": why, "pts": pts, "pnl": round(pts * p["qty"], 2)}
         u["trades"].insert(0, tr)
         del u["trades"][500:]
@@ -1340,11 +1552,11 @@ class Runner:
                          "side": br["side"], "type": sp["type"], "fut_entry": round(fut, 2), "stop": br["stop"], "target": br["target"],
                          "hedge": dict(sp["hedge"]), "sell": dict(sp["sell"]), "expiry": sp["expiry"].isoformat(), "credit": z["credit"],
                          "lots": z["lots"], "lot_size": sp["lot"], "qty": z["qty"], "risk_rs": z["risk_rs"], "margin_rs": z["margin_rs"],
-                         "max_loss_rs": z["max_loss_rs"], "iv": z["iv"], "src": self.source}
+                         "max_loss_rs": z["max_loss_rs"], "iv": z["iv"], "src": self.source, **_ladder(br, fut)}
         h, x = sp["hedge"], sp["sell"]
         note(b, f"1) BUY {h['symbol']} @ {h['entry']:,.2f} (hedge)  2) SELL {x['symbol']} @ {x['entry']:,.2f}: {z['lots']} lots ({z['qty']}), "
-                f"credit {z['credit']:,.2f} a unit ({br['side']} break, {s['kind']} {s['t'][11:]}, {self.src.label}); future {fut:,.2f}, stop "
-                f"{br['stop']:,.2f}, target {br['target']:,.2f}; Rs {z['risk_rs']:,.0f} at risk at the stop, margin about Rs {z['margin_rs']:,.0f}", now)
+                f"credit {z['credit']:,.2f} a unit ({br['side']}, {s['kind']} {s['t'][11:]}, {self.src.label}); future {fut:,.2f}, stop "
+                f"{br['stop']:,.2f}, " + _exit_text(br) + f"; Rs {z['risk_rs']:,.0f} at risk at the stop, margin about Rs {z['margin_rs']:,.0f}", now)
         self.src.pin({h["token"], x["token"]})
         return 1
 
@@ -1355,8 +1567,8 @@ class Runner:
         se, he = p["sell"]["entry"], p["hedge"]["entry"]
         pts = round((se - fs) + (fh - he), 2)
         c1, c2 = est_costs(fs, se, q), est_costs(he, fh, q)        # (bought, sold): the sold leg is bought at the exit, the hedge sold at it
-        tr = {**{k: p.get(k) for k in ("id", "entered", "kind", "setup", "side", "type", "expiry", "fut_entry", "stop", "target", "lots", "qty",
-                                       "risk_rs", "margin_rs", "src")},
+        tr = {**{k: p.get(k) for k in ("id", "entered", "kind", "setup", "one", "side", "type", "expiry", "fut_entry", "stop", "target", "level",
+                                       "lots", "qty", "risk_rs", "margin_rs", "src")},
               "symbol": p["sell"]["symbol"], "hedge_symbol": p["hedge"]["symbol"], "sell_entry": se, "sell_exit": round(fs, 2),
               "hedge_entry": he, "hedge_exit": round(fh, 2), "entry": round(se - he, 2), "exit": round(fs - fh, 2),
               "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "fut_exit": fut, "why": why, "pts": pts, "pnl": round(pts * q, 2),
@@ -1776,7 +1988,8 @@ def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_h
             "live_channels": runner.live_channels() if runner is not None and live else [],
             "position": pos, "booked": booked, "net": net, "wins": wins, "count": count,
             "rules": {"run_greens": RUN_GREENS, "run_points": RUN_POINTS, "rr": RR, "last_break": LAST_BREAK.strftime("%H:%M"),
-                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA, "sell_otm": SELL_OTM, "hedge_gap": HEDGE_GAP},
+                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA, "sell_otm": SELL_OTM, "hedge_gap": HEDGE_GAP,
+                      "first_level": FIRST_LEVEL, "nft_points": NFT_POINTS, "last_entry": LAST_ENTRY.strftime("%H:%M")},
             "keys": {"hist": hkey, "trades": tkey}}
     opt_text = "{}"
     if options and runner is not None:

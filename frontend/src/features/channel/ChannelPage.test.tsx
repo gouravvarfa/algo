@@ -86,4 +86,23 @@ describe('Channel Break tabs (owner, 23 Dec 2026: "option buying" / "option sell
     // the open trade came from the 1R setup at 10:00: its channel (broken at 10:42) is the purple one, the later 1G break is grey
     expect(await screen.findByText(/the trade's channel 1R 10:42 \(purple\), other breaks grey/)).toBeInTheDocument()
   })
+
+  it('after a break shows the One Red armed (entry above its high, stop its low), the entry it gave, and the trailing stop (owner, 23 Dec 2026: "entry 3 minute chart par hogi one red par")', async () => {
+    const brk = { t: '2026-12-23 10:00', side: 'CALL', entry: 195, stop: 180, target: 225, upper: 194, lower: 180, start: '2026-12-23 09:30', slope: 0 }
+    const setups = [
+      { t: '2026-12-23 09:45', kind: '1R', run_t: '2026-12-23 09:15', high: 1, low: 0, mirror: false, state: 'waiting for a One Red', sell_state: 'waiting for a One Red',
+        break: brk, one: { t: '2026-12-23 10:06', high: 197, low: 191 } },
+      { t: '2026-12-23 11:45', kind: '1G', run_t: '2026-12-23 11:15', high: 1, low: 0, mirror: true, state: 'CALL entry', sell_state: 'CALL entry',
+        break: { ...brk, t: '2026-12-23 12:00', start: '2026-12-23 11:30' }, entry: { t: '12:09:15', one: '2026-12-23 12:06', fut: 198, stop: 191 } }]
+    const position = { entered: '2026-12-23 12:09:15', kind: '1G', setup: '2026-12-23 11:45', side: 'CALL', fut_entry: 198, stop: 208.5, target: 212, lots: 2, qty: 130,
+      risk_rs: 100_000, fut: 209, open_pnl: 1_000, r_pts: 7, level: 1, symbol: 'NIFTY 25700 CE', token: 'C0', entry: 120, premium_rs: 15_600, ltp: 125 }
+    vi.mocked(globalThis.fetch).mockImplementation(() => ok({ ...BUY, rules: { ...rules, first_level: 1.5, nft_points: 1, last_entry: '14:30' }, setups, position }))
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ChannelPage /></QueryClientProvider>)
+    expect(await screen.findByText(/1R 09:45: One Red 10:06 armed: BUY CALL on the tick the next candle crosses 197, stop 191/)).toBeInTheDocument()
+    expect(screen.getByText('One Red 10:06: in above 197 · stop 191')).toBeInTheDocument()                  // the setups table
+    expect(screen.getByText('One Red 12:06 → in 12:09:15 @ 198 · stop 191')).toBeInTheDocument()
+    expect(screen.getByText('Stop (future), locked at 1:1.5')).toBeInTheDocument()                          // the stop has trailed once
+    expect(screen.getByText('Next level (the stop moves there) 1:2 (future)')).toBeInTheDocument()
+    expect(screen.getByText(/at 1:1\.5 the stop moves to 1:1\.5, then 1:2, 1:3/)).toBeInTheDocument()        // the rules card
+  })
 })

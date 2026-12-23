@@ -6,6 +6,16 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-23-one-red-entry',
+    title: "What's new",
+    items: [
+      'Channel Break: a channel break is no entry by itself now. After a break UP the app waits for a One Red on 3 minutes (a red candle after green ones, its high above the channel) and buys on the tick the next candle crosses its high; a break DOWN the mirror with a One Green.',
+      'No follow-through: if the next candle opens under the One Red\'s low or goes more than 1 pt under it, that One Red is dropped and the app waits for the next one. Entries until 14:30.',
+      'Stop at the One Red\'s low (One Green\'s high). At 1:1.5 the stop moves to 1:1.5, then to 1:2, 1:3 and on; out at 15:15.',
+      'The 3-minute chart: the channel the trade came from, every other break in grey, the One Red marked with its entry and stop lines, and the ENTRY arrow. Both tabs take the same entries. Paper only.',
+    ],
+  },
+  {
     id: '2026-12-23-hedge-charts',
     title: "What's new",
     items: [
