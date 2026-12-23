@@ -15,6 +15,7 @@ export const NOTES: { id: string; title: string; items: string[] }[] = [
       'Each tab has its own switch, its own trades and its own P&L.',
       'The rules of each tab are shown big at the top. Paper only.',
       'All charts: a two-finger pinch (or a trackpad pinch) zooms only the chart, never the whole page.',
+      'The app updates itself after every update: an open page shows "Updating…" and reloads within about 15 seconds.',
     ],
   },
   {

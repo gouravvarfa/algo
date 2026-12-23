@@ -1,40 +1,65 @@
-/** The page reloads itself when a newer version of the app is live (owner, 23 Dec 2026: an iPad tab kept yesterday's page after this
- * morning's update and drew the 15-minute chart without its 10 days, the new server sending them in a field the old page did not read;
- * "jo jo naya kiya uska pop dena": the What's new note needs the new page). The page's own bundle (Vite puts a content hash in its name)
- * is compared with the one the server's page names now: on the way back to the tab and every 2 minutes while it is open. A newer one
- * reloads the page: never while a box is being typed in, and at most once in 10 minutes (a stale copy somewhere can never make a loop). */
+/** The page updates itself after every deploy (owner, 23 Dec 2026, the same way the scanner does it; before, an iPad tab kept yesterday's
+ * page after the morning's update and drew the 15-minute chart without its 10 days, and "jo jo naya kiya uska pop dena": the What's new
+ * note needs the new page). Every build has its own id (vite.config.ts): compiled into the page and written to /app/version.json, which
+ * the server never lets a browser cache (nor the page itself). The open page asks for that file every 15 seconds, on the way back to the
+ * tab and when the window gets the focus; when the build there is another one it stops asking, shows "Updating…" and reloads 1.2 s later.
+ * Never while a box is being typed in (it asks again next round), and never twice for the same build (a stale copy somewhere can never
+ * make a loop); a failed ask is simply asked again next round. Nothing on the dev server (it has no build). */
 
-/** The module script a page names (its bundle), e.g. /app/assets/index-AbC123.js; '' when it names none. */
-export function bundleOf(html: string): string {
-  const m = html.match(/<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/) ?? html.match(/<script\b[^>]*\bsrc="([^"]+)"[^>]*\btype="module"/)
-  return m ? m[1] : ''
+export const BUILD: string = typeof __BUILD_ID__ === 'string' ? __BUILD_ID__ : ''
+export const POLL_MS = 15_000
+export const NOTICE_MS = 1_200
+const GUARD = 'version.reloaded'                           // the build this tab last reloaded for
+
+/** The build a /app/version.json answer names; '' when it names none. */
+export function buildOf(body: unknown): string {
+  const b = (body as { build?: unknown } | null)?.build
+  return typeof b === 'string' ? b : ''
 }
 
-const GUARD = 'version.reloaded'
 const typing = () => {
   const a = document.activeElement as HTMLElement | null
   return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable)
 }
 
-export function watchVersion(intervalMs = 120_000, reload: () => void = () => location.reload()): () => void {
-  const me = document.querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/"]')?.getAttribute('src') ?? ''
-  if (!me) return () => {}                                 // the dev server: no built bundle to compare
-  let busy = false
+function showUpdating() {
+  if (document.querySelector('.app-updating')) return
+  const d = document.createElement('div')
+  d.className = 'app-updating'
+  d.setAttribute('role', 'status')
+  d.textContent = 'Updating…'
+  document.body.appendChild(d)
+}
+
+export function watchVersion(intervalMs = POLL_MS, reload: () => void = () => location.reload(), me: string = BUILD): () => void {
+  // the dev server serves the source, not a build: nothing to compare
+  if (!me || !document.querySelector('script[type="module"][src*="/assets/"]')) return () => {}
+  let busy = false, done = false
   const check = async () => {
-    if (busy || document.hidden) return
+    if (busy || done || document.hidden) return
     busy = true
     try {
-      const res = await fetch('/app/', { cache: 'no-store', credentials: 'same-origin' })
+      const res = await fetch(`/app/version.json?t=${Date.now()}`, { cache: 'no-store', credentials: 'same-origin' })
       if (!res.ok) return
-      const live = bundleOf(await res.text())
+      const live = buildOf(await res.json())
       if (!live || live === me || typing()) return
-      if (Date.now() - Number(sessionStorage.getItem(GUARD) || 0) < 600_000) return
-      sessionStorage.setItem(GUARD, String(Date.now()))
-      reload()
-    } catch { /* offline or restarting: the next round asks again */ } finally { busy = false }
+      if (sessionStorage.getItem(GUARD) === live) return   // reloaded once for this build and still got the old page: no loop
+      sessionStorage.setItem(GUARD, live)
+      done = true
+      stop()
+      showUpdating()
+      window.setTimeout(reload, NOTICE_MS)
+    } catch { /* offline, restarting, or not JSON: the next round asks again */ } finally { busy = false }
   }
   const onVisible = () => { if (!document.hidden) void check() }
-  document.addEventListener('visibilitychange', onVisible)
+  const onFocus = () => { void check() }
   const id = window.setInterval(() => void check(), intervalMs)
-  return () => { document.removeEventListener('visibilitychange', onVisible); window.clearInterval(id) }
+  const stop = () => {
+    window.clearInterval(id)
+    document.removeEventListener('visibilitychange', onVisible)
+    window.removeEventListener('focus', onFocus)
+  }
+  document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('focus', onFocus)
+  return stop
 }

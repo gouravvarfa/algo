@@ -160,6 +160,14 @@ _ROOT_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 @app.get("/app")
 @app.get("/app/{path:path}")
 async def react_app(path: str = ""):
+    # the build's id: an open page asks for it every 15 s and reloads itself when a newer build is live (frontend/src/lib/version.ts; owner,
+    # 23 Dec 2026: the app updates itself after every deploy, as the scanner does). Never cached, like the page itself; a build without it
+    # (or none) answers 404, never the page, so an old page just asks again.
+    if path == "version.json":
+        f = FRONTEND_DIST / "version.json"
+        if f.is_file():
+            return FileResponse(f, media_type="application/json", headers={"Cache-Control": "no-store"})
+        return JSONResponse({"build": None}, status_code=404, headers={"Cache-Control": "no-store"})
     # a real file in the build's top folder (the browser-tab icon) is sent as itself: before, /app/favicon.svg answered with the page, so the tab
     # never showed the icon (18 Nov 2026). Only a plain file name with one of these types; every other path is a page of the React app.
     if _ROOT_FILE_NAME.fullmatch(path or "") and (FRONTEND_DIST / path).suffix.lower() in _ROOT_FILE_TYPES and (FRONTEND_DIST / path).is_file():

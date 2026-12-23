@@ -16,6 +16,21 @@ def test_the_shell_is_public_but_the_data_is_not(db, client, tmp_path, monkeypat
     assert client.get("/top-bottom", follow_redirects=False).status_code == 303   # the old pages are still protected
 
 
+def test_the_build_id_is_public_and_never_cached(db, client, tmp_path, monkeypatch):
+    # an open page asks for it every 15 s to update itself after a deploy (frontend/src/lib/version.ts)
+    (tmp_path / "index.html").write_text("<!doctype html><div id=root></div>", encoding="utf-8")
+    monkeypatch.setattr(main, "FRONTEND_DIST", tmp_path)
+    make_user(db, "anil")                                                          # platform mode: the build id needs no login
+    r = client.get("/app/version.json")
+    assert r.status_code == 404 and r.json() == {"build": None}                   # a build without it: never the page
+    assert r.headers["cache-control"] == "no-store"
+    (tmp_path / "version.json").write_text('{"build": "2026-12-23T06:10:00.000Z"}', encoding="utf-8")
+    r = client.get("/app/version.json?t=1766470200000")
+    assert r.status_code == 200 and r.json() == {"build": "2026-12-23T06:10:00.000Z"}
+    assert r.headers["cache-control"] == "no-store" and r.headers["content-type"].startswith("application/json")
+    assert client.get("/app/").headers["cache-control"] == "no-store"            # the page that names the bundle is never cached either
+
+
 def test_a_missing_build_says_how_to_build_it(client, tmp_path, monkeypatch):
     monkeypatch.setattr(main, "FRONTEND_DIST", tmp_path / "nothing")
     r = client.get("/app")

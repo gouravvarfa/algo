@@ -168,6 +168,9 @@ label.field input, label.field select { text-transform: none; letter-spacing: 0;
 @keyframes wn-time { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @media (prefers-reduced-motion: reduce) { .wn-back, .whatsnew { animation: none; } }
 .toast { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%); background: var(--text-primary); color: var(--bg-surface); padding: 8px 14px; border-radius: var(--r-md); z-index: 80; box-shadow: var(--shadow-md); }
+/* "Updating…" while the page reloads itself to a newer build (lib/version.ts) */
+.app-updating { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 100; padding: 10px 18px; border-radius: 999px;
+  background: var(--accent, #1456f0); color: #fff; font-weight: 600; font-size: 14px; box-shadow: var(--shadow-md, 0 6px 24px rgba(0,0,0,.25)); }
 
 /* ---- small shared bits used by several pages ---- */
 .stack { display: grid; gap: 14px; }

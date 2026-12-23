@@ -1,40 +1,98 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { bundleOf, watchVersion } from './version'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { NOTICE_MS, buildOf, watchVersion } from './version'
 
-const page = (src: string) => `<!doctype html><html><head><script type="module" crossorigin src="${src}"></script><link rel="stylesheet" href="/app/assets/index-x.css"></head><body><div id="root"></div></body></html>`
+/** /app/version.json as the server answers it, with the calls the page made. */
+function server(first: string) {
+  const s = { live: first, fail: false, urls: [] as string[], opts: [] as (RequestInit | undefined)[] }
+  vi.stubGlobal('fetch', vi.fn(async (url: string, opts?: RequestInit) => {
+    s.urls.push(url); s.opts.push(opts)
+    if (s.fail) throw new TypeError('offline')
+    return new Response(JSON.stringify({ build: s.live }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }))
+  return s
+}
+const built = () => { const s = document.createElement('script'); s.type = 'module'; s.setAttribute('src', '/app/assets/index-OLD.js'); document.head.appendChild(s) }
 
 describe('version', () => {
-  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); document.head.innerHTML = ''; sessionStorage.clear() })
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); document.head.innerHTML = ''; document.body.innerHTML = ''; sessionStorage.clear() })
 
-  it('reads the bundle a page names', () => {
-    expect(bundleOf(page('/app/assets/index-AbC123.js'))).toBe('/app/assets/index-AbC123.js')
-    expect(bundleOf('<script src="/app/assets/index-Q.js" type="module"></script>')).toBe('/app/assets/index-Q.js')
-    expect(bundleOf('<html></html>')).toBe('')
+  it('reads the build a version.json answer names', () => {
+    expect(buildOf({ build: '2026-12-23T06:10:00.000Z' })).toBe('2026-12-23T06:10:00.000Z')
+    expect(buildOf({ build: null })).toBe('')
+    expect(buildOf(null)).toBe('')
   })
 
-  it('reloads once when the server names a newer bundle, never for the same one, never in a loop', async () => {
-    vi.useFakeTimers()
-    const s = document.createElement('script'); s.type = 'module'; s.setAttribute('src', '/app/assets/index-OLD.js'); document.head.appendChild(s)
-    let live = '/app/assets/index-OLD.js'
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(page(live), { status: 200 })))
+  it('asks the never-cached version.json; a newer build shows "Updating…", reloads once and stops asking', async () => {
+    built()
+    const s = server('B1')
     const reload = vi.fn()
-    const stop = watchVersion(1000, reload)
+    const stop = watchVersion(1000, reload, 'B1')
     await vi.advanceTimersByTimeAsync(3000)
     expect(reload).not.toHaveBeenCalled()
-    live = '/app/assets/index-NEW.js'
+    expect(s.urls[0]).toMatch(/^\/app\/version\.json\?t=\d+$/)
+    expect(s.opts[0]?.cache).toBe('no-store')
+    s.live = 'B2'                                          // a deploy
     await vi.advanceTimersByTimeAsync(1000)
+    expect(document.querySelector('.app-updating')?.textContent).toBe('Updating…')
+    expect(reload).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(NOTICE_MS)
     expect(reload).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(5000)                // still the old page (a stale copy): no second reload within 10 minutes
+    const asked = s.urls.length
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(s.urls.length).toBe(asked)                      // no more asking after the decision
+    stop()
+  })
+
+  it('never reloads twice for the same build (a stale copy cannot make a loop), but a later deploy reloads again', async () => {
+    built()
+    const s = server('B2')
+    sessionStorage.setItem('version.reloaded', 'B2')       // this tab reloaded for B2 and still came back as B1
+    const reload = vi.fn()
+    const stop = watchVersion(1000, reload, 'B1')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(reload).not.toHaveBeenCalled()
+    s.live = 'B3'
+    await vi.advanceTimersByTimeAsync(1000 + NOTICE_MS)
     expect(reload).toHaveBeenCalledTimes(1)
     stop()
   })
 
-  it('does nothing on the dev server (no built bundle)', async () => {
-    vi.useFakeTimers()
+  it('waits while a box is being typed in, and a failed ask is simply asked again', async () => {
+    built()
+    const s = server('B2')
+    const box = document.createElement('input'); document.body.appendChild(box); box.focus()
+    const reload = vi.fn()
+    const stop = watchVersion(1000, reload, 'B1')
+    await vi.advanceTimersByTimeAsync(3000 + NOTICE_MS)
+    expect(reload).not.toHaveBeenCalled()                 // typing: no reload under the person's fingers
+    box.blur()
+    s.fail = true                                          // the server restarting
+    await vi.advanceTimersByTimeAsync(2000 + NOTICE_MS)
+    expect(reload).not.toHaveBeenCalled()
+    s.fail = false
+    await vi.advanceTimersByTimeAsync(1000 + NOTICE_MS)
+    expect(reload).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('asks at once when the window gets the focus back', async () => {
+    built()
+    const s = server('B1')
+    const stop = watchVersion(60_000, vi.fn(), 'B1')
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(s.urls.length).toBe(1)
+    stop()
+  })
+
+  it('does nothing on the dev server (no built bundle) or without a build id', async () => {
     const f = vi.fn(); vi.stubGlobal('fetch', f)
-    const stop = watchVersion(1000, vi.fn())
+    const a = watchVersion(1000, vi.fn(), 'B1')
+    built()
+    const b = watchVersion(1000, vi.fn(), '')
     await vi.advanceTimersByTimeAsync(3000)
     expect(f).not.toHaveBeenCalled()
-    stop()
+    a(); b()
   })
 })
