@@ -81,6 +81,7 @@ EXPOSURE_PCT = 3.0             # margin estimate (the cap on lots): the spread's
 ATM_HOLD = 10.0                # the option charts move to the next strike only when NIFTY is this many points past the halfway mark (display only)
 OPT_REFRESH = 600.0            # an option chart's minutes are asked from the candle API again after this many seconds (when the live ones miss the day)
 OPT_RETRY = 30.0               # ... and after only this many when the last ask failed or gave nothing
+OPT_GAP = 1.0                  # seconds between two option charts' asks: one at a time, never a burst (Angel One pauses every candle ask after a refusal)
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 _M1, _M3, _M15 = dt.timedelta(minutes=1), dt.timedelta(minutes=3), dt.timedelta(minutes=15)
 
@@ -744,6 +745,7 @@ class Runner:
         self._listening = None
         self._wake: asyncio.Event | None = None
         self._opt_cache: dict[str, tuple[float, list]] = {}
+        self._opt_q: list[str] = []                             # option charts waiting for their minutes from the candle API (_ask_opt)
         self._atm_shown: tuple[dt.date, float] | None = None   # the ATM the option charts show (_chart_atm)
         self._tasks: dict[str, asyncio.Task] = {}
         self._fails: dict[str, float] = {}
@@ -1506,17 +1508,44 @@ class Runner:
             return
         self._opt_cache[tok] = (time.monotonic(), rows, {r[0]: r for r in rows}, rows[-1][0])
 
-    def _ensure_opt(self, tok: str, now: dt.datetime, feed, tmap=None, conv=None):
-        """An option's minutes from the candle API, asked in the background when the live ones do not cover the day (after a restart, or
-        a strike subscribed late) and the last ask is OPT_REFRESH old: the cache entry as it stands now."""
+    def _opt_due(self, tok: str, now: dt.datetime, feed, tmap=None, conv=None) -> bool:
+        """An option chart's minutes are asked from the candle API when the live ones miss the session's first minute (after a restart, or a
+        strike subscribed late) and the last ask is OPT_REFRESH old (OPT_RETRY after a failure); never while the decisions wait for their
+        own minutes from the same API: those come first."""
+        if not self._hist_ok(now.date()):
+            return False
         if tmap is None:
             tmap, conv = chart_candles.tick_minutes(feed, tok)
-        open_m = dt.datetime.combine(now.date(), SESSION_OPEN)
         hit = self._opt_cache.get(tok)
-        if tmap.get(conv(open_m)) is None and (hit is None or time.monotonic() - hit[0] > OPT_REFRESH):
-            self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
-            self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
-        return hit
+        return tmap.get(conv(dt.datetime.combine(now.date(), SESSION_OPEN))) is None and (hit is None or time.monotonic() - hit[0] > OPT_REFRESH)
+
+    def _ensure_opt(self, tok: str, now: dt.datetime, feed, tmap=None, conv=None):
+        """The option's cache entry as it stands now; its minutes queued for the candle API when due (_opt_due)."""
+        if self._opt_due(tok, now, feed, tmap, conv):
+            hit = self._opt_cache.get(tok)
+            self._opt_cache[tok] = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))      # asked: not queued again meanwhile
+            if tok not in self._opt_q:
+                self._opt_q.append(tok)
+            days = 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5
+            self._task("opt", lambda: self._ask_opts(days))
+        return self._opt_cache.get(tok)
+
+    async def _ask_opts(self, days: int) -> None:
+        """The queued option charts' minutes, ONE ask at a time, OPT_GAP apart (a burst of asks made Angel One refuse and pause every candle
+        ask of the app, the strategies' too). A refusal ends the round: the rest are asked again in OPT_RETRY seconds."""
+        first = True
+        while self._opt_q:
+            if not first:
+                await asyncio.sleep(OPT_GAP)
+            first = False
+            tok = self._opt_q.pop(0)
+            try:
+                await self._load_opt(tok, days)
+            except Exception:
+                for rest in self._opt_q:
+                    self._opt_again_soon(rest)
+                self._opt_q.clear()
+                raise
 
     def _warm_charts(self, now: dt.datetime) -> None:
         """The option charts' minutes asked AHEAD, every 30 s with _pin, so a page opened after a restart or after the strike moved finds

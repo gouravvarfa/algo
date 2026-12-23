@@ -601,22 +601,31 @@ def test_an_empty_or_failed_option_candle_ask_keeps_the_minutes_and_asks_again_s
     assert [x[0] for x in r._opt_cache["P150"][1]] == [T(9, 15), T(9, 17)] and again_in() > cb.OPT_REFRESH - 5
 
 
-def test_the_option_charts_minutes_are_asked_ahead_for_both_tabs_and_not_again_within_10_minutes(tmp_path, monkeypatch):
+def test_the_option_charts_minutes_are_asked_ahead_one_at_a_time_and_never_before_the_decisions_minutes(tmp_path, monkeypatch):
     # owner, 23 Dec 2026: "matlab abhi hi aajaye uss strike ka chart", "dekhna data turant aana chahiye": the CALL / PUT of both tabs, Option
-    # Selling's hedges and this runner's open trades are asked from the candle API before any page opens; the loop never waits for it
+    # Selling's hedges and this runner's open trades are asked from the candle API before any page opens; one ask at a time (after the
+    # 12:40 deploy a burst of six made Angel One refuse and pause every candle ask), after the decisions' own minutes; the loop never waits
     import asyncio
     import json
     import pandas as pd
 
     monkeypatch.setattr(cb, "HEDGE_GAP", 100.0)
+    monkeypatch.setattr(cb, "OPT_GAP", 0.0)
     r, feed = _runner(tmp_path, strikes=WIDE)
     r.index_tok = "I"
-    asked = []
+    asked, inflight, most = [], [0], [0]
+    refuse = set()
     df = pd.DataFrame({"open": [1.0], "high": [1.5], "low": [0.5], "close": [1.2]}, index=pd.DatetimeIndex([pd.Timestamp(T(9, 15))]))
 
     class Engine:
         async def _candles(self, _exch, tok, *_a, **_k):
             asked.append(tok)
+            inflight[0] += 1
+            most[0] = max(most[0], inflight[0])
+            await asyncio.sleep(0.001)
+            inflight[0] -= 1
+            if tok in refuse:
+                raise RuntimeError("Angel One refused (HTTP 403)")
             return df
 
     r.src.engine = Engine()
@@ -625,16 +634,28 @@ def test_the_option_charts_minutes_are_asked_ahead_for_both_tabs_and_not_again_w
                    "b": {"sell": {"position": {"src": "sahi", "sell": {"token": "P100"}, "hedge": {"token": "P50"}}}}}   # Sahi's runner's
     feed.push("I", 205, T(11, 40))                                    # ATM 200
 
-    async def go():
-        r._warm_charts(T(11, 40))
-        await asyncio.sleep(0.05)
-        r._warm_charts(T(11, 41))                                     # a minute later: nothing is asked again
-        await asyncio.sleep(0.05)
+    async def go(*times):
+        for t in times:
+            r._warm_charts(t)
+            await asyncio.sleep(0.1)
 
-    asyncio.run(go())
+    r._need = T(11, 30)                                               # the decisions wait for their own minutes: the charts wait too
+    asyncio.run(go(T(11, 40)))
+    assert asked == []
+    r._need = None
+    asyncio.run(go(T(11, 40), T(11, 41)))                             # a minute later: nothing is asked again
     # Option Buying: the 200 CALL / PUT; Option Selling: a break down sells the 250 CALL (hedge 350), a break up the 150 PUT (hedge 50)
-    assert sorted(asked) == ["C200", "C250", "C300", "C350", "P150", "P200", "P50"]
+    assert sorted(asked) == ["C200", "C250", "C300", "C350", "P150", "P200", "P50"] and most[0] == 1               # one at a time
     hedge = json.loads(r.option_charts_json(T(11, 41), "sell"))["CALL"]["hedge"]
     assert hedge["symbol"] == "NIFTY 350 CE" and hedge["candles"]                                          # in hand when the page opens
+
+    # a refusal ends the round: nothing more is asked then, the rest come again OPT_RETRY seconds later (not 10 minutes)
+    asked.clear()
+    for tok in list(r._opt_cache):
+        r._opt_again_soon(tok)
+        r._opt_cache[tok] = (r._opt_cache[tok][0] - cb.OPT_RETRY - 1, *r._opt_cache[tok][1:])         # all due again
+    refuse.add("C200")
+    asyncio.run(go(T(11, 52)))
+    assert asked == ["C200"] and all(0 < cb.OPT_REFRESH - (time.monotonic() - r._opt_cache[t][0]) <= cb.OPT_RETRY for t in r._opt_cache)
     r._book = None
-    r._warm_charts(T(11, 42))                                         # no contracts yet (a fresh start): nothing to ask, no error
+    r._warm_charts(T(11, 53))                                         # no contracts yet (a fresh start): nothing to ask, no error
