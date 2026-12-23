@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
-import { useEffect, useRef, useState } from 'react'
-import { get, post } from '../../lib/api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { post } from '../../lib/api'
+import { KEEP } from '../../lib/warm'
+import { CHANNEL_KEY, loadChannel } from './load'
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 interface Line { price: number; title: string; color: string }
@@ -14,9 +16,9 @@ interface Trade { id: string; entered: string; exited: string; kind: string; sid
   fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number }
 interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
-  options?: Record<'CALL' | 'PUT', { symbol: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles3: Candle[]
+  options?: Record<'CALL' | 'PUT', { symbol: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
   rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number }
-  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number } }
+  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number }; keys?: { hist: string; trades: string } }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
@@ -80,17 +82,19 @@ const STATE: Record<string, string> = { watching: 'watching the 3-min channel' }
  * break picks the side (above = ATM CALL, below = ATM PUT); stop beyond the other side of the channel, 1:2, out 15:15. PAPER only. */
 export default function ChannelPage() {
   const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['channel-break'], queryFn: () => get<Data>('/api/channel-break'), refetchInterval: 3_000, retry: false })
+  // fetched ahead by lib/warm.ts: the page opens from what is in hand; an unchanged history / trade list is not sent again (./load.ts)
+  const q = useQuery({ queryKey: CHANNEL_KEY, queryFn: () => loadChannel<Data>(qc), refetchInterval: 3_000, retry: false, gcTime: KEEP })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post('/api/channel-break/settings', b),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['channel-break'] }) })
+    onSuccess: () => qc.invalidateQueries({ queryKey: CHANNEL_KEY }) })
   const [cap, setCap] = useState('')
   const [risk, setRisk] = useState('')
   const d = q.data
-  if (q.isError) return <div className="page"><div className="card"><h2>Channel Break</h2><p className="sub">Could not load. Please refresh.</p></div></div>
+  const c15 = useMemo(() => (d ? [...(d.candles15_hist ?? []), ...d.candles15] : []), [d?.candles15_hist, d?.candles15])
+  if (q.isError && !d) return <div className="page"><div className="card"><h2>Channel Break</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const p = d.position
   const segs: Seg[] = []
-  const last = d.future?.ltp ?? d.candles15[d.candles15.length - 1]?.close ?? 0
+  const last = d.future?.ltp ?? c15[c15.length - 1]?.close ?? 0
   const srLines: Line[] = d.lines.map((l) => ({ price: l.price, title: `${l.price > last ? 'R' : 'S'} ${l.price} (${l.touches})`, color: l.price > last ? '#dc2626' : '#16a34a' }))
   const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: `${p.side} ${p.lots} lots`, color: '#2563eb' }, { price: p.stop, title: 'SL', color: '#6b7280' },
     { price: p.target, title: '1:2', color: '#0a8a58' }] : []
@@ -107,6 +111,7 @@ export default function ChannelPage() {
 
   return (
     <div className="page">
+      {q.isError && <div className="alert">Connection lost: showing the last data, trying again every 3 seconds.</div>}
       <div className="card" style={{ borderLeft: '4px solid #7c3aed' }}>
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
@@ -162,7 +167,7 @@ export default function ChannelPage() {
       <div className="card">
         <h3 style={{ margin: 0 }}>15 minute · {d.future?.symbol ?? 'NIFTY future'} · support / resistance</h3>
         <p className="sub" style={{ margin: '4px 0 0' }}>{d.lines.length ? `${d.lines.length} lines from ${d.lines_from || 'the 15-minute history'} before today` : 'The lines are worked out from the 15-minute history before today (loading).'}</p>
-        <Chart candles={d.candles15} lines={[...srLines, ...tradeLines]} segs={[]} fitKey="c15" height={360} />
+        <Chart candles={c15} lines={[...srLines, ...tradeLines]} segs={[]} fitKey="c15" height={360} />
       </div>
 
       <div className="card">

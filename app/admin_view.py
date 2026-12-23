@@ -13,7 +13,7 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app import user_data
+from app import fast_json, user_data
 from app.auth_api import db, require
 from app.db import audit
 from app.ops import context
@@ -109,7 +109,7 @@ def view_instrument(user_id: str, instrument_id: str, actor=Depends(require("use
     snap = e.snapshots.get(instrument_id)
     if snap is None:
         raise HTTPException(503, e.errors.get(instrument_id, "Not evaluated yet"))
-    return snap
+    return fast_json.cached_response("snap:" + instrument_id, snap)
 
 
 @router.get("/api/admin/users/{user_id}/journal")

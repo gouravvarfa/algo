@@ -8,6 +8,8 @@ import { dt, money, n2, num, sign, words } from '../../lib/format'
 import { perQtyUnit, pnlUnits, unitsLabel } from '../../lib/pnl'
 import { fresh, streamSpec, useLiveTicks } from '../../lib/stream'
 import type { IndexQuote, JournalEvent, Overview, Position, Snapshot, Trade } from '../../lib/types'
+import { KEEP } from '../../lib/warm'
+import { futuresOf, pickInstrument } from './pick'
 import { RealSwitch } from './RealSwitch'
 import { TradeChart } from './TradeChart'
 
@@ -30,14 +32,13 @@ function useInstrumentId(only?: string[]) {
     // closed: asked every 15 s (it was 60 s), so the page turns live within seconds of the open (MCX 09:00, NSE 09:15), not up to a minute late
     // closed: also ask on the whole minute, when every session opens, so the page turns live at 09:00:00 (it was 09:00:09, 16 Nov 2026)
     refetchInterval: (q) => (q.state.data?.market_open || q.state.data?.mcx_open ? 10_000 : Math.min(15_000, 60_000 - (Date.now() % 60_000) + 300)),
+    gcTime: KEEP,                                    // kept 30 minutes: coming back to the page shows it at once (lib/warm.ts fetches it ahead)
   })
   const [params] = useSearchParams()
-  const all1d = (ov.data?.items ?? []).filter((i, n, all) => i.instrument.timeframe === '1D' && !!i.instrument.expiry && all.findIndex((o) => o.instrument.symbol === i.instrument.symbol && o.instrument.timeframe === '1D') === n)
-  const futures = only ? all1d.filter((i) => only.includes(i.instrument.id)) : all1d       // the Real Trades page: only instruments with real money on them
-  const want = (params.get('s') ?? (only ? futures[0]?.instrument.symbol ?? '' : 'BANKNIFTY')).toUpperCase()
+  const futures = futuresOf(ov.data, only)           // the Real Trades page: only instruments with real money on them
   const bank = futures.find((i) => i.instrument.symbol === 'BANKNIFTY')
   // the symbol picked in the tabs; the person's own BankNifty is always created on first visit, other symbols exist only if an admin assigned them
-  const found = futures.find((i) => i.instrument.symbol === want) ?? (only ? futures[0] : bank ?? futures[0])
+  const found = pickInstrument(futures, params.get('s'), only)
   const add = useMutation({
     mutationFn: () => post('/api/instruments', { symbol: 'BANKNIFTY', instrument_type: 'FUTURE', timeframe: '1D', size: 1, lookback_days: Math.ceil((Date.now() - new Date(SINCE).getTime()) / 864e5) }),
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['tb', ds.key, 'overview'] }) },
@@ -65,27 +66,30 @@ export default function TopBottomPage({ realOnly = false, only, top, bottom }: {
   const snapId = found?.instrument.id
   // 15-minute chart candles (display only), asked only while that view is chosen; a viewing admin's page keeps the daily chart
   const c15 = useQuery({ queryKey: ['tb', 'c15', snapId], queryFn: () => get<{ contract: string; candles: Candle15[] }>(`/api/instruments/${snapId}/candles?minutes=15&days=10`),
-    enabled: tf === '15m' && !!snapId && !ds.readOnly, refetchInterval: 30_000, retry: false })
+    enabled: tf === '15m' && !!snapId && !ds.readOnly, refetchInterval: 30_000, retry: false, gcTime: KEEP })
   const snapQ = useQuery({
     queryKey: ['tb', ds.key, 'snap', found?.instrument.id],
     enabled: !!found,
     queryFn: () => ds.instrument(found!.instrument.id),
     refetchInterval: (q) => (!q.state.data ? 3000 : sessionOpen(ov.data, q.state.data.instrument) ? (q.state.data.feed?.live ? 2000 : 15_000) : 15_000),   // nothing on screen yet: ask again soon
     placeholderData: (prev) => prev,
+    gcTime: KEEP,
   })
   const idx = useQuery({ queryKey: ['index', 'BANKNIFTY'], queryFn: () => get<IndexQuote>('/api/index/BANKNIFTY'), refetchInterval: 2000, retry: false })
-  const jq = useQuery({ queryKey: ['tb', ds.key, 'journal'], queryFn: () => ds.journal(300), refetchInterval: 30_000 })
+  const jq = useQuery({ queryKey: ['tb', ds.key, 'journal'], queryFn: () => ds.journal(300), refetchInterval: 30_000, gcTime: KEEP })
   const snap = snapQ.data
   const refresh = useMutation({ mutationFn: () => post('/api/refresh'), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['tb', ds.key] }) } })
 
   const setKindSaved = (k: 'line' | 'candle') => { setKind(k); try { localStorage.setItem('dash.ctype', k) } catch { /* ignore */ } }
 
-  if (ov.isError) return <div className="page"><div className="alert">Could not load: {(ov.error as Error).message}</div></div>
+  if (ov.isError && !ov.data) return <div className="page"><div className="alert">Could not load: {(ov.error as Error).message}</div></div>
   if (realOnly && ov.isSuccess && !found) return <div className="page">{top}{bottom}</div>
   if (ds.readOnly && ov.isSuccess && !found) return <div className="page"><div className="card"><h2>No strategy yet</h2><p className="sub" style={{ marginTop: 6 }}>This user has not opened Top Bottom yet, so no strategy is running for them.</p></div></div>
   if (!snap) return <div className="page"><div className="skeleton" style={{ height: 120 }} /><div className="skeleton" style={{ height: 420 }} />{(add.isError || snapQ.isError) && <div className="alert">Could not load the strategy: {((add.error ?? snapQ.error) as Error)?.message}. Retrying.</div>}</div>
 
-  const tabs = futures.length > 1 ? <div className="symtabs" role="tablist">{futures.map((f) => <button key={f.instrument.id} role="tab" aria-selected={f.instrument.id === found?.instrument.id} className={f.instrument.id === found?.instrument.id ? 'on' : ''} onClick={() => setParams({ s: f.instrument.symbol })}>{f.instrument.symbol}</button>)}</div> : null
+  const tabs = futures.length > 1 ? <div className="symtabs" role="tablist">{futures.map((f) => <button key={f.instrument.id} role="tab" aria-selected={f.instrument.id === found?.instrument.id} className={f.instrument.id === found?.instrument.id ? 'on' : ''} onClick={() => setParams({ s: f.instrument.symbol })}
+    onMouseEnter={() => void qc.prefetchQuery({ queryKey: ['tb', ds.key, 'snap', f.instrument.id], queryFn: () => ds.instrument(f.instrument.id), staleTime: 2_000, gcTime: KEEP })}
+    onTouchStart={() => void qc.prefetchQuery({ queryKey: ['tb', ds.key, 'snap', f.instrument.id], queryFn: () => ds.instrument(f.instrument.id), staleTime: 2_000, gcTime: KEEP })}>{f.instrument.symbol}</button>)}</div> : null
   return <Content tabs={tabs} snap={snap} ov={ov.data!} idx={idx.data} journal={jq.data} kind={kind} setKind={setKindSaved} tf={tf} pickTf={pickTf} c15={c15.data} fit={fit} onFit={() => setFit((f) => f + 1)}
     showAll={showAll} onToggleAll={() => setShowAll((s) => !s)} onRefresh={() => refresh.mutate()} refreshing={refresh.isPending} readOnly={ds.readOnly} updated={snapQ.dataUpdatedAt}
     realOnly={realOnly} top={top} bottom={bottom} />

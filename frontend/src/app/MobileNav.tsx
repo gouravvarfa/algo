@@ -1,5 +1,7 @@
 import { useEffect } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
+import { warm } from '../lib/warm'
 import { Icon, type IconName } from './Icon'
 
 /** The hamburger button in the top bar (phones and small tablets, hidden on wide screens by CSS). */
@@ -33,10 +35,11 @@ const TABS: { to: string; label: string; icon: IconName }[] = [
 
 /** Phones: the four pages used every day, one tap away at the bottom (thumb reach); "More" opens the full menu. Hidden on wide screens by CSS. */
 export function BottomNav({ onMore, moreOpen }: { onMore: () => void; moreOpen: boolean }) {
+  const qc = useQueryClient()
   return (
     <nav className="bottomnav" aria-label="Main">
       {TABS.map((t) => (
-        <NavLink key={t.to} to={t.to} className={({ isActive }) => 'bn' + (isActive ? ' active' : '')}>
+        <NavLink key={t.to} to={t.to} onTouchStart={() => warm(qc, t.to)} onMouseEnter={() => warm(qc, t.to)} className={({ isActive }) => 'bn' + (isActive ? ' active' : '')}>
           <Icon name={t.icon} /><span>{t.label}</span>
         </NavLink>
       ))}

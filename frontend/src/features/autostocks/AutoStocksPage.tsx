@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import TopBottomPage from '../topbottom/TopBottomPage'
 import { autoStocksDataSource, DataSourceProvider } from '../../lib/datasource'
 import { get, put } from '../../lib/api'
+import { KEEP } from '../../lib/warm'
 
 interface Sector { key: string; index: string; d?: number | null; w?: number | null; m?: number | null; verdict: string }
 interface Pick { symbol: string; state: string; point: number; close: number; distance_pct: number; days: number; weekly_rsi: number; stop: number | null; as_of: string; sectors: string[]; tier?: string; near?: boolean
@@ -24,10 +25,10 @@ const rs = (v: number | null | undefined) => (v == null ? '–' : '₹' + Math.r
  * strategies. The list only chooses stocks; the Top-Bottom engine takes the BUY when a daily close goes through the point. */
 export default function AutoStocksPage() {
   const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['auto-picks'], queryFn: () => get<AutoData>('/api/auto-picks'), refetchInterval: 30_000, retry: false })
+  const q = useQuery({ queryKey: ['auto-picks'], queryFn: () => get<AutoData>('/api/auto-picks'), refetchInterval: 30_000, retry: false, gcTime: KEEP })
   const sw = useMutation({ mutationFn: (enabled: boolean) => put('/api/auto-picks/enabled', { enabled }), onSuccess: () => qc.invalidateQueries({ queryKey: ['auto-picks'] }) })
   const d = q.data
-  if (q.isError) return <div className="page"><div className="card"><h2>Auto Stocks</h2><p className="sub">Could not load Auto Stocks. Please refresh.</p></div></div>
+  if (q.isError && !d) return <div className="page"><div className="card"><h2>Auto Stocks</h2><p className="sub">Could not load Auto Stocks. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const pct = Math.min(100, (d.margin_used / d.caps.margin) * 100)
 

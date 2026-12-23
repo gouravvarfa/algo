@@ -9,7 +9,7 @@ import re
 import urllib.parse
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -21,7 +21,7 @@ from app.providers.angelone_provider import AngelOneProvider
 from app.options import api as options_api
 from app.options import collector as option_collector
 from app import auth, auth_api
-from app import admin_extra, admin_view, data_source, option_journal, user_data
+from app import admin_extra, admin_view, data_source, fast_json, option_journal, user_data
 from app.broker import api as broker_api
 from app.ops import api as ops_api, context as ops_context, selftests as ops_selftests, stats as ops_stats
 from app.security import authz, mode as login_mode
@@ -374,7 +374,7 @@ async def overview(request: Request):
     data["angelone_configured"] = angelone_credential_store.is_configured()
     data["timeframes"] = list(TIMEFRAMES)
     data["default_lookback_days"] = DEFAULT_LOOKBACK_DAYS
-    return data
+    return fast_json.response(data)                  # the same JSON without FastAPI's slow walk of every value (app/fast_json.py)
 
 
 @app.get("/api/instruments/{instrument_id}")
@@ -384,7 +384,7 @@ async def instrument(instrument_id: str, request: Request):
     snap = engine.snapshots.get(instrument_id)
     if snap is None:
         raise HTTPException(503, engine.errors.get(instrument_id, "Not evaluated yet"))
-    return snap
+    return fast_json.cached_response("snap:" + instrument_id, snap)      # written once per evaluation, not once per 2-second poll
 
 
 @app.get("/api/instruments/{instrument_id}/candles")
@@ -396,16 +396,12 @@ async def instrument_candles(instrument_id: str, request: Request, minutes: int 
     snap = engine.snapshots.get(instrument_id)
     if snap is None:
         raise HTTPException(503, engine.errors.get(instrument_id, "Not evaluated yet"))
-    from app.live import candle_store
-    import datetime as dt
-    from app.paper_trading.engine import IST, intraday_candles
+    from app import intraday_chart
+    from app.paper_trading.engine import now_ist
     inst = snap["instrument"]
     size, days = max(1, min(int(minutes), 60)), max(1, min(int(days), 30))
-    since = dt.datetime.now(IST).replace(tzinfo=None) - dt.timedelta(days=days)
-    stored = candle_store.get(str(inst.get("token")), "ONE_MINUTE", since)
-    rows = [(t.to_pydatetime(), float(r.open), float(r.high), float(r.low), float(r.close)) for t, r in stored.iterrows()]
-    ticks = [(t.replace(tzinfo=None), o, h, l, c) for t, o, h, l, c in engine.feed.builder.minutes(str(inst.get("token"))) if t.replace(tzinfo=None) >= since]
-    return {"contract": inst.get("trading_symbol"), "minutes": size, "candles": intraday_candles(rows, ticks, size, inst.get("exch_seg") or "NFO")}
+    body = await intraday_chart.body(str(inst.get("token")), size, days, inst.get("exch_seg") or "NFO", inst.get("trading_symbol"), engine.feed, now_ist())
+    return Response(body, media_type="application/json")        # read off the event loop, kept between asks (app/intraday_chart.py)
 
 
 @app.post("/api/instruments")
@@ -522,23 +518,17 @@ class ChannelSettings(BaseModel):
 
 
 @app.get("/api/channel-break")
-async def channel_view(request: Request):
-    """Channel Break (app/channel_break.py): the person's paper book, today's lines, setups and the future's 15 / 3-minute candles, from
-    their own data source (Sahi or Angel One). Read from memory: no lock, no file, nothing the trading loop waits for."""
+async def channel_view(request: Request, h: str = "", t: str = ""):
+    """Channel Break (app/channel_break.py): the person's paper book, today's lines, setups, the future's 15 / 3-minute candles and the ATM
+    call / put charts, from their own data source (Sahi or Angel One). From memory, kept between polls (channel_break.page_json): no lock, no
+    file, nothing the trading loop waits for. h / t: the keys of the 15-minute history and the trade list the browser already holds."""
     me = _logged_in(request)
     from app import channel_break as cb
     from app.paper_trading.engine import now_ist
-    now = now_ist()
     r = cb.runner_for(me["id"])
     st = cb.BOOK.state()
     u = cb.user_state(st, me["id"])
-    out = cb.view(st, u, r, now)
-    try:
-        out["options"] = r.option_charts(now) if r is not None else {}
-    except Exception:
-        logging.getLogger(__name__).exception("channel break option charts")
-        out["options"] = {}
-    return out
+    return Response(cb.page_json(st, u, r, now_ist(), have_hist=h, have_trades=t).encode("utf-8"), media_type="application/json")
 
 
 @app.post("/api/channel-break/settings")
@@ -605,7 +595,7 @@ async def auto_picks_overview(request: Request):
     out = engine.overview(owner=auto_picks.owner_id())
     out["items"] = [i for i in out["items"] if i["instrument"]["id"] in ids]
     out["angelone_configured"], out["timeframes"] = True, []
-    return out
+    return fast_json.response(out)
 
 
 @app.get("/api/auto-picks/instruments/{instrument_id}")
@@ -616,7 +606,7 @@ async def auto_picks_instrument(instrument_id: str, request: Request):
     snap = engine.snapshots.get(instrument_id)
     if snap is None:
         raise HTTPException(503, engine.errors.get(instrument_id, "Not evaluated yet"))
-    return snap
+    return fast_json.cached_response("snap:" + instrument_id, snap)
 
 
 @app.get("/api/auto-picks/journal")

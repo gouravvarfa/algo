@@ -1,11 +1,12 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Notices } from './Notices'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { get } from '../lib/api'
 import { num, sign } from '../lib/format'
 import { useSession } from '../lib/session'
 import { fresh, useLiveTicks } from '../lib/stream'
+import { warm, warmAll } from '../lib/warm'
 import type { IndexQuote } from '../lib/types'
 import { Icon, type IconName } from './Icon'
 import { BrandMark } from './BrandMark'
@@ -96,8 +97,11 @@ export function Sidebar() {
 }
 
 function NavItem({ item }: { item: Item }) {
+  const qc = useQueryClient()
+  const ahead = () => warm(qc, item.to)          // the page's code and data, fetched before the click lands (lib/warm.ts)
   return (
-    <NavLink to={item.to} title={item.label} className={({ isActive }) => 'navlink' + (item.tone ? ` toned tone-${item.tone}` : '') + (isActive ? ' active' : '')}>
+    <NavLink to={item.to} title={item.label} onMouseEnter={ahead} onFocus={ahead} onTouchStart={ahead}
+      className={({ isActive }) => 'navlink' + (item.tone ? ` toned tone-${item.tone}` : '') + (isActive ? ' active' : '')}>
       {item.tone ? <i className="navicon"><Icon name={item.icon} /></i> : <Icon name={item.icon} />}
       <span>{item.label}</span>
     </NavLink>
@@ -144,6 +148,10 @@ function StatusBar({ navOpen, onNav }: { navOpen: boolean; onNav: () => void }) 
 /** The frame around every signed-in page: left navigation (admin and developer groups only for those roles), status bar, and the page. */
 export function Shell() {
   const [nav, setNav] = useState(false)
+  const qc = useQueryClient()
+  const { mode, me } = useSession()
+  const signedIn = mode !== 'platform' || !!me
+  useEffect(() => (signedIn ? warmAll(qc) : undefined), [qc, signedIn])     // the chart pages open at once (lib/warm.ts)
   return (
     <div className={'shell' + (nav ? ' nav-open' : '')}>
       <Sidebar />

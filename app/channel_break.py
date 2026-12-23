@@ -39,8 +39,11 @@ import logging
 import math
 import time
 import uuid
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+
+from app import chart_candles, fast_json
 
 log = logging.getLogger(__name__)
 
@@ -616,6 +619,12 @@ class Runner:
         self._tasks: dict[str, asyncio.Task] = {}
         self._fails: dict[str, float] = {}
         self.stats = {"boundaries": 0, "last_us": None, "max_us": 0, "entries": 0}
+        # the page (page_json): its candles and texts kept between polls, never on the trading path
+        self._pg_c15 = chart_candles.Day(15, SESSION_OPEN, SESSION_CLOSE)
+        self._pg_c3 = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
+        self._pg_hist: tuple | None = None
+        self._pg_opt: dict[str, chart_candles.Day] = {}
+        self._pg_onew: dict[str, dt.datetime] = {}
 
     @property
     def source(self) -> str:
@@ -1157,18 +1166,47 @@ class Runner:
             except asyncio.TimeoutError:
                 pass
 
-    # ---- the option charts of the page (never on the trading path)
+    # ---- the page (never on the trading path: every open browser asks every 3 s, in market hours too, on the event loop the decisions use)
+    def _chart_day(self, today: dt.date) -> dt.date:
+        """The day the page draws: today once it has a minute, else (market closed) the last day the candle API gave."""
+        has = (self._tick_day == today and bool(self._mins)) or (self._hist_day == today and bool(self._hist))
+        return today if has or self._hist_day is None or self._hist_day == today else self._hist_day
+
+    def _fut_newest(self, day: dt.date) -> dt.datetime | None:
+        c = []
+        if self._tick_day == day and self._mins:
+            c.append(max(self._mins))
+        if self._hist_day == day and self._hist_last is not None:
+            c.append(self._hist_last)
+        return max(c) if c else None
+
+    def page_charts(self, today: dt.date) -> tuple[str, str, str, str]:
+        """(key of the 15-minute history, its candles, the chart day's 15-minute candles, its 3-minute candles): JSON texts. The history is
+        written once a day; the day's candles are kept between polls (chart_candles.Day: a poll makes only the newest two)."""
+        day = self._chart_day(today)
+        h = self.hist15
+        hit = self._pg_hist
+        if hit is None or hit[0] is not h or hit[1] != day:
+            cs = (chart_candles.candle_json(r["t"], r["open"], r["high"], r["low"], r["close"]) for r in h[-250:] if r["t"].date() < day)
+            text = "[" + ",".join(x for x in cs if x) + "]"
+            self._pg_hist = hit = (h, day, text, hashlib.sha1(text.encode()).hexdigest()[:12])
+        key = (day, self._fut_tok, self._ver, self._tick_day)
+        newest = self._fut_newest(day)
+        return hit[3], hit[2], self._pg_c15.json(key, day, newest, self._minute), self._pg_c3.json(key, day, newest, self._minute)
+
     async def _load_opt(self, tok: str, days: int) -> None:
         df = await self.src.engine._candles("NFO", tok, "ONE_MINUTE", days, include_partial=True)
-        self._opt_cache[tok] = (time.monotonic(), _rows1(df))
+        rows = _rows1(df)
+        self._opt_cache[tok] = (time.monotonic(), rows, {r[0]: r for r in rows}, rows[-1][0] if rows else None)
 
-    def option_charts(self, now: dt.datetime) -> dict:
-        """The ATM CALL and PUT (an open trade's own option for its side), 3-minute premium candles: the live ticks' minutes, the candle
-        API's minutes (asked in the background, at most every 10 minutes and only when the live ones do not cover the day)."""
+    def option_charts_json(self, now: dt.datetime) -> str:
+        """The ATM CALL and PUT (an open trade's own option for its side), 3-minute premium candles, as JSON text: the live ticks' minutes, the
+        candle API's minutes (asked in the background, at most every 10 minutes and only when the live ones do not cover the day); the API's
+        minutes are the record before the newest one it gave, the live ones after it and wherever it has none. Kept between polls."""
         today = now.date()
         b, feed = self._book, self.feed
         if b is None or feed is None:
-            return {}
+            return "{}"
         held = {}
         for u in self.book.state().get("users", {}).values():
             p = u.get("position")
@@ -1176,9 +1214,12 @@ class Runner:
                 held[p["side"]] = p
         spot = self._spot(today)
         if spot is None:
-            _, m = self.chart_minutes(today)
-            spot = m[-1][4] if m else (self.hist15[-1]["close"] if self.hist15 else None)
-        out = {}
+            day = self._chart_day(today)
+            n = self._fut_newest(day)
+            m = self._minute(n) if n is not None else None
+            spot = m[4] if m else (self.hist15[-1]["close"] if self.hist15 else None)
+        open_m = dt.datetime.combine(today, SESSION_OPEN)
+        out = []
         for side, ot in (("CALL", "CE"), ("PUT", "PE")):
             if side in held:
                 tok, sym = str(held[side]["token"]), held[side]["symbol"]
@@ -1188,25 +1229,50 @@ class Runner:
                 if c is None:
                     continue
                 tok, sym = str(c.token), c.symbol
-            live = [(_naive(m[0]), m[1], m[2], m[3], m[4]) for m in feed.builder.minutes(tok)]
-            live = [m for m in live if m[0].date() == today]
+            tmap, conv = chart_candles.tick_minutes(feed, tok)
+
+            def live(k, tmap=tmap, conv=conv):
+                v = tmap.get(conv(k)) if k.date() == today else None
+                return (k, v[0], v[1], v[2], v[3]) if v is not None else None
+
             hit = self._opt_cache.get(tok)
-            if (not live or live[0][0] > dt.datetime.combine(today, SESSION_OPEN)) and (hit is None or time.monotonic() - hit[0] > 600):
-                self._opt_cache[tok] = hit = (time.monotonic(), hit[1] if hit else [])
+            if live(open_m) is None and (hit is None or time.monotonic() - hit[0] > 600):
+                self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
                 self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
-            merged = {m[0]: m for m in (hit[1] if hit else [])}
-            last_rest = max(merged) if merged else None
-            for m in live:
-                if m[0] not in merged or (last_rest is not None and m[0] >= last_rest):
-                    merged[m[0]] = m
-            rows = [merged[k] for k in sorted(merged)]
-            day = rows[-1][0].date() if rows else today
-            bs = bars(rows, day, now, 3, partial=True)
-            out[side] = {"symbol": sym, "ltp": self.ltp(tok), "held": side in held,
-                         "candles": [{"time": _ts(x["t"]), "open": x["open"], "high": x["high"], "low": x["low"], "close": x["close"]} for x in bs]}
+            rmap, rlast = (hit[2], hit[3]) if hit else (_NO_ROWS, None)
+            rkey = (id(hit[1]), len(hit[1]), rlast) if hit else None          # the candle API's copy these candles came from
+
+            def look(k, rmap=rmap, rlast=rlast, live=live):
+                if rlast is not None and k < rlast:
+                    r = rmap.get(k)
+                    return r if r is not None else live(k)
+                v = live(k)
+                return v if v is not None else rmap.get(k)
+
+            known = self._pg_onew.get(tok)
+            nm = chart_candles.newest_minute(tmap, conv, getattr(feed.latest.get(tok), "exch_ts", None), today, SESSION_CLOSE, known)
+            cand = [m for m in (rlast, known if known is not None and known.date() == today else None, nm) if m is not None]
+            newest = max(cand) if cand else None
+            if newest is not None and newest.date() == today:
+                self._pg_onew[tok] = newest
+            day = newest.date() if newest is not None else today
+            ser = self._pg_opt.get(tok)
+            if ser is None:
+                ser = self._pg_opt[tok] = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
+            arr = ser.json((day, rkey), day, newest, look)
+            ltp = self.ltp(tok)
+            out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"ltp":' + (json.dumps(ltp) if ltp is not None and math.isfinite(ltp) else "null")
+                       + ',"held":' + ("true" if side in held else "false") + ',"candles":' + arr + "}")
         while len(self._opt_cache) > 20:
             self._opt_cache.pop(next(iter(self._opt_cache)))
-        return out
+        while len(self._pg_opt) > 20:
+            self._pg_opt.pop(next(iter(self._pg_opt)))
+        if len(self._pg_onew) > 50:
+            self._pg_onew.clear()
+        return "{" + ",".join(out) + "}"
+
+    def option_charts(self, now: dt.datetime) -> dict:
+        return json.loads(self.option_charts_json(now))
 
 
 def start(group) -> dict[str, Runner]:
@@ -1224,7 +1290,49 @@ def _ts(t: dt.datetime) -> int:
     return calendar.timegm(t.timetuple())        # IST wall clock encoded as UTC seconds (as every chart here)
 
 
-def view(st: dict, u: dict, runner: Runner | None, now: dt.datetime) -> dict:
+_JSON = {"ensure_ascii": False, "allow_nan": False, "separators": (",", ":"), "default": fast_json._default}
+_NO_ROWS: dict = {}
+_TRADES: dict[int, tuple] = {}
+_LOGS: dict[int, tuple] = {}
+
+
+def _trades_part(u: dict) -> tuple:
+    """(key, JSON text of the newest 200 trades with their est. costs, booked, net, wins, count), written again only after a new trade."""
+    trades = u.get("trades", [])
+    sig = (len(trades), trades[0].get("id") if trades else None)
+    hit = _TRADES.get(id(u))
+    if hit is not None and hit[0] is u and hit[1] == sig:
+        return hit[2]
+    rows = [{**t, **est_costs(t["entry"], t["exit"], t["qty"])} for t in trades[:200]]
+    gross = sum(t["pnl"] for t in trades)
+    costs = sum(c["charges"] + c["slippage"] for c in (est_costs(t["entry"], t["exit"], t["qty"]) for t in trades))
+    text = json.dumps(rows, **_JSON)
+    out = (hashlib.sha1(text.encode()).hexdigest()[:12], text, round(gross, 2), round(gross - costs, 2), sum(1 for t in trades if t["pnl"] > 0), len(trades))
+    if len(_TRADES) > 500:
+        _TRADES.clear()
+    _TRADES[id(u)] = (u, sig, out)
+    return out
+
+
+def _log_text(lg: list, n: int) -> str:
+    """JSON text of a log's newest n entries (newest first), written again only when the log changed."""
+    first = lg[0] if lg else None
+    hit = _LOGS.get(id(lg))
+    if hit is not None and hit[0] is lg and hit[1] == len(lg) and hit[2] is first and hit[3] == n:
+        return hit[4]
+    text = json.dumps(lg[:n], **_JSON)
+    if len(_LOGS) > 500:
+        _LOGS.clear()
+    _LOGS[id(lg)] = (lg, len(lg), first, n, text)
+    return text
+
+
+def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_hist: str = "", have_trades: str = "", options: bool = True) -> str:
+    """GET /api/channel-break as JSON text (owner, 23 Dec 2026: "charts turant open hojaye", "market open ho tab koi latency nhi aani chahiye").
+    Every open browser asks every 3 s, on the event loop the trading decisions use, so nothing here is made twice: the candles are kept
+    between polls, the 15-minute history / trade list / logs are JSON text written once per change, and the text is put together directly
+    (no FastAPI walk of every value). A full day's poll: ~39 ms before, well under 1 ms now. `have_hist` / `have_trades`: the keys the
+    browser already holds; an unchanged history or trade list is sent as null and the browser keeps its copy."""
     today = now.date()
     sig = st.get(runner.src.sig_key if runner is not None else "signal") or {}
     live = sig.get("day") == today.isoformat()
@@ -1235,23 +1343,36 @@ def view(st: dict, u: dict, runner: Runner | None, now: dt.datetime) -> dict:
         own = RUNNERS.get(p.get("src", ANGEL)) or runner
         opt = own.ltp(p["token"]) if own is not None else None
         pos = {**p, "ltp": opt, "fut": fut, "open_pnl": round((opt - p["entry"]) * p["qty"], 2) if opt else None}
-    trades = u.get("trades", [])
-    rows = [{**t, **est_costs(t["entry"], t["exit"], t["qty"])} for t in trades[:200]]
-    gross = sum(t["pnl"] for t in trades)
-    costs = sum(c["charges"] + c["slippage"] for c in (est_costs(t["entry"], t["exit"], t["qty"]) for t in trades))
-    day, m1 = runner.chart_minutes(today) if runner is not None else (today, [])
-    hist = [r for r in (runner.hist15[-250:] if runner is not None else []) if r["t"].date() < day]
-    c15 = [{"time": _ts(b["t"]), "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"]}
-           for b in hist + bars(m1, day, now, 15, partial=True)]
-    c3 = [{"time": _ts(b["t"]), "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"]} for b in bars(m1, day, now, 3, partial=True)]
-    return {"enabled": u.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"], "lot_size": runner.lot_size if runner else DEFAULT_LOT,
+    tkey, ttext, booked, net, wins, count = _trades_part(u)
+    hkey, htext, c15, c3 = runner.page_charts(today) if runner is not None else ("", "[]", "[]", "[]")
+    head = {"enabled": u.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"], "lot_size": runner.lot_size if runner else DEFAULT_LOT,
             "source": runner.src.label if runner is not None else "Angel One", "lines_from": runner.lines_from if runner is not None else "",
             "speed": dict(runner.stats) if runner is not None else {},
             "future": {"symbol": runner.fut["symbol"], "ltp": fut} if runner is not None and runner.fut else None,
             "lines": runner.lines if runner is not None else [], "setups": sig.get("setups", []) if live else [],
             "live_channels": runner.live_channels() if runner is not None and live else [],
-            "position": pos, "trades": rows, "booked": round(gross, 2), "net": round(gross - costs, 2),
-            "wins": sum(1 for t in trades if t["pnl"] > 0), "count": len(trades),
-            "signal_log": (sig.get("log") or [])[:60], "log": u.get("log", [])[:100], "candles15": c15, "candles3": c3,
+            "position": pos, "booked": booked, "net": net, "wins": wins, "count": count,
             "rules": {"run_greens": RUN_GREENS, "run_points": RUN_POINTS, "rr": RR, "last_break": LAST_BREAK.strftime("%H:%M"),
-                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA}}
+                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA},
+            "keys": {"hist": hkey, "trades": tkey}}
+    opt_text = "{}"
+    if options and runner is not None:
+        try:
+            opt_text = runner.option_charts_json(now)
+        except Exception:
+            log.exception("channel break option charts")
+    return "".join((json.dumps(head, **_JSON)[:-1],
+                    ',"signal_log":', _log_text(sig.get("log") or [], 60), ',"log":', _log_text(u.get("log", []), 100),
+                    ',"candles15_hist":', "null" if have_hist and have_hist == hkey else htext,
+                    ',"candles15":', c15, ',"candles3":', c3,
+                    ',"trades":', "null" if have_trades and have_trades == tkey else ttext,
+                    ',"options":', opt_text, "}"))
+
+
+def view(st: dict, u: dict, runner: Runner | None, now: dt.datetime) -> dict:
+    """The page's data as one dict (the settings answer, tests): page_json's content with the 15-minute history and the day's candles in one
+    list, without the option charts."""
+    d = json.loads(page_json(st, u, runner, now, options=False))
+    d["candles15"] = (d.pop("candles15_hist") or []) + d["candles15"]
+    d.pop("options", None)
+    return d
