@@ -6,7 +6,7 @@ import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
 import { FRESH_MS, LiveCandles, NSE_SESSION, candleTarget, linePoints, type Start } from '../../lib/liveCandles'
 import { fresh, stream, useLiveTicks } from '../../lib/stream'
 import { KEEP } from '../../lib/warm'
-import { CHANNEL_KEY, SELL_KEY, loadChannel, type Book } from './load'
+import { BOOK_KEY, CHANNEL_KEY, bookKey, loadChannel, savedBook, type Book } from './load'
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 interface Line { price: number; title: string; color: string; dash?: boolean }       // dash: a trade's own line (S / R lines are solid)
@@ -24,7 +24,7 @@ interface Trade { id: string; entered: string; exited: string; kind: string; sid
   fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number
   type?: string; hedge_symbol?: string; sell_entry?: number; sell_exit?: number; hedge_entry?: number; hedge_exit?: number }
 interface Panel { symbol: string; token?: string; strike?: number; ltp: number | null; held: boolean; candles: Candle[]
-  hedge?: { symbol: string; token?: string; strike?: number; ltp: number | null } }
+  hedge?: { symbol: string; token?: string; strike?: number; ltp: number | null; candles?: Candle[] } }
 interface Data { book?: Book; enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null; token?: string } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | SellPos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
   options?: Record<'CALL' | 'PUT', Panel>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
@@ -178,7 +178,6 @@ const nseHours = (ms = Date.now()) => {
 const STATE: Record<string, string> = { watching: 'watching the 3-min channel' }
 const NO_SEGS: Seg[] = []
 const NO_CANDLES: Candle[] = []
-const BOOK_KEY = 'channel.book'
 
 type OptNow = { symbol: string; strike?: number; ltp: number | null } | null | undefined
 const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']
@@ -188,6 +187,12 @@ const expiryOf = (sym?: string) => {
   return m && MONTHS.includes(m[2]) ? `${Number(m[1])} ${m[2][0]}${m[2].slice(1).toLowerCase()}` : ''
 }
 const px2 = (v: number) => '₹' + v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+/** "CALL 25,450" for an option (its strike), else its symbol. */
+const optName = (type: 'CALL' | 'PUT', o: { symbol: string; strike?: number }) => (o.strike ? `${type} ${o.strike.toLocaleString('en-IN')}` : o.symbol)
+/** A live option price of fixed width (two decimals, tabular figures, a set minimum width): a tick that changes its length never moves
+ * the line, and so never the chart under it, up or down (owner, 23 Dec 2026: "number chal rahe hai ... uski wajah se poora chart uppar
+ * niche horaha hai": the hedge's price went 34.05 / 34.1 / 34 and the line above the CALL chart wrapped onto two lines and back). */
+const pxCell = (v: number | null | undefined) => <span className="cbpx">{v != null ? px2(v) : '–'}</span>
 
 /** One step of a rule: what is done, to which option (as a person reads it: "PUT 25,300", not the exchange symbol) and its price now. */
 function Step({ n, act, note, type, o }: { n: number; act: string; note: string; type: 'CALL' | 'PUT'; o: OptNow }) {
@@ -258,9 +263,7 @@ function Rules({ d, sell }: { d: Data; sell: boolean }) {
  * break picks the side. Two tabs on the same breaks (owner, 23 Dec 2026): Option Buying (the ATM CALL / PUT bought) and Option Selling
  * (the directional hedge: an option sold, its hedge bought first); each its own switch, trades and P&L. PAPER only. */
 export default function ChannelPage() {
-  const [book, setBook] = useState<Book>(() => {
-    try { return localStorage.getItem(BOOK_KEY) === 'sell' ? 'sell' : 'buy' } catch { return 'buy' }
-  })
+  const [book, setBook] = useState<Book>(savedBook)
   const pick = (b: Book) => {
     setBook(b)
     try { localStorage.setItem(BOOK_KEY, b) } catch { /* private window: this visit only */ }
@@ -281,7 +284,15 @@ function Content({ book }: { book: Book }) {
   const qc = useQueryClient()
   const sell = book === 'sell'
   // fetched ahead by lib/warm.ts: the page opens from what is in hand; an unchanged history / trade list is not sent again (./load.ts)
-  const q = useQuery({ queryKey: sell ? SELL_KEY : CHANNEL_KEY, queryFn: () => loadChannel<Data>(qc, book), refetchInterval: 3_000, retry: false, gcTime: KEEP })
+  const q = useQuery({ queryKey: bookKey(book), queryFn: () => loadChannel<Data>(qc, book), refetchInterval: 3_000, retry: false, gcTime: KEEP })
+  // the other tab fetched ahead once this one is in hand, so a switch opens at once (owner, 23 Dec 2026: "data turant aana chahiye")
+  const ready = q.data != null
+  useEffect(() => {
+    if (!ready) return
+    const other: Book = sell ? 'buy' : 'sell'
+    const id = window.setTimeout(() => void qc.prefetchQuery({ queryKey: bookKey(other), queryFn: () => loadChannel(qc, other), staleTime: 10_000, gcTime: KEEP }), 2_000)
+    return () => window.clearTimeout(id)
+  }, [ready, sell, qc])
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post('/api/channel-break/settings', { ...b, book }),
     onSuccess: () => qc.invalidateQueries({ queryKey: CHANNEL_KEY }) })
   const [cap, setCap] = useState('')
@@ -416,30 +427,44 @@ function Content({ book }: { book: Book }) {
         <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(420px, 100%), 1fr))', gap: 16 }}>{/* never wider than a phone */}
+      <div className="cbopts">{/* never wider than a phone; a long name is cut, never widening its chart */}
       {(['CALL', 'PUT'] as const).map((side) => {
         const o = d.options?.[side]
         const spec = tickOn && o?.token ? `NFO:${o.token}` : null
         if (sell) {
-          // Option Selling: the CALL a break DOWN sells / the PUT a break UP sells, with the hedge bought first (header)
+          // Option Selling: the CALL a break DOWN sells / the PUT a break UP sells, and under each the hedge bought first, its own chart
+          // shown now, before any trade (owner, 23 Dec 2026: "jab hedge buy karega tab uska chart bhi aana chahiye", "abhi hi aajaye")
           const held = sp && sp.type === (side === 'CALL' ? 'CE' : 'PE') ? sp : null
           const lines: Line[] = held ? [{ price: held.sell.entry, title: `SOLD ${held.lots} lots`, color: '#dc2626', dash: true }] : []
-          const hspec = tickOn && o?.hedge?.token ? `NFO:${o.hedge.token}` : null
+          const hlines: Line[] = held ? [{ price: held.hedge.entry, title: `BOUGHT ${held.lots} lots`, color: '#2563eb', dash: true }] : []
+          const h = o?.hedge
+          const hspec = tickOn && h?.token ? `NFO:${h.token}` : null
+          const brk = side === 'CALL' ? '▼ DOWN' : '▲ UP'
           return (
-            <div className="card" key={side}>
-              <h3 style={{ margin: 0 }}><span style={{ background: side === 'CALL' ? '#dc2626' : '#16a34a', color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13 }}>
-                SELL {side} · 3 MIN</span>{o ? <>{o.symbol}{o.held ? ' (open trade)' : ''}<LivePx spec={spec} fallback={o.ltp} render={(v) => (v != null ? ` · ${num(v)}` : '')} /></> : 'loading…'}</h3>
-              <p className="sub" style={{ margin: '4px 0 0' }}>sold on a break {side === 'CALL' ? '▼ DOWN' : '▲ UP'} · hedge bought first: {o?.hedge ? <b>{o.hedge.symbol}</b> : '–'}
-                {o?.hedge ? <LivePx spec={hspec} fallback={o.hedge.ltp} render={(v) => (v != null ? ` · ${num(v)}` : '')} /> : null}</p>
-              <Chart candles={o?.candles ?? NO_CANDLES} lines={lines} segs={NO_SEGS} fitKey={`s${side}-${o?.symbol ?? ''}`} height={280} spec={spec} step={180} start="sameDay" bars={125} />
+            <div className="cbcol" key={side}>
+              <div className="card">
+                <h3 className="cbopt-h"><span className="cbbadge" style={{ background: side === 'CALL' ? '#dc2626' : '#16a34a' }}>SELL {side} · 3 MIN</span>
+                  <span className="cbopt-name">{o ? optName(side, o) : 'loading…'}</span>{o?.held ? <span className="chip warn">open trade</span> : null}
+                  {o ? <LivePx spec={spec} fallback={o.ltp} render={pxCell} /> : null}</h3>
+                <p className="sub cbopt-sub">sold on a break {brk}, after its hedge (the chart below)</p>
+                <Chart candles={o?.candles ?? NO_CANDLES} lines={lines} segs={NO_SEGS} fitKey={`s${side}-${o?.symbol ?? ''}`} height={280} spec={spec} step={180} start="sameDay" bars={125} />
+              </div>
+              <div className="card">
+                <h3 className="cbopt-h"><span className="cbbadge" style={{ background: '#2563eb' }}>HEDGE {side} · 3 MIN</span>
+                  <span className="cbopt-name">{h ? optName(side, h) : 'loading…'}</span>{held ? <span className="chip warn">open trade</span> : null}
+                  {h ? <LivePx spec={hspec} fallback={h.ltp} render={pxCell} /> : null}</h3>
+                <p className="sub cbopt-sub">bought first on a break {brk} · {d.rules.hedge_gap ?? 300} pts {side === 'CALL' ? 'above' : 'under'} the {side} sold</p>
+                <Chart candles={h?.candles ?? NO_CANDLES} lines={hlines} segs={NO_SEGS} fitKey={`h${side}-${h?.symbol ?? ''}`} height={240} spec={hspec} step={180} start="sameDay" bars={125} />
+              </div>
             </div>
           )
         }
         const lines: Line[] = bp && bp.side === side ? [{ price: bp.entry, title: `BUY ${bp.lots} lots`, color: '#2563eb', dash: true }] : []
         return (
           <div className="card" key={side}>
-            <h3 style={{ margin: 0 }}><span style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626', color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13 }}>
-              ATM {side} · 3 MIN</span>{o ? <>{o.symbol}{o.held ? ' (open trade)' : ''}<LivePx spec={spec} fallback={o.ltp} render={(v) => (v != null ? ` · ${num(v)}` : '')} /></> : 'loading…'}</h3>
+            <h3 className="cbopt-h"><span className="cbbadge" style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626' }}>ATM {side} · 3 MIN</span>
+              <span className="cbopt-name">{o ? optName(side, o) : 'loading…'}</span>{o?.held ? <span className="chip warn">open trade</span> : null}
+              {o ? <LivePx spec={spec} fallback={o.ltp} render={pxCell} /> : null}</h3>
             <Chart candles={o?.candles ?? NO_CANDLES} lines={lines} segs={NO_SEGS} fitKey={`${side}-${o?.symbol ?? ''}`} height={280} spec={spec} step={180} start="sameDay" bars={125} />
           </div>
         )

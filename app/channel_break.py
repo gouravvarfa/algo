@@ -1407,6 +1407,7 @@ class Runner:
         if mono - self._pin_at > 30:
             self._pin_at = mono
             self._pin(today)
+            self._warm_charts(now)
         if is_open:
             if (self._need is not None and not self._hist_ok(today) and mono - self._hist_at > HIST_RETRY_SECONDS
                     and now >= self._need + dt.timedelta(seconds=63)):
@@ -1505,6 +1506,49 @@ class Runner:
             return
         self._opt_cache[tok] = (time.monotonic(), rows, {r[0]: r for r in rows}, rows[-1][0])
 
+    def _ensure_opt(self, tok: str, now: dt.datetime, feed, tmap=None, conv=None):
+        """An option's minutes from the candle API, asked in the background when the live ones do not cover the day (after a restart, or
+        a strike subscribed late) and the last ask is OPT_REFRESH old: the cache entry as it stands now."""
+        if tmap is None:
+            tmap, conv = chart_candles.tick_minutes(feed, tok)
+        open_m = dt.datetime.combine(now.date(), SESSION_OPEN)
+        hit = self._opt_cache.get(tok)
+        if tmap.get(conv(open_m)) is None and (hit is None or time.monotonic() - hit[0] > OPT_REFRESH):
+            self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
+            self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
+        return hit
+
+    def _warm_charts(self, now: dt.datetime) -> None:
+        """The option charts' minutes asked AHEAD, every 30 s with _pin, so a page opened after a restart or after the strike moved finds
+        the whole day in memory at once (owner, 23 Dec 2026: "dekhna data turant aana chahiye"): the CALL / PUT of both tabs and Option
+        Selling's hedges as the page shows them now, and the open trades' own options. Only a background ask; the loop never waits."""
+        b, feed = self._book, self.feed
+        today = now.date()
+        if b is None or feed is None or b["day"] != today:
+            return
+        toks: set[str] = set()
+        atm = self._chart_atm(today)
+        if atm is not None:
+            for ot in ("CE", "PE"):
+                c = b["strikes"].get(atm, {}).get(ot)
+                if c is not None:
+                    toks.add(str(c.token))
+            # Option Selling: the CALL a break DOWN sells (and its hedge), the PUT a break UP sells (and its hedge)
+            for brk, ot in (("PUT", "CE"), ("CALL", "PE")):
+                for k in spread_strikes(b["keys"], atm, brk) or ():
+                    c = b["strikes"].get(k, {}).get(ot)
+                    if c is not None:
+                        toks.add(str(c.token))
+        for u in self.book.state().get("users", {}).values():
+            p = u.get("position")
+            if p and p.get("src", ANGEL) == self.source:
+                toks.add(str(p["token"]))
+            sp = (u.get("sell") or {}).get("position")
+            if sp and sp.get("src", ANGEL) == self.source:
+                toks.update((str(sp["sell"]["token"]), str(sp["hedge"]["token"])))
+        for tok in sorted(toks):
+            self._ensure_opt(tok, now, feed)
+
     def _opt_again_soon(self, tok: str) -> None:
         old = self._opt_cache.get(tok)
         self._opt_cache[tok] = (time.monotonic() - OPT_REFRESH + OPT_RETRY, *(old[1:] if old else ([], {}, None)))
@@ -1514,17 +1558,13 @@ class Runner:
         most every 10 minutes and only when the live ones do not cover the day); the API's minutes are the record before the newest one it
         gave, the live ones after it and wherever it has none. Kept between polls."""
         today = now.date()
-        open_m = dt.datetime.combine(today, SESSION_OPEN)
         tmap, conv = chart_candles.tick_minutes(feed, tok)
 
         def live(k, tmap=tmap, conv=conv):
             v = tmap.get(conv(k)) if k.date() == today else None
             return (k, v[0], v[1], v[2], v[3]) if v is not None else None
 
-        hit = self._opt_cache.get(tok)
-        if live(open_m) is None and (hit is None or time.monotonic() - hit[0] > OPT_REFRESH):
-            self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
-            self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
+        hit = self._ensure_opt(tok, now, feed, tmap, conv)
         rmap, rlast = (hit[2], hit[3]) if hit else (_NO_ROWS, None)
         rkey = (id(hit[1]), len(hit[1]), rlast) if hit else None          # the candle API's copy these candles came from
 
@@ -1568,8 +1608,10 @@ class Runner:
         atm = self._chart_atm(today)                                  # held near the halfway mark: the charts do not flip between strikes
         out = []
         def hedge_text(sym: str, tok: str, k) -> str:
+            # the hedge's own 3-minute chart too, shown now, before any trade (owner, 23 Dec 2026: "selling me jab hedge buy karega tab
+            # uska chart bhi aana chahiye", "matlab abhi hi aajaye uss strike ka chart")
             return (',"hedge":{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"strike":' + json.dumps(k)
-                    + ',"ltp":' + self._ltp_text(tok) + "}")
+                    + ',"ltp":' + self._ltp_text(tok) + ',"candles":' + self._opt_json(tok, now, feed) + "}")
 
         for side, ot in (("CALL", "CE"), ("PUT", "PE")):
             hedge = ""

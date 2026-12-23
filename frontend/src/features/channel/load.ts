@@ -6,6 +6,13 @@ export type Book = 'buy' | 'sell'
 
 export const CHANNEL_KEY = ['channel-break'] as const
 export const SELL_KEY = ['channel-break', 'sell'] as const
+export const bookKey = (b: Book) => (b === 'sell' ? SELL_KEY : CHANNEL_KEY)
+
+/** The tab last picked, kept in this browser: the page opens on it and lib/warm.ts fetches its data ahead. */
+export const BOOK_KEY = 'channel.book'
+export const savedBook = (): Book => {
+  try { return localStorage.getItem(BOOK_KEY) === 'sell' ? 'sell' : 'buy' } catch { return 'buy' }   // private window: Option Buying
+}
 
 interface Delta { keys?: { hist: string; trades: string }; candles15_hist?: unknown[] | null; trades?: unknown[] | null }
 
@@ -13,7 +20,7 @@ interface Delta { keys?: { hist: string; trades: string }; candles15_hist?: unkn
  * this browser already holds: an unchanged one comes back as null and the copy in hand is kept (a poll is ~40 KB instead of ~120 KB).
  * Shared with lib/warm.ts (fetched ahead). */
 export async function loadChannel<T extends Delta>(qc: QueryClient, book: Book = 'buy'): Promise<T> {
-  const prev = qc.getQueryData<T>(book === 'sell' ? SELL_KEY : CHANNEL_KEY)
+  const prev = qc.getQueryData<T>(bookKey(book))
   const k = prev?.keys
   const qs = [book === 'sell' ? 'b=sell' : '', k ? `h=${encodeURIComponent(k.hist)}&t=${encodeURIComponent(k.trades)}` : ''].filter(Boolean).join('&')
   const d = await get<T>('/api/channel-break' + (qs ? `?${qs}` : ''))

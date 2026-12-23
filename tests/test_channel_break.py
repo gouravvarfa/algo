@@ -529,6 +529,7 @@ def test_the_page_shows_each_tab_its_own_book(tmp_path, monkeypatch):
     assert sell["count"] == 1 and sell["booked"] == 227.5 and sell["net"] == round(227.5 - 160.0, 2)          # the P&L never mixed
     assert sell["options"]["PUT"]["symbol"] == "NIFTY 150 PE" and sell["options"]["PUT"]["held"] and sell["options"]["PUT"]["hedge"]["symbol"] == "NIFTY 50 PE"
     assert sell["options"]["CALL"]["symbol"] == "NIFTY 250 CE" and sell["options"]["CALL"]["hedge"]["symbol"] == "NIFTY 350 CE"
+    assert all(isinstance(sell["options"][s]["hedge"]["candles"], list) for s in ("CALL", "PUT"))         # the hedge's own chart, shown now
     assert buy["options"]["CALL"]["symbol"] == "NIFTY 200 CE" and "hedge" not in buy["options"]["CALL"]
     assert sell["candles3"] == buy["candles3"] and sell["setups"] == buy["setups"]                             # the same breaks
 
@@ -598,3 +599,42 @@ def test_an_empty_or_failed_option_candle_ask_keeps_the_minutes_and_asks_again_s
     r.src.engine = Engine(pd.DataFrame({"open": [1.0, 2.0], "high": [1.5, 2.5], "low": [0.5, 1.5], "close": [1.2, 2.2]}, index=idx))
     asyncio.run(r._load_opt("P150", 1))
     assert [x[0] for x in r._opt_cache["P150"][1]] == [T(9, 15), T(9, 17)] and again_in() > cb.OPT_REFRESH - 5
+
+
+def test_the_option_charts_minutes_are_asked_ahead_for_both_tabs_and_not_again_within_10_minutes(tmp_path, monkeypatch):
+    # owner, 23 Dec 2026: "matlab abhi hi aajaye uss strike ka chart", "dekhna data turant aana chahiye": the CALL / PUT of both tabs, Option
+    # Selling's hedges and this runner's open trades are asked from the candle API before any page opens; the loop never waits for it
+    import asyncio
+    import json
+    import pandas as pd
+
+    monkeypatch.setattr(cb, "HEDGE_GAP", 100.0)
+    r, feed = _runner(tmp_path, strikes=WIDE)
+    r.index_tok = "I"
+    asked = []
+    df = pd.DataFrame({"open": [1.0], "high": [1.5], "low": [0.5], "close": [1.2]}, index=pd.DatetimeIndex([pd.Timestamp(T(9, 15))]))
+
+    class Engine:
+        async def _candles(self, _exch, tok, *_a, **_k):
+            asked.append(tok)
+            return df
+
+    r.src.engine = Engine()
+    st = r.book.state()
+    st["users"] = {"a": {"enabled": True, "position": {"token": "C300"}},                                   # an open trade here: its option too
+                   "b": {"sell": {"position": {"src": "sahi", "sell": {"token": "P100"}, "hedge": {"token": "P50"}}}}}   # Sahi's runner's
+    feed.push("I", 205, T(11, 40))                                    # ATM 200
+
+    async def go():
+        r._warm_charts(T(11, 40))
+        await asyncio.sleep(0.05)
+        r._warm_charts(T(11, 41))                                     # a minute later: nothing is asked again
+        await asyncio.sleep(0.05)
+
+    asyncio.run(go())
+    # Option Buying: the 200 CALL / PUT; Option Selling: a break down sells the 250 CALL (hedge 350), a break up the 150 PUT (hedge 50)
+    assert sorted(asked) == ["C200", "C250", "C300", "C350", "P150", "P200", "P50"]
+    hedge = json.loads(r.option_charts_json(T(11, 41), "sell"))["CALL"]["hedge"]
+    assert hedge["symbol"] == "NIFTY 350 CE" and hedge["candles"]                                          # in hand when the page opens
+    r._book = None
+    r._warm_charts(T(11, 42))                                         # no contracts yet (a fresh start): nothing to ask, no error

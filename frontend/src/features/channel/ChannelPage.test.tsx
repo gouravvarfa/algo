@@ -61,6 +61,9 @@ describe('Channel Break tabs (owner, 23 Dec 2026: "option buying" / "option sell
     expect(steps('UP')).toEqual(['1Buy hedge300 pts lowerPUT 25,350₹21.00', '2Sell1 strike under the ATMPUT 25,650₹100.00'])   // the hedge first, then the sold one
     expect(steps('DOWN')).toEqual(['1Buy hedge300 pts higherCALL 26,050₹13.00', '2Sell1 strike over the ATMCALL 25,750₹90.00'])
     expect(screen.getByText('1) Buy back the sold option → 2) Sell the hedge')).toBeInTheDocument()
+    expect(screen.getByText('HEDGE CALL · 3 MIN')).toBeInTheDocument()                // the hedges' own charts, before any trade
+    expect(screen.getByText('HEDGE PUT · 3 MIN')).toBeInTheDocument()
+    expect(screen.getAllByText('CALL 26,050')).toHaveLength(2)                     // in the rules and over its own chart
     expect(screen.getByText('1) Hedge bought')).toBeInTheDocument()
     expect(screen.getByText('2) Sold')).toBeInTheDocument()
     expect(screen.getAllByText('₹22,750').length).toBeGreaterThan(0)                 // its own booked P&L, not Option Buying's

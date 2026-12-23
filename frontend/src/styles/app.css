@@ -171,6 +171,17 @@ label.field input, label.field select { text-transform: none; letter-spacing: 0;
 .cbr-facts dd { margin: 0; font-size: 13.5px; line-height: 1.55; }
 .cbr-facts .ord { display: block; color: var(--text-secondary); }
 .cbrules .cbr-foot { margin: 12px 0 0; padding-top: 10px; border-top: 1px dashed var(--border); }
+/* the option charts' header: one line that never wraps, prices of a fixed width, so a tick never moves the chart under it up or down
+   (owner, 23 Dec 2026: "number chal rahe hai ... uski wajah se poora chart uppar niche horaha hai") */
+.cbopts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 16px; }
+.cbcol { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-content: start; }
+.cbopts > *, .cbcol > * { min-width: 0; }
+.cbopt-h { display: flex; align-items: center; gap: 8px; margin: 0; white-space: nowrap; overflow: hidden; }
+.cbbadge { flex: none; color: #fff; border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.cbopt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cbpx { display: inline-block; min-width: 9ch; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cbopt-h .cbpx { margin-left: auto; font-size: 14px; font-weight: 600; }
+.cbopt-sub { margin: 4px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lnchip small { color: var(--text-muted); }
 .lnchip.r { color: #dc2626; border-color: color-mix(in srgb, #dc2626 45%, var(--border)); background: color-mix(in srgb, #dc2626 8%, var(--bg-surface)); }
 .lnchip.s { color: #16a34a; border-color: color-mix(in srgb, #16a34a 45%, var(--border)); background: color-mix(in srgb, #16a34a 8%, var(--bg-surface)); }

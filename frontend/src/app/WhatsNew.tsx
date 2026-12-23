@@ -6,6 +6,15 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-23-hedge-charts',
+    title: "What's new",
+    items: [
+      'Option Selling: the hedge CALL and the hedge PUT have their own 3-minute charts now, under the option each one protects, before any trade.',
+      'The chart headers stay still: a moving price no longer pushes a chart up and down.',
+      'The option charts are ready when the page opens: their candles are fetched ahead, and so is the other tab.',
+    ],
+  },
+  {
     id: '2026-12-23-cleaner-rules',
     title: "What's new",
     items: [
