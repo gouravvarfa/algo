@@ -1,0 +1,70 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// a chart that takes any call (jsdom has no canvas); the pushed ticks are off
+vi.mock('lightweight-charts', () => {
+  const any = (): unknown => new Proxy(() => any(), { get: (_t, k) => (k === 'then' ? undefined : any()), apply: () => any() })
+  return { createChart: () => any() }
+})
+vi.mock('../../lib/stream', () => ({ stream: { subscribe: () => () => {}, tick: () => undefined }, useLiveTicks: () => ({ ticks: {}, status: 'off' }), fresh: () => false }))
+
+import ChannelPage from './ChannelPage'
+
+const rules = { run_greens: 3, run_points: 60, rr: 2, last_break: '14:30', exit_at: '15:15', delta: 0.5, sell_otm: 50, hedge_gap: 300 }
+const base = { enabled: true, capital: 10_000_000, risk_pct: 1, lot_size: 65, future: { symbol: 'NIFTY29DEC26FUT', ltp: 25760, token: 'F' },
+  lines: [{ price: 25800, touches: 3 }, { price: 25600, touches: 4 }], setups: [], live_channels: [], signal_log: [], log: [], candles15: [], candles15_hist: [],
+  candles3: [], rules, source: 'Angel One', lines_from: 'test', speed: { boundaries: 1, last_us: 30, max_us: 40, entries: 0 }, keys: { hist: 'h', trades: 't' } }
+const BUY = { ...base, book: 'buy', position: null, booked: 1_000, net: 900, wins: 1, count: 1,
+  trades: [{ id: 'b1', entered: '2026-12-22 10:42:00', exited: '2026-12-22 12:42:00', kind: '1R', side: 'CALL', symbol: 'NIFTY 25700 CE', entry: 120, exit: 121,
+    fut_entry: 25757.5, fut_exit: 25870.6, lots: 1, qty: 1_000, why: 'TARGET 1:2', pnl: 1_000, charges: 50, slippage: 50 }],
+  options: { CALL: { symbol: 'NIFTY 25700 CE', token: 'C0', ltp: 120, held: false, candles: [] }, PUT: { symbol: 'NIFTY 25700 PE', token: 'P0', ltp: 110, held: false, candles: [] } } }
+const SELL = { ...base, book: 'sell', booked: 22_750, net: 20_000, wins: 1, count: 1,
+  position: { entered: '2026-12-23 10:42:00', kind: '1R', setup: '2026-12-23 10:00', side: 'CALL', type: 'PE', fut_entry: 25757.5, stop: 25700, target: 25870,
+    lots: 89, qty: 5785, risk_rs: 99_550, fut: 25760, open_pnl: 5_000, credit: 81.4, margin_rs: 4_237_351, max_loss_rs: 1_264_977,
+    sell: { symbol: 'NIFTY 25650 PE', token: 'P1', strike: 25650, entry: 103.1, ltp: 100 }, hedge: { symbol: 'NIFTY 25350 PE', token: 'P2', strike: 25350, entry: 21.7, ltp: 21 } },
+  trades: [{ id: 's1', entered: '2026-12-22 10:42:00', exited: '2026-12-22 12:42:00', kind: '1R', side: 'CALL', type: 'PE', symbol: 'NIFTY 25650 PE',
+    hedge_symbol: 'NIFTY 25350 PE', entry: 81.4, exit: 77.5, sell_entry: 103.1, sell_exit: 98.0, hedge_entry: 21.7, hedge_exit: 20.5, fut_entry: 25757.5,
+    fut_exit: 25870.6, lots: 89, qty: 5785, why: 'TARGET 1:2', pnl: 22_750, charges: 1_500, slippage: 1_250 }],
+  options: { CALL: { symbol: 'NIFTY 25750 CE', token: 'C1', ltp: 90, held: false, candles: [], hedge: { symbol: 'NIFTY 26050 CE', token: 'C2', ltp: 13 } },
+    PUT: { symbol: 'NIFTY 25650 PE', token: 'P1', ltp: 100, held: true, candles: [], hedge: { symbol: 'NIFTY 25350 PE', token: 'P2', ltp: 21 } } } }
+
+const ok = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))
+
+describe('Channel Break tabs (owner, 23 Dec 2026: "option buying" / "option selling", "dono ke P&L alag alag")', () => {
+  const calls: { url: string; method: string; body?: string }[] = []
+  beforeEach(() => {
+    calls.length = 0
+    localStorage.clear()
+    vi.spyOn(globalThis, 'fetch').mockImplementation((u, init) => {
+      calls.push({ url: String(u), method: init?.method ?? 'GET', body: init?.body as string | undefined })
+      return ok(String(u).includes('b=sell') || (init?.body && String(init.body).includes('"sell"')) ? SELL : BUY)
+    })
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  it('opens on Option Buying with its rules big on top, and Option Selling shows its own rules, legs and P&L', async () => {
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ChannelPage /></QueryClientProvider>)
+    expect(await screen.findByRole('heading', { name: /Option Buying · ATM CALL \/ PUT/ })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Option Buying' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByText(/BUY the ATM CALL/)).toBeInTheDocument()
+    expect(screen.getAllByText('₹1,000').length).toBeGreaterThan(0)                  // Option Buying's booked P&L
+    expect(calls.every((c) => !c.url.includes('b=sell'))).toBe(true)
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Option Selling' }))
+    expect(await screen.findByRole('heading', { name: /Option Selling · directional hedge/ })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Option Selling' })).toHaveAttribute('aria-selected', 'true')
+    expect(calls.some((c) => c.url.includes('b=sell'))).toBe(true)
+    expect(screen.getByText(/1\) BUY the PUT 300 pts lower \(hedge\)/)).toBeInTheDocument()   // the hedge first ...
+    expect(screen.getByText(/2\) SELL the PUT 1 strike under the ATM/)).toBeInTheDocument()   // ... then the option sold
+    expect(screen.getByText('1) Hedge bought')).toBeInTheDocument()
+    expect(screen.getByText('2) Sold')).toBeInTheDocument()
+    expect(screen.getAllByText('₹22,750').length).toBeGreaterThan(0)                 // its own booked P&L, not Option Buying's
+    expect(screen.queryByText('₹1,000')).toBeNull()
+    expect(localStorage.getItem('channel.book')).toBe('sell')
+
+    fireEvent.click(screen.getByRole('button', { name: /Switch Option Selling OFF/ }))
+    await waitFor(() => expect(calls.some((c) => c.method === 'POST')).toBe(true))
+    expect(JSON.parse(calls.find((c) => c.method === 'POST')!.body!)).toEqual({ enabled: false, book: 'sell' })
+  })
+})

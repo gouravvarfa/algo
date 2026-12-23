@@ -156,7 +156,7 @@ class _Src:
 STRIKES = (100.0, 150.0, 200.0, 250.0, 300.0)
 
 
-def _runner(tmp_path, name="angel", feed=None):
+def _runner(tmp_path, name="angel", feed=None, strikes=STRIKES):
     feed = feed or _Feed()
     r = cb.Runner(_Src(feed, name), book=cb.Book(tmp_path / f"{name}.json"))
     r.fut = {"symbol": "NIFTY29DEC26FUT", "token": "F", "expiry": "2026-12-29", "lot_size": 65}
@@ -164,7 +164,7 @@ def _runner(tmp_path, name="angel", feed=None):
     r.atr15, r.lines, r.hist15, r._day = 20.0, [], [], D
     ex = dt.date(2026, 12, 29)
     strikes = {k: {"CE": cb.Opt(f"NIFTY {k:.0f} CE", f"C{k:.0f}", k, ex, "CE", 65), "PE": cb.Opt(f"NIFTY {k:.0f} PE", f"P{k:.0f}", k, ex, "PE", 65)}
-               for k in STRIKES}
+               for k in strikes}
     r._book = {"day": D, "expiry": ex, "strikes": strikes, "keys": sorted(strikes)}
     feed.listeners.append(r._on_tick)
     return r, feed
@@ -174,13 +174,14 @@ def _minutes(m3):
     return [(b["t"] + dt.timedelta(minutes=k), b["open"], b["high"], b["low"], b["close"]) for b in m3 for k in range(3)]
 
 
-def _play(r, feed, st, mins, opt=100.0, every_tick=True):
-    """Each 1-minute bar as four ticks of the future (open, high, low, close at :00.2, :15, :30, :45) and the options once a minute;
-    step() right after each tick, as the loop does when a tick wakes it. Then one tick of the next minute closes the last candle."""
+def _play(r, feed, st, mins, opt=100.0, every_tick=True, strikes=STRIKES, prices=None):
+    """Each 1-minute bar as four ticks of the future (open, high, low, close at :00.2, :15, :30, :45) and the options once a minute
+    (`prices`: token -> price, else `opt`); step() right after each tick, as the loop does when a tick wakes it. Then one tick of the next
+    minute closes the last candle."""
     for (t, o, h, l, c) in mins:
-        for k in STRIKES:
-            feed.push(f"C{k:.0f}", opt, t)
-            feed.push(f"P{k:.0f}", opt, t)
+        for k in strikes:
+            for tok in (f"C{k:.0f}", f"P{k:.0f}"):
+                feed.push(tok, (prices or {}).get(tok, opt), t)
         for sec, px in ((0.2, o), (15, h), (30, l), (45, c)):
             ts = t + dt.timedelta(seconds=sec)
             feed.push("F", px, ts)
@@ -386,3 +387,147 @@ def test_tick_loads_the_day_in_the_background_and_manages_open_trades_meanwhile(
     a = asyncio.run(go())
     assert a["position"] is None and a["trades"][0]["why"] == "NEXT DAY" and a["trades"][0]["exit"] == 90.0
     assert r._day == D and r._fut_tok == "F" and r.index_tok == "I" and r._book["keys"] == [200.0] and r.lines_from == "test candles"
+
+
+# ------------------------------------------------------------------------------------------------------------------ Option Selling (rule 7)
+def test_black_and_implied_vol_round_trip():
+    t = 4 / 365
+    for cp, k in (("PE", 25650.0), ("PE", 25350.0), ("CE", 25750.0), ("CE", 26050.0)):
+        px = cb.black(25700.0, k, 0.12, t, cp)
+        assert abs(cb.implied_vol(px, 25700.0, k, t, cp) - 0.12) < 1e-6
+    assert abs(cb.black(25700.0, 25700.0, 0.12, t, "CE") - cb.black(25700.0, 25700.0, 0.12, t, "PE")) < 1e-9   # parity at the forward
+    assert cb.implied_vol(0.0, 25700.0, 25650.0, t, "PE") is None
+    assert cb.implied_vol(90.0, 25700.0, 25800.0, t, "PE") is None              # under its intrinsic (100): no vol gives it
+
+
+def test_the_strike_sold_is_one_out_of_the_money_and_the_hedge_300_beyond_it():
+    keys = [float(k) for k in range(25000, 26601, 50)]
+    assert cb.spread_strikes(keys, 25700.0, "CALL") == (25650.0, 25350.0)   # a break up: PUTs under the price
+    assert cb.spread_strikes(keys, 25700.0, "PUT") == (25750.0, 26050.0)    # a break down: CALLs over it
+    assert cb.spread_strikes(keys, 25050.0, "CALL") is None                 # nothing listed under the strike sold: never sold naked
+    sparse = [25300.0, 25400.0, 25500.0, 25600.0, 25650.0, 25700.0, 25750.0]
+    assert cb.spread_strikes(sparse, 25700.0, "CALL") == (25650.0, 25300.0)  # no 25350 listed: the nearest, the farther one on a tie
+    assert cb.spread_strikes([25600.0, 25700.0], 25700.0, "CALL") is None    # no 25650 to sell
+
+
+def test_the_spread_is_sized_so_the_stop_costs_the_set_risk():
+    t, fwd, cp = 4 / 365, 25700.0, "PE"
+    sp, hp = cb.black(fwd, 25650.0, 0.12, t, cp), cb.black(fwd, 25350.0, 0.13, t, cp)
+    z = cb.spread_sizing(10_000_000, 1.0, 60.0, "CALL", sp, hp, 25650.0, 25350.0, fwd, t, 65, 25690.0)
+    loss = (cb.black(fwd - 60, 25650.0, 0.12, t, cp) - sp) - (cb.black(fwd - 60, 25350.0, 0.13, t, cp) - hp)
+    assert abs(z["loss_pts"] - loss) < 0.01 and 0.25 * 60 < loss < 0.5 * 60   # each leg repriced with its own implied vol
+    assert z["lots"] == int(100_000 // (z["loss_pts"] * 65)) and 98_000 < z["risk_rs"] <= 100_000 and z["qty"] == z["lots"] * 65
+    assert z["credit"] == round(sp - hp, 2) and not z["margin_capped"]
+    assert abs(z["margin_rs"] - z["lots"] * (300 - (sp - hp) + 0.03 * 25690.0) * 65) < 1.0
+    fb = cb.spread_sizing(10_000_000, 1.0, 60.0, "CALL", sp, 0.0, 25650.0, 25350.0, fwd, t, 65, 25690.0)
+    assert fb["lots"] == 100_000 // (0.5 * 60 * 65) and fb["iv"][1] is None  # no implied vol of a leg: 0.5 x the stop points
+    none = cb.spread_sizing(10_000_000, 1.0, 60.0, "CALL", 20.0, 25.0, 25650.0, 25350.0, fwd, t, 65, 25690.0)
+    assert none["lots"] == 0 and "no sensible credit" in none["why"]
+    small = cb.spread_sizing(1_000_000, 10.0, 60.0, "CALL", sp, hp, 25650.0, 25350.0, fwd, t, 65, 25690.0)
+    assert small["margin_capped"] and small["margin_rs"] <= 1_000_000 and small["lots"] < 100_000 // (small["loss_pts"] * 65)
+
+
+WIDE = tuple(float(k) for k in range(50, 401, 50))
+PRICES = {"P150": 8.0, "P50": 0.5, "C200": 100.0, "C250": 9.0, "C350": 0.6}
+DOWN = {"C200": 9.0, "C300": 0.6}                                         # a break down at 150: sell the 200 CALL, hedge the 300
+
+
+def test_option_selling_takes_the_same_break_hedge_first_with_its_own_book_and_pnl(tmp_path, monkeypatch):
+    monkeypatch.setattr(cb, "HEDGE_GAP", 100.0)                               # the toy strikes are 50 .. 400
+    r, feed = _runner(tmp_path, strikes=WIDE)
+    m3, t = _pullback(190.0)
+    st = _state(SETUP, {"a": {"enabled": True}})                            # Option Buying on: Option Selling is made on too
+    _play(r, feed, st, _minutes(m3), strikes=WIDE, prices=PRICES)
+    a = st["users"]["a"]
+    s = st["signal"]["setups"][0]
+    assert s["state"] == "CALL entry" and s["sell_state"] == "CALL entry" and r.stats["entries"] == 1 and r.stats["sell_entries"] == 1
+    assert a["position"]["symbol"] == "NIFTY 200 CE"                       # Option Buying: the ATM CALL, as before
+    p = a["sell"]["position"]
+    assert p["side"] == "CALL" and p["type"] == "PE" and p["sell"]["symbol"] == "NIFTY 150 PE" and p["hedge"]["symbol"] == "NIFTY 50 PE"
+    assert p["sell"]["entry"] == 8.0 and p["hedge"]["entry"] == 0.5 and p["credit"] == 7.5 and p["lots"] >= 1 and p["risk_rs"] <= 100_000
+    assert p["stop"] == a["position"]["stop"] and p["target"] == a["position"]["target"]   # the same exits, read on the future
+    msg = a["sell"]["log"][0]["msg"]
+    assert msg.index("1) BUY NIFTY 50 PE") < msg.index("2) SELL NIFTY 150 PE")             # the hedge is bought first
+    assert {"P150", "P50"} <= r.src.pinned
+    feed.push("C200", 80.0, T(10, 3, s=5))
+    feed.push("P150", 20.0, T(10, 3, s=5))
+    feed.push("P50", 1.0, T(10, 3, s=5))
+    feed.push("F", p["stop"] - 0.5, T(10, 3, s=5))                          # the future falls through the stop: both books leave
+    r.step(st, T(10, 3, s=5.05))
+    bt, sl = a["trades"], a["sell"]["trades"]
+    assert a["position"] is None and a["sell"]["position"] is None and len(bt) == 1 and len(sl) == 1
+    assert bt[0]["pnl"] == round(-20.0 * bt[0]["qty"], 2)                   # Option Buying's P&L ...
+    assert sl[0]["why"] == "STOP" and sl[0]["pts"] == -11.5 and sl[0]["pnl"] == round(-11.5 * sl[0]["qty"], 2)   # ... and Option Selling's
+    assert sl[0]["slippage"] == 2 * sl[0]["qty"] and sl[0]["charges"] > 0 and sl[0]["entry"] == 7.5 and sl[0]["exit"] == 19.0
+    out = a["sell"]["log"][0]["msg"]
+    assert out.startswith("EXIT STOP") and out.index("1) BUY back NIFTY 150 PE") < out.index("2) SELL NIFTY 50 PE")
+
+
+def test_option_selling_runs_on_its_own_switch_and_never_without_the_hedge(tmp_path, monkeypatch):
+    monkeypatch.setattr(cb, "HEDGE_GAP", 100.0)
+    r, feed = _runner(tmp_path, strikes=WIDE)
+    m3, _ = _pullback(150.0)                                                # a break DOWN: sell the CALL over the ATM, hedge higher
+    st = _state(SETUP, {"a": {"enabled": False, "sell": {"enabled": True}}})
+    _play(r, feed, st, _minutes(m3), strikes=WIDE, prices=DOWN)
+    a = st["users"]["a"]
+    s = st["signal"]["setups"][0]
+    assert a["position"] is None and s["state"] == "PUT break (nobody switched on)"
+    p = a["sell"]["position"]
+    assert p["side"] == "PUT" and p["type"] == "CE" and p["sell"]["symbol"] == "NIFTY 200 CE" and p["hedge"]["symbol"] == "NIFTY 300 CE"
+    (tmp_path / "x").mkdir()
+    r2, feed2 = _runner(tmp_path / "x", strikes=WIDE)
+    st2 = _state(SETUP, {"a": {"enabled": False, "sell": {"enabled": True}}})
+    _play(r2, feed2, st2, _minutes(m3[:-1]), strikes=WIDE, prices=DOWN)
+    feed2.push("C300", 0.6, T(10, 2), recv=time.time() - 30)                # the hedge's price is 30 s old at the break
+    for (t0, o, h, l, c) in _minutes(m3[-1:]):
+        for sec, px in ((0.2, o), (15, h), (30, l), (45, c)):
+            feed2.push("F", px, t0 + dt.timedelta(seconds=sec))
+    feed2.push("C200", 9.0, T(10, 3))
+    feed2.push("F", 150.0, T(10, 3, s=0.2))
+    r2.step(st2, T(10, 3, s=0.25))
+    s2 = st2["signal"]["setups"][0]
+    assert st2["users"]["a"]["sell"]["position"] is None and s2["sell_state"].startswith("PUT break: no live price")
+
+
+def test_the_selling_exit_waits_for_both_legs(tmp_path):
+    r, feed = _runner(tmp_path, strikes=WIDE)
+    pos = {"entered": "2026-12-22 10:03:00", "side": "CALL", "type": "PE", "stop": 180.0, "target": 210.0, "qty": 650, "lots": 10, "src": "angel",
+           "sell": {"symbol": "NIFTY 150 PE", "token": "P150", "strike": 150.0, "entry": 8.0},
+           "hedge": {"symbol": "NIFTY 50 PE", "token": "P50", "strike": 50.0, "entry": 0.5}}
+    st = _state(None, {"a": {"enabled": False, "sell": {"enabled": True, "position": pos}}})
+    cb.user_state(st, "a")
+    feed.push("P150", 3.0, T(15, 15, s=1))
+    r.step(st, T(15, 15, s=1.05))
+    b = st["users"]["a"]["sell"]
+    assert b["position"]["exit_due"] == "15:15" and "NIFTY 50 PE" in b["log"][0]["msg"]   # the hedge has no price yet: nothing leaves alone
+    feed.push("P50", 0.2, T(15, 15, s=2))
+    r.step(st, T(15, 15, s=2.05))
+    assert b["position"] is None and b["trades"][0]["pnl"] == round(((8.0 - 3.0) + (0.2 - 0.5)) * 650, 2) and st["users"]["a"]["trades"] == []
+
+
+def test_the_page_shows_each_tab_its_own_book(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    monkeypatch.setattr(cb, "HEDGE_GAP", 100.0)
+    r, feed = _runner(tmp_path, strikes=WIDE)
+    m3, _ = _pullback(190.0)
+    st = r.book.state()
+    st.update(_state(SETUP, {"a": {"enabled": True}}))
+    _play(r, feed, st, _minutes(m3), strikes=WIDE, prices=PRICES)
+    u = st["users"]["a"]
+    u["sell"]["trades"] = [{"id": "s1", "entered": "2026-12-19 10:00:00", "exited": "2026-12-19 11:00:00", "kind": "1R", "side": "CALL", "type": "PE",
+                            "symbol": "NIFTY 150 PE", "hedge_symbol": "NIFTY 50 PE", "entry": 7.5, "exit": 4.0, "fut_entry": 1.0, "fut_exit": 2.0,
+                            "lots": 1, "qty": 65, "why": "15:15", "pnl": 227.5, "charges": 30.0, "slippage": 130.0}]
+
+    async def go():
+        return (json.loads(cb.page_json(st, u, r, T(10, 4), book="sell")), json.loads(cb.page_json(st, u, r, T(10, 4))))
+
+    sell, buy = asyncio.run(go())
+    assert sell["book"] == "sell" and buy["book"] == "buy" and sell["enabled"] and buy["enabled"]
+    assert sell["position"]["sell"]["symbol"] == "NIFTY 150 PE" and sell["position"]["hedge"]["ltp"] == 0.5 and sell["position"]["open_pnl"] is not None
+    assert buy["position"]["symbol"] == "NIFTY 200 CE" and buy["count"] == 0 and buy["booked"] == 0
+    assert sell["count"] == 1 and sell["booked"] == 227.5 and sell["net"] == round(227.5 - 160.0, 2)          # the P&L never mixed
+    assert sell["options"]["PUT"]["symbol"] == "NIFTY 150 PE" and sell["options"]["PUT"]["held"] and sell["options"]["PUT"]["hedge"]["symbol"] == "NIFTY 50 PE"
+    assert sell["options"]["CALL"]["symbol"] == "NIFTY 250 CE" and sell["options"]["CALL"]["hedge"]["symbol"] == "NIFTY 350 CE"
+    assert buy["options"]["CALL"]["symbol"] == "NIFTY 200 CE" and "hedge" not in buy["options"]["CALL"]
+    assert sell["candles3"] == buy["candles3"] and sell["setups"] == buy["setups"]                             # the same breaks

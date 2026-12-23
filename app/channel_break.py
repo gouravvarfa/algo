@@ -21,6 +21,12 @@ Rules (as researched with the owner on the futures chart, 22 Dec 2026)
      a break while a trade is open is not taken.
   6. Size: risk % of the capital (default 1 % of Rs 1 crore): lots = risk / (DELTA x stop points x lot), never more than the capital pays
      for in premium.
+  7. Option Selling (owner, 23 Dec 2026: "directional hedging", "usme hame time decay ka paisa bhi milega", "dono ke P&L alag alag rahe"):
+     a second paper book on the SAME breaks, shown as its own tab. A break up -> SELL the PUT one strike under the ATM and BUY the PUT
+     HEDGE_GAP points lower (the hedge); a break down -> SELL the CALL one strike over the ATM and BUY the CALL HEDGE_GAP points higher.
+     Same stop / 1:2 target / 15:15 on the future; same risk % of the capital = the spread's loss at the stop (Black-76 with each leg's
+     implied vol), never more lots than an estimated margin the capital covers. Its own switch, position, trades, log and P&L, never mixed
+     with Option Buying's. Decided right after the buying entries, so Option Buying's decision time is unchanged.
 
 Data source (owner, 22 Dec 2026: "sahi par bhi option chain aani chahiye agar sahi wala option choose ho or angel one par angel one se sab
 aaye"): one runner per market-data source. A person whose data source is Sahi (app/data_source.py) is traded by the Sahi runner: the NIFTY
@@ -68,6 +74,10 @@ GAP_SECONDS = 10.0             # no tick of the future for this long inside the 
 LIVE_FROM = dt.time(9, 15, 1)  # the day's first tick of the future by then: the live minutes are complete from the open
 HIST_RETRY_SECONDS = 30.0      # today's minutes are asked from the candle API at most this often while they are needed
 PIN_STRIKES = 5                # strikes each side of the ATM kept subscribed: their live price is in memory when a break comes
+# Option Selling (rule 7)
+SELL_OTM = 50.0                # the strike sold: one strike out of the money (the PUT under the ATM on a break up, the CALL over it on a break down)
+HEDGE_GAP = 300.0              # the hedge bought: this many points farther out than the strike sold
+EXPOSURE_PCT = 3.0             # margin estimate (the cap on lots): the spread's most loss + this % of NIFTY on the sold leg (exposure margin)
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 _M1, _M3, _M15 = dt.timedelta(minutes=1), dt.timedelta(minutes=3), dt.timedelta(minutes=15)
 
@@ -327,6 +337,106 @@ def est_costs(entry: float, exit_: float, qty: int) -> dict:
     return {"charges": round(charges, 2), "slippage": round(1.0 * qty, 2)}
 
 
+# ---- Option Selling (rule 7): pure, tested
+def _ncdf(x: float) -> float:
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
+
+
+def black(fwd: float, k: float, vol: float, t: float, cp: str) -> float:
+    """Black-76 price of a CE / PE on the forward `fwd`, `t` years to go (no discounting over a few days)."""
+    if t <= 0 or vol <= 0:
+        return max(0.0, fwd - k) if cp == "CE" else max(0.0, k - fwd)
+    v = vol * math.sqrt(t)
+    d1 = (math.log(fwd / k) + 0.5 * v * v) / v
+    d2 = d1 - v
+    return fwd * _ncdf(d1) - k * _ncdf(d2) if cp == "CE" else k * _ncdf(-d2) - fwd * _ncdf(-d1)
+
+
+def implied_vol(px: float, fwd: float, k: float, t: float, cp: str) -> float | None:
+    """The vol at which black() gives `px` (0.5 % .. 300 %), or None when no vol gives it (a price at / under its intrinsic). Newton's
+    steps from the price curve's turning point (they close in from one side, a few steps: ~10 µs); bisection if they ever leave the range."""
+    if not (px > 0 and fwd > 0 and k > 0 and t > 0):
+        return None
+    if px <= (max(0.0, fwd - k) if cp == "CE" else max(0.0, k - fwd)) or black(fwd, k, 3.0, t, cp) < px:
+        return None
+    lf, st = math.log(fwd / k), math.sqrt(t)
+    vol = math.sqrt(2.0 * abs(lf) / t) if abs(lf) > 1e-4 else math.sqrt(2.0 * math.pi / t) * px / fwd
+    vol = min(max(vol, 0.01), 3.0)
+    for _ in range(12):
+        v = vol * st
+        d1 = (lf + 0.5 * v * v) / v
+        d2 = d1 - v
+        diff = (fwd * _ncdf(d1) - k * _ncdf(d2) if cp == "CE" else k * _ncdf(-d2) - fwd * _ncdf(-d1)) - px
+        if abs(diff) < 1e-7:
+            return vol
+        vega = fwd * math.exp(-0.5 * d1 * d1) * st / math.sqrt(2.0 * math.pi)
+        nv = vol - diff / vega if vega > 1e-10 else -1.0
+        if not 0.005 <= nv <= 3.0:
+            break
+        vol = nv
+    lo, hi = 0.005, 3.0
+    for _ in range(36):
+        mid = 0.5 * (lo + hi)
+        if black(fwd, k, mid, t, cp) < px:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def spread_strikes(keys: list[float], atm: float, side: str) -> tuple[float, float] | None:
+    """(strike sold, hedge strike) for a break to `side`, from the sorted listed strikes: CALL (up) -> PUTs, one strike under the ATM and the
+    hedge HEDGE_GAP under that; PUT (down) -> CALLs, one strike over the ATM and the hedge HEDGE_GAP over that. The hedge is the listed strike
+    nearest that point, always farther out than the strike sold."""
+    sgn = -1.0 if side == "CALL" else 1.0
+    ks = atm + sgn * SELL_OTM
+    i = bisect.bisect_left(keys, ks)
+    if i >= len(keys) or keys[i] != ks:
+        return None
+    target = ks + sgn * HEDGE_GAP
+    j = bisect.bisect_left(keys, target)
+    cands = [keys[x] for x in (j - 1, j) if 0 <= x < len(keys) and ((keys[x] < ks) if sgn < 0 else (keys[x] > ks))]
+    if not cands:
+        nxt = i - 1 if sgn < 0 else i + 1
+        return (ks, keys[nxt]) if 0 <= nxt < len(keys) else None
+    return ks, min(cands, key=lambda k: abs(k - target))
+
+
+def spread_sizing(capital: float, risk_pct: float, fut_pts: float, side: str, sell_px: float, hedge_px: float, k_sell: float, k_hedge: float,
+                  fwd: float, t: float, lot: int, spot: float) -> dict:
+    """Lots of a directional hedge (rule 7) so that the future reaching the stop costs risk % of the capital: each leg repriced (Black-76,
+    its own implied vol) with the future moved to the stop at once; without an implied vol, DELTA x stop points. Never more lots than an
+    estimated margin the capital covers (the spread's most loss + EXPOSURE_PCT % of NIFTY on the sold leg)."""
+    budget = capital * risk_pct / 100.0
+    cp = "PE" if side == "CALL" else "CE"
+    credit = sell_px - hedge_px
+    most = abs(k_sell - k_hedge) - credit                   # the most a unit can lose: the hedge reached
+    out = {"lots": 0, "qty": 0, "risk_rs": 0.0, "budget": round(budget, 2), "credit": round(credit, 2), "loss_pts": None, "margin_rs": 0.0,
+           "max_loss_rs": 0.0, "margin_capped": False, "iv": [None, None], "why": None}
+    if credit <= 0 or most <= 0:
+        out["why"] = f"no sensible credit (sell {sell_px:,.2f}, hedge {hedge_px:,.2f})"
+        return out
+    move = -fut_pts if side == "CALL" else fut_pts        # the stop is against the break
+    iv_s, iv_h = implied_vol(sell_px, fwd, k_sell, t, cp), implied_vol(hedge_px, fwd, k_hedge, t, cp)
+    if iv_s is not None and iv_h is not None and fwd + move > 0:
+        loss = (black(fwd + move, k_sell, iv_s, t, cp) - sell_px) - (black(fwd + move, k_hedge, iv_h, t, cp) - hedge_px)
+    else:
+        loss = DELTA * fut_pts
+    loss = min(max(loss, 0.01), most)
+    per_lot = loss * lot
+    m_lot = (most + EXPOSURE_PCT / 100.0 * spot) * lot
+    by_risk = math.floor(budget / per_lot)
+    by_margin = math.floor(capital / m_lot) if m_lot > 0 else by_risk
+    lots = max(0, min(by_risk, by_margin))
+    out.update({"lots": lots, "qty": lots * lot, "risk_rs": round(lots * per_lot, 2), "loss_pts": round(loss, 2), "margin_rs": round(lots * m_lot, 2),
+                "max_loss_rs": round(lots * lot * most, 2), "margin_capped": by_margin < by_risk,
+                "iv": [round(iv_s, 4) if iv_s is not None else None, round(iv_h, 4) if iv_h is not None else None]})
+    if lots < 1:
+        out["why"] = (f"a stop {fut_pts:,.2f} future points away loses {loss:,.2f} a unit: more than {risk_pct:g}% for 1 lot" if by_risk < 1
+                      else "the estimated margin of 1 lot is more than the capital")
+    return out
+
+
 def pick_expiry(expiries: list[dt.date], today: dt.date) -> dt.date | None:
     fut = sorted(e for e in expiries if e > today)
     return fut[0] if fut else None
@@ -365,7 +475,22 @@ def user_state(st: dict, uid: str) -> dict:
     u.setdefault("position", None)
     u.setdefault("trades", [])
     u.setdefault("log", [])
+    sell_book(u)
     return u
+
+
+def sell_book(u: dict) -> dict:
+    """A person's Option Selling book (rule 7): its own switch, position, trades and log; its P&L is never mixed with Option Buying's (the
+    person's own top-level book). Made switched on when Option Buying is on (owner, 23 Dec 2026: "isko set kardo"). Paper only."""
+    b = u.get("sell")
+    if b is None:
+        b = u["sell"] = {"enabled": bool(u.get("enabled", False)), "position": None, "trades": [], "log": []}
+    else:
+        b.setdefault("enabled", False)
+        b.setdefault("position", None)
+        b.setdefault("trades", [])
+        b.setdefault("log", [])
+    return b
 
 
 def note(u: dict, msg: str, now: dt.datetime) -> None:
@@ -618,7 +743,7 @@ class Runner:
         self._opt_cache: dict[str, tuple[float, list]] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._fails: dict[str, float] = {}
-        self.stats = {"boundaries": 0, "last_us": None, "max_us": 0, "entries": 0}
+        self.stats = {"boundaries": 0, "last_us": None, "max_us": 0, "entries": 0, "sell_entries": 0, "sell_last_us": None}
         # the page (page_json): its candles and texts kept between polls, never on the trading path
         self._pg_c15 = chart_candles.Day(15, SESSION_OPEN, SESSION_CLOSE)
         self._pg_c3 = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
@@ -901,31 +1026,43 @@ class Runner:
         return changed
 
     def _exits(self, users: list, now: dt.datetime, today: dt.date) -> bool:
-        """This runner's open paper trades (also of a person who switched off): read on the future, filled at the option's live price."""
+        """This runner's open paper trades (also of a person who switched off), Option Buying's and Option Selling's: read on the future,
+        filled at the options' live prices."""
         changed = False
         fut = None
         for _uid, u in users:
-            p = u.get("position")
-            if not p or p.get("src", ANGEL) != self.source:
-                continue
-            if fut is None:
-                fut = self.live_ltp(self._fut_tok, today)
-            why = p.get("exit_due") or (exit_reason(p, fut, now) if fut is not None else None)
-            if not why and now.time() >= EXIT_AT:
-                why = "15:15"
-            if not why and p["entered"][:10] != today.isoformat():
-                why = "NEXT DAY"
-            if not why:
-                continue
-            fill = self.live_ltp(p["token"], today)
-            if fill is None:
-                if p.get("exit_due") != why:
-                    p["exit_due"] = why
-                    note(u, f"exit ({why}) waits for a live price of {p['symbol']}", now)
-                    changed = True
-                continue
-            self._close(u, now, fill, why, fut)
-            changed = True
+            for p, b in ((u.get("position"), None), ((u.get("sell") or {}).get("position"), u.get("sell"))):
+                if not p or p.get("src", ANGEL) != self.source:
+                    continue
+                if fut is None:
+                    fut = self.live_ltp(self._fut_tok, today)
+                why = p.get("exit_due") or (exit_reason(p, fut, now) if fut is not None else None)
+                if not why and now.time() >= EXIT_AT:
+                    why = "15:15"
+                if not why and p["entered"][:10] != today.isoformat():
+                    why = "NEXT DAY"
+                if not why:
+                    continue
+                if b is None:
+                    fill = self.live_ltp(p["token"], today)
+                    if fill is None:
+                        if p.get("exit_due") != why:
+                            p["exit_due"] = why
+                            note(u, f"exit ({why}) waits for a live price of {p['symbol']}", now)
+                            changed = True
+                        continue
+                    self._close(u, now, fill, why, fut)
+                else:
+                    fs, fh = self.live_ltp(p["sell"]["token"], today), self.live_ltp(p["hedge"]["token"], today)
+                    if fs is None or fh is None:
+                        if p.get("exit_due") != why:
+                            p["exit_due"] = why
+                            miss = " and ".join(x["symbol"] for x, f in ((p["sell"], fs), (p["hedge"], fh)) if f is None)
+                            note(b, f"exit ({why}) waits for a live price of {miss} (both legs leave together)", now)
+                            changed = True
+                        continue
+                    self._close_sell(b, now, fs, fh, why, fut)
+                changed = True
         return changed
 
     def _judge(self, sig: dict, users: list, m3: list[dict], now: dt.datetime, today: dt.date, a: float, t0: float) -> bool:
@@ -967,32 +1104,69 @@ class Runner:
                     f"{'above' if side == 'CALL' else 'below'} the channel -> {side}")
             late = (now - (br["t"] + _M3)).total_seconds()
             if late > FRESH_SECONDS:
-                s["state"] = f"missed: seen {late:.0f} s after the candle closed"
+                s["state"] = s["sell_state"] = f"missed: seen {late:.0f} s after the candle closed"
                 note(sig, f"{what}; not traded: seen {late:.0f} s late", now)
                 continue
-            if any(u.get("position") and u["position"].get("src", ANGEL) == self.source for _, u in users):
-                s["state"] = "not taken: a trade is open"
-                note(sig, f"{what}; not taken (a trade is open)", now)
-                continue
-            want = [u for uid, u in users if u.get("enabled") and not u.get("position") and self._serves(uid)]
-            if not want:
-                s["state"] = f"{side} break (nobody switched on)"
-                note(sig, f"{what}; nobody on {self.src.label} has Channel Break switched on", now)
-                continue
-            opt = self.option_now(side, today)
-            if opt is None:
-                s["state"] = f"{side} break: no live option price, not taken"
-                note(sig, f"{what}; not taken: no live price of the ATM {side} on {self.src.label}", now)
-                continue
-            for u in want:
-                self._open(u, now, s, br, opt)
-            us = round((time.perf_counter() - t0) * 1e6)
-            ms = round(max(late, 0.0) * 1000)
-            s["state"], s["lag_ms"], s["decide_us"] = f"{side} entry", ms, us
-            self.stats["entries"] += 1
-            note(sig, f"{what}: BUY {opt['symbol']} @ {opt['ltp']:,.2f}; decided {us} µs after the tick that closed the candle "
-                      f"({ms} ms after its close); stop {br['stop']:,.2f}, target {br['target']:,.2f} (future)", now)
+            self._buy_entry(sig, s, br, what, users, now, today, late, t0)     # Option Buying first: its decision time is as before
+            self._sell_entry(sig, s, br, what, users, now, today, t0)          # then Option Selling (rule 7), its own book
         return changed
+
+    def _buy_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, late: float, t0: float) -> None:
+        """Option Buying: the ATM CALL / PUT for everybody switched on (rules 4-6)."""
+        side = br["side"]
+        if any(u.get("position") and u["position"].get("src", ANGEL) == self.source for _, u in users):
+            s["state"] = "not taken: a trade is open"
+            note(sig, f"{what}; not taken (a trade is open)", now)
+            return
+        want = [u for uid, u in users if u.get("enabled") and not u.get("position") and self._serves(uid)]
+        if not want:
+            s["state"] = f"{side} break (nobody switched on)"
+            note(sig, f"{what}; nobody on {self.src.label} has Option Buying switched on", now)
+            return
+        opt = self.option_now(side, today)
+        if opt is None:
+            s["state"] = f"{side} break: no live option price, not taken"
+            note(sig, f"{what}; not taken: no live price of the ATM {side} on {self.src.label}", now)
+            return
+        for u in want:
+            self._open(u, now, s, br, opt)
+        us = round((time.perf_counter() - t0) * 1e6)
+        ms = round(max(late, 0.0) * 1000)
+        s["state"], s["lag_ms"], s["decide_us"] = f"{side} entry", ms, us
+        self.stats["entries"] += 1
+        note(sig, f"{what}: BUY {opt['symbol']} @ {opt['ltp']:,.2f}; decided {us} µs after the tick that closed the candle "
+                  f"({ms} ms after its close); stop {br['stop']:,.2f}, target {br['target']:,.2f} (future)", now)
+
+    def _sell_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, t0: float) -> None:
+        """Option Selling (rule 7): the same break into everybody's selling book (switched on, flat, served here). Both legs need a live
+        price: an option is never sold without its hedge (owner: "hedge proper buy hone chahiye")."""
+        side = br["side"]
+        books = [(uid, sell_book(u), u) for uid, u in users]
+        if any(b["position"] and b["position"].get("src", ANGEL) == self.source for _, b, _ in books):
+            s["sell_state"] = "not taken: a trade is open"
+            if any(b["enabled"] for _, b, _ in books):
+                note(sig, f"{what}; option selling: not taken (a trade is open)", now)
+            return
+        want = [(b, u) for uid, b, u in books if b["enabled"] and not b["position"] and self._serves(uid)]
+        if not want:
+            s["sell_state"] = f"{side} break (nobody switched on)"
+            return
+        sp = self.spread_now(side, today)
+        if sp is None:
+            s["sell_state"] = f"{side} break: no live price of the option to sell or of its hedge, not taken"
+            note(sig, f"{what}; option selling not taken: no live price of the {'PUT' if side == 'CALL' else 'CALL'} to sell or of its hedge "
+                      f"on {self.src.label} (never sold without the hedge)", now)
+            return
+        opened = sum(self._open_sell(b, u, now, s, br, sp) for b, u in want)
+        if not opened:
+            s["sell_state"] = f"{side} break: entry skipped (the size, see the log)"
+            return
+        us = round((time.perf_counter() - t0) * 1e6)
+        s["sell_state"], s["sell_decide_us"] = f"{side} entry", us
+        self.stats["sell_entries"] += 1
+        self.stats["sell_last_us"] = us
+        note(sig, f"{what}: option selling: BUY {sp['hedge']['symbol']} @ {sp['hedge']['entry']:,.2f} (hedge, first), then SELL "
+                  f"{sp['sell']['symbol']} @ {sp['sell']['entry']:,.2f}; decided {us} µs after the tick that closed the candle", now)
 
     def _new_setups(self, sig: dict, now: dt.datetime, today: dt.date, b3: dt.datetime, a: float) -> bool:
         """Setups on the newest closed 15-minute candle (also any the app has not seen yet today, e.g. after a restart)."""
@@ -1079,6 +1253,88 @@ class Runner:
         u["position"] = None
         note(u, f"EXIT {why}: SELL {p['symbol']} @ {fill:,.2f} ({pts:+,.2f}), Rs {tr['pnl']:+,.0f}" + (f"; future {fut:,.2f}" if fut else ""), now)
 
+    # ---- Option Selling (rule 7)
+    def spread_now(self, side: str, today: dt.date) -> dict | None:
+        """The directional hedge for a break to `side` at live prices, from memory: CALL (up) -> SELL the PUT one strike under the ATM + BUY
+        the PUT HEDGE_GAP under it; PUT (down) -> SELL the CALL one strike over the ATM + BUY the CALL HEDGE_GAP over it. None unless both
+        legs have a fresh price."""
+        b = self._book
+        spot = self._spot(today)
+        if b is None or b["day"] != today or spot is None:
+            return None
+        atm = self._nearest(spot)
+        kk = spread_strikes(b["keys"], atm, side) if atm is not None else None
+        if kk is None:
+            return None
+        ot = "PE" if side == "CALL" else "CE"
+        cs, ch = b["strikes"].get(kk[0], {}).get(ot), b["strikes"].get(kk[1], {}).get(ot)
+        if cs is None or ch is None:
+            return None
+        ps, ph = self.live_ltp(cs.token, today, ENTRY_TICK_AGE), self.live_ltp(ch.token, today, ENTRY_TICK_AGE)
+        if ps is None or ph is None:
+            return None
+        return {"type": ot, "sell": {"symbol": cs.symbol, "token": str(cs.token), "strike": kk[0], "entry": ps},
+                "hedge": {"symbol": ch.symbol, "token": str(ch.token), "strike": kk[1], "entry": ph},
+                "expiry": b["expiry"], "lot": cs.lot_size, "spot": spot}
+
+    def _years_fwd(self, now: dt.datetime, fut: float, spot: float, expiry: dt.date) -> tuple[float, float]:
+        """Years to the options' expiry and their forward: the index plus the future's premium in proportion to the time (the future
+        itself when there is no index price)."""
+        year = 365.0 * 86400.0
+        t = max((dt.datetime.combine(expiry, SESSION_CLOSE) - now).total_seconds(), 60.0) / year
+        fwd = fut
+        try:
+            fe = dt.date.fromisoformat(str(self.fut["expiry"])[:10]) if self.fut else None
+        except ValueError:
+            fe = None
+        if fe is not None and spot and spot != fut:
+            tf = max((dt.datetime.combine(fe, SESSION_CLOSE) - now).total_seconds(), 60.0) / year
+            fwd = spot + (fut - spot) * min(1.0, t / tf)
+        return t, fwd
+
+    def _open_sell(self, b: dict, u: dict, now: dt.datetime, s: dict, br: dict, sp: dict) -> int:
+        """One person's directional hedge, in the order a broker needs it: the hedge BOUGHT first, then the option SOLD (paper fills at the
+        live prices). Returns 1 when opened."""
+        today = now.date()
+        fut = self.live_ltp(self._fut_tok, today) or br["entry"]
+        pts = abs(br["entry"] - br["stop"])
+        t, fwd = self._years_fwd(now, fut, sp["spot"], sp["expiry"])
+        z = spread_sizing(u["capital"], u["risk_pct"], pts, br["side"], sp["sell"]["entry"], sp["hedge"]["entry"], sp["sell"]["strike"],
+                          sp["hedge"]["strike"], fwd, t, sp["lot"], sp["spot"])
+        if z["lots"] < 1:
+            note(b, f"entry skipped ({br['side']} break, {s['kind']} {s['t'][11:]}): {z['why']}", now)
+            return 0
+        b["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "kind": s["kind"], "setup": s["t"],
+                         "side": br["side"], "type": sp["type"], "fut_entry": round(fut, 2), "stop": br["stop"], "target": br["target"],
+                         "hedge": dict(sp["hedge"]), "sell": dict(sp["sell"]), "expiry": sp["expiry"].isoformat(), "credit": z["credit"],
+                         "lots": z["lots"], "lot_size": sp["lot"], "qty": z["qty"], "risk_rs": z["risk_rs"], "margin_rs": z["margin_rs"],
+                         "max_loss_rs": z["max_loss_rs"], "iv": z["iv"], "src": self.source}
+        h, x = sp["hedge"], sp["sell"]
+        note(b, f"1) BUY {h['symbol']} @ {h['entry']:,.2f} (hedge)  2) SELL {x['symbol']} @ {x['entry']:,.2f}: {z['lots']} lots ({z['qty']}), "
+                f"credit {z['credit']:,.2f} a unit ({br['side']} break, {s['kind']} {s['t'][11:]}, {self.src.label}); future {fut:,.2f}, stop "
+                f"{br['stop']:,.2f}, target {br['target']:,.2f}; Rs {z['risk_rs']:,.0f} at risk at the stop, margin about Rs {z['margin_rs']:,.0f}", now)
+        self.src.pin({h["token"], x["token"]})
+        return 1
+
+    def _close_sell(self, b: dict, now: dt.datetime, fs: float, fh: float, why: str, fut: float | None) -> None:
+        """Out of a directional hedge, in the safe order: the sold option BOUGHT back first, then the hedge SOLD (paper fills at the live prices)."""
+        p = b["position"]
+        q = p["qty"]
+        se, he = p["sell"]["entry"], p["hedge"]["entry"]
+        pts = round((se - fs) + (fh - he), 2)
+        c1, c2 = est_costs(fs, se, q), est_costs(he, fh, q)        # (bought, sold): the sold leg is bought at the exit, the hedge sold at it
+        tr = {**{k: p.get(k) for k in ("id", "entered", "kind", "setup", "side", "type", "expiry", "fut_entry", "stop", "target", "lots", "qty",
+                                       "risk_rs", "margin_rs", "src")},
+              "symbol": p["sell"]["symbol"], "hedge_symbol": p["hedge"]["symbol"], "sell_entry": se, "sell_exit": round(fs, 2),
+              "hedge_entry": he, "hedge_exit": round(fh, 2), "entry": round(se - he, 2), "exit": round(fs - fh, 2),
+              "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "fut_exit": fut, "why": why, "pts": pts, "pnl": round(pts * q, 2),
+              "charges": round(c1["charges"] + c2["charges"], 2), "slippage": round(c1["slippage"] + c2["slippage"], 2)}
+        b["trades"].insert(0, tr)
+        del b["trades"][500:]
+        b["position"] = None
+        note(b, f"EXIT {why}: 1) BUY back {p['sell']['symbol']} @ {fs:,.2f}  2) SELL {p['hedge']['symbol']} @ {fh:,.2f} (hedge): {pts:+,.2f} a unit, "
+                f"Rs {tr['pnl']:+,.0f}" + (f"; future {fut:,.2f}" if fut else ""), now)
+
     # ---- the loop
     def tick(self, now: dt.datetime) -> None:
         from app.paper_trading.engine import NSE, market_open
@@ -1141,13 +1397,23 @@ class Runner:
         b = self._book
         spot = self._spot(today)
         if b is not None and b["day"] == today and spot is not None and b["keys"]:
-            i = bisect.bisect_left(b["keys"], spot)
-            for k in b["keys"][max(0, i - PIN_STRIKES):i + PIN_STRIKES]:
+            keys = b["keys"]
+            i = bisect.bisect_left(keys, spot)
+            for k in keys[max(0, i - PIN_STRIKES):i + PIN_STRIKES]:
                 toks.update(str(c.token) for c in b["strikes"][k].values())
+            # Option Selling's hedges (HEDGE_GAP beyond the strike sold): the PUTs that far under the price, the CALLs that far over it
+            for at, ot in ((spot - SELL_OTM - HEDGE_GAP, "PE"), (spot + SELL_OTM + HEDGE_GAP, "CE")):
+                for k in keys[bisect.bisect_left(keys, at - 2 * SELL_OTM):bisect.bisect_right(keys, at + 2 * SELL_OTM)]:
+                    c = b["strikes"][k].get(ot)
+                    if c is not None:
+                        toks.add(str(c.token))
         for u in self.book.state().get("users", {}).values():
             p = u.get("position")
             if p and p.get("src", ANGEL) == self.source:
                 toks.add(str(p["token"]))
+            sp = (u.get("sell") or {}).get("position")
+            if sp and sp.get("src", ANGEL) == self.source:
+                toks.update((str(sp["sell"]["token"]), str(sp["hedge"]["token"])))
         if toks:
             self.src.pin(toks)
 
@@ -1199,70 +1465,98 @@ class Runner:
         rows = _rows1(df)
         self._opt_cache[tok] = (time.monotonic(), rows, {r[0]: r for r in rows}, rows[-1][0] if rows else None)
 
-    def option_charts_json(self, now: dt.datetime) -> str:
-        """The ATM CALL and PUT (an open trade's own option for its side), 3-minute premium candles, as JSON text: the live ticks' minutes, the
-        candle API's minutes (asked in the background, at most every 10 minutes and only when the live ones do not cover the day); the API's
-        minutes are the record before the newest one it gave, the live ones after it and wherever it has none. Kept between polls."""
+    def _opt_json(self, tok: str, now: dt.datetime, feed) -> str:
+        """One option's 3-minute premium candles as JSON text: the live ticks' minutes, the candle API's minutes (asked in the background, at
+        most every 10 minutes and only when the live ones do not cover the day); the API's minutes are the record before the newest one it
+        gave, the live ones after it and wherever it has none. Kept between polls."""
         today = now.date()
-        b, feed = self._book, self.feed
-        if b is None or feed is None:
+        open_m = dt.datetime.combine(today, SESSION_OPEN)
+        tmap, conv = chart_candles.tick_minutes(feed, tok)
+
+        def live(k, tmap=tmap, conv=conv):
+            v = tmap.get(conv(k)) if k.date() == today else None
+            return (k, v[0], v[1], v[2], v[3]) if v is not None else None
+
+        hit = self._opt_cache.get(tok)
+        if live(open_m) is None and (hit is None or time.monotonic() - hit[0] > 600):
+            self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
+            self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
+        rmap, rlast = (hit[2], hit[3]) if hit else (_NO_ROWS, None)
+        rkey = (id(hit[1]), len(hit[1]), rlast) if hit else None          # the candle API's copy these candles came from
+
+        def look(k, rmap=rmap, rlast=rlast, live=live):
+            if rlast is not None and k < rlast:
+                r = rmap.get(k)
+                return r if r is not None else live(k)
+            v = live(k)
+            return v if v is not None else rmap.get(k)
+
+        known = self._pg_onew.get(tok)
+        nm = chart_candles.newest_minute(tmap, conv, getattr(feed.latest.get(tok), "exch_ts", None), today, SESSION_CLOSE, known)
+        cand = [m for m in (rlast, known if known is not None and known.date() == today else None, nm) if m is not None]
+        newest = max(cand) if cand else None
+        if newest is not None and newest.date() == today:
+            self._pg_onew[tok] = newest
+        day = newest.date() if newest is not None else today
+        ser = self._pg_opt.get(tok)
+        if ser is None:
+            ser = self._pg_opt[tok] = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
+        return ser.json((day, rkey), day, newest, look)
+
+    def _ltp_text(self, tok: str) -> str:
+        ltp = self.ltp(tok)
+        return json.dumps(ltp) if ltp is not None and math.isfinite(ltp) else "null"
+
+    def option_charts_json(self, now: dt.datetime, book: str = "buy") -> str:
+        """The option charts of a tab, 3-minute premium candles as JSON text {CALL: {...}, PUT: {...}}. Option Buying: the ATM CALL and PUT
+        (an open trade's own option for its side). Option Selling (rule 7): the CALL that a break down sells and the PUT that a break up
+        sells (an open trade's own legs for its side), each with its hedge (symbol, token, price)."""
+        today = now.date()
+        ob, feed = self._book, self.feed
+        if ob is None or feed is None:
             return "{}"
+        sell = book == "sell"
         held = {}
         for u in self.book.state().get("users", {}).values():
-            p = u.get("position")
+            p = (u.get("sell") or {}).get("position") if sell else u.get("position")
             if p and p.get("src", ANGEL) == self.source:
-                held[p["side"]] = p
+                held["CALL" if (p["type"] == "CE" if sell else p["side"] == "CALL") else "PUT"] = p
         spot = self._spot(today)
         if spot is None:
             day = self._chart_day(today)
             n = self._fut_newest(day)
             m = self._minute(n) if n is not None else None
             spot = m[4] if m else (self.hist15[-1]["close"] if self.hist15 else None)
-        open_m = dt.datetime.combine(today, SESSION_OPEN)
+        atm = self._nearest(spot) if spot is not None else None
         out = []
+        def hedge_text(sym: str, tok: str, k) -> str:
+            return (',"hedge":{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"strike":' + json.dumps(k)
+                    + ',"ltp":' + self._ltp_text(tok) + "}")
+
         for side, ot in (("CALL", "CE"), ("PUT", "PE")):
+            hedge = ""
             if side in held:
-                tok, sym = str(held[side]["token"]), held[side]["symbol"]
+                p = held[side]
+                leg = p["sell"] if sell else p
+                tok, sym, k = str(leg["token"]), leg["symbol"], leg.get("strike")
+                if sell:
+                    hedge = hedge_text(p["hedge"]["symbol"], str(p["hedge"]["token"]), p["hedge"].get("strike"))
+            elif sell:
+                kk = spread_strikes(ob["keys"], atm, "PUT" if side == "CALL" else "CALL") if atm is not None else None
+                cs = ob["strikes"].get(kk[0], {}).get(ot) if kk else None
+                ch = ob["strikes"].get(kk[1], {}).get(ot) if kk else None
+                if cs is None or ch is None:
+                    continue
+                tok, sym, k = str(cs.token), cs.symbol, kk[0]
+                hedge = hedge_text(ch.symbol, str(ch.token), kk[1])
             else:
-                k = self._nearest(spot) if spot is not None else None
-                c = b["strikes"].get(k, {}).get(ot) if k is not None else None
+                c = ob["strikes"].get(atm, {}).get(ot) if atm is not None else None
                 if c is None:
                     continue
-                tok, sym = str(c.token), c.symbol
-            tmap, conv = chart_candles.tick_minutes(feed, tok)
-
-            def live(k, tmap=tmap, conv=conv):
-                v = tmap.get(conv(k)) if k.date() == today else None
-                return (k, v[0], v[1], v[2], v[3]) if v is not None else None
-
-            hit = self._opt_cache.get(tok)
-            if live(open_m) is None and (hit is None or time.monotonic() - hit[0] > 600):
-                self._opt_cache[tok] = hit = (time.monotonic(), *(hit[1:] if hit else ([], {}, None)))
-                self._task("opt " + tok, lambda tok=tok: self._load_opt(tok, 1 if now.weekday() < 5 and now.time() >= SESSION_OPEN else 5))
-            rmap, rlast = (hit[2], hit[3]) if hit else (_NO_ROWS, None)
-            rkey = (id(hit[1]), len(hit[1]), rlast) if hit else None          # the candle API's copy these candles came from
-
-            def look(k, rmap=rmap, rlast=rlast, live=live):
-                if rlast is not None and k < rlast:
-                    r = rmap.get(k)
-                    return r if r is not None else live(k)
-                v = live(k)
-                return v if v is not None else rmap.get(k)
-
-            known = self._pg_onew.get(tok)
-            nm = chart_candles.newest_minute(tmap, conv, getattr(feed.latest.get(tok), "exch_ts", None), today, SESSION_CLOSE, known)
-            cand = [m for m in (rlast, known if known is not None and known.date() == today else None, nm) if m is not None]
-            newest = max(cand) if cand else None
-            if newest is not None and newest.date() == today:
-                self._pg_onew[tok] = newest
-            day = newest.date() if newest is not None else today
-            ser = self._pg_opt.get(tok)
-            if ser is None:
-                ser = self._pg_opt[tok] = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
-            arr = ser.json((day, rkey), day, newest, look)
-            ltp = self.ltp(tok)
-            out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"ltp":' + (json.dumps(ltp) if ltp is not None and math.isfinite(ltp) else "null")
-                       + ',"held":' + ("true" if side in held else "false") + ',"candles":' + arr + "}")
+                tok, sym, k = str(c.token), c.symbol, atm
+            arr = self._opt_json(tok, now, feed)
+            out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"strike":' + json.dumps(k)
+                       + ',"ltp":' + self._ltp_text(tok) + ',"held":' + ("true" if side in held else "false") + hedge + ',"candles":' + arr + "}")
         while len(self._opt_cache) > 20:
             self._opt_cache.pop(next(iter(self._opt_cache)))
         while len(self._pg_opt) > 20:
@@ -1271,8 +1565,8 @@ class Runner:
             self._pg_onew.clear()
         return "{" + ",".join(out) + "}"
 
-    def option_charts(self, now: dt.datetime) -> dict:
-        return json.loads(self.option_charts_json(now))
+    def option_charts(self, now: dt.datetime, book: str = "buy") -> dict:
+        return json.loads(self.option_charts_json(now, book))
 
 
 def start(group) -> dict[str, Runner]:
@@ -1296,16 +1590,24 @@ _TRADES: dict[int, tuple] = {}
 _LOGS: dict[int, tuple] = {}
 
 
+def _costs(t: dict) -> dict:
+    """A closed trade's est. costs: kept in an Option Selling trade (two legs), worked out for an Option Buying one."""
+    if "charges" in t:
+        return {"charges": t["charges"], "slippage": t["slippage"]}
+    return est_costs(t["entry"], t["exit"], t["qty"])
+
+
 def _trades_part(u: dict) -> tuple:
-    """(key, JSON text of the newest 200 trades with their est. costs, booked, net, wins, count), written again only after a new trade."""
+    """(key, JSON text of the newest 200 trades with their est. costs, booked, net, wins, count) of one book (a person's Option Buying or
+    their Option Selling), written again only after a new trade."""
     trades = u.get("trades", [])
     sig = (len(trades), trades[0].get("id") if trades else None)
     hit = _TRADES.get(id(u))
     if hit is not None and hit[0] is u and hit[1] == sig:
         return hit[2]
-    rows = [{**t, **est_costs(t["entry"], t["exit"], t["qty"])} for t in trades[:200]]
+    rows = [{**t, **_costs(t)} for t in trades[:200]]
     gross = sum(t["pnl"] for t in trades)
-    costs = sum(c["charges"] + c["slippage"] for c in (est_costs(t["entry"], t["exit"], t["qty"]) for t in trades))
+    costs = sum(c["charges"] + c["slippage"] for c in (_costs(t) for t in trades))
     text = json.dumps(rows, **_JSON)
     out = (hashlib.sha1(text.encode()).hexdigest()[:12], text, round(gross, 2), round(gross - costs, 2), sum(1 for t in trades if t["pnl"] > 0), len(trades))
     if len(_TRADES) > 500:
@@ -1327,25 +1629,37 @@ def _log_text(lg: list, n: int) -> str:
     return text
 
 
-def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_hist: str = "", have_trades: str = "", options: bool = True) -> str:
+def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_hist: str = "", have_trades: str = "", options: bool = True,
+              book: str = "buy") -> str:
     """GET /api/channel-break as JSON text (owner, 23 Dec 2026: "charts turant open hojaye", "market open ho tab koi latency nhi aani chahiye").
     Every open browser asks every 3 s, on the event loop the trading decisions use, so nothing here is made twice: the candles are kept
     between polls, the 15-minute history / trade list / logs are JSON text written once per change, and the text is put together directly
     (no FastAPI walk of every value). A full day's poll: ~39 ms before, well under 1 ms now. `have_hist` / `have_trades`: the keys the
-    browser already holds; an unchanged history or trade list is sent as null and the browser keeps its copy."""
+    browser already holds; an unchanged history or trade list is sent as null and the browser keeps its copy. `book`: "buy" (Option
+    Buying, the person's own book) or "sell" (Option Selling, rule 7): the same lines, setups and candles, that book's switch, position,
+    trades, P&L and log, and its option charts."""
     today = now.date()
+    sell = book == "sell"
+    bk = sell_book(u) if sell else u
     sig = st.get(runner.src.sig_key if runner is not None else "signal") or {}
     live = sig.get("day") == today.isoformat()
     fut = runner.ltp(runner._fut_tok) if runner is not None and runner._fut_tok else None
-    p = u.get("position")
+    p = bk.get("position")
     pos = None
     if p:
         own = RUNNERS.get(p.get("src", ANGEL)) or runner
-        opt = own.ltp(p["token"]) if own is not None else None
-        pos = {**p, "ltp": opt, "fut": fut, "open_pnl": round((opt - p["entry"]) * p["qty"], 2) if opt else None}
-    tkey, ttext, booked, net, wins, count = _trades_part(u)
+        if sell:
+            ls = own.ltp(p["sell"]["token"]) if own is not None else None
+            lh = own.ltp(p["hedge"]["token"]) if own is not None else None
+            pos = {**p, "sell": {**p["sell"], "ltp": ls}, "hedge": {**p["hedge"], "ltp": lh}, "fut": fut,
+                   "open_pnl": round(((p["sell"]["entry"] - ls) + (lh - p["hedge"]["entry"])) * p["qty"], 2) if ls and lh else None}
+        else:
+            opt = own.ltp(p["token"]) if own is not None else None
+            pos = {**p, "ltp": opt, "fut": fut, "open_pnl": round((opt - p["entry"]) * p["qty"], 2) if opt else None}
+    tkey, ttext, booked, net, wins, count = _trades_part(bk)
     hkey, htext, c15, c3 = runner.page_charts(today) if runner is not None else ("", "[]", "[]", "[]")
-    head = {"enabled": u.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"], "lot_size": runner.lot_size if runner else DEFAULT_LOT,
+    head = {"book": "sell" if sell else "buy", "enabled": bk.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"],
+            "lot_size": runner.lot_size if runner else DEFAULT_LOT,
             "source": runner.src.label if runner is not None else "Angel One", "lines_from": runner.lines_from if runner is not None else "",
             "speed": dict(runner.stats) if runner is not None else {},
             "future": {"symbol": runner.fut["symbol"], "ltp": fut, "token": runner._fut_tok} if runner is not None and runner.fut else None,
@@ -1353,26 +1667,26 @@ def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_h
             "live_channels": runner.live_channels() if runner is not None and live else [],
             "position": pos, "booked": booked, "net": net, "wins": wins, "count": count,
             "rules": {"run_greens": RUN_GREENS, "run_points": RUN_POINTS, "rr": RR, "last_break": LAST_BREAK.strftime("%H:%M"),
-                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA},
+                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA, "sell_otm": SELL_OTM, "hedge_gap": HEDGE_GAP},
             "keys": {"hist": hkey, "trades": tkey}}
     opt_text = "{}"
     if options and runner is not None:
         try:
-            opt_text = runner.option_charts_json(now)
+            opt_text = runner.option_charts_json(now, "sell" if sell else "buy")
         except Exception:
             log.exception("channel break option charts")
     return "".join((json.dumps(head, **_JSON)[:-1],
-                    ',"signal_log":', _log_text(sig.get("log") or [], 60), ',"log":', _log_text(u.get("log", []), 100),
+                    ',"signal_log":', _log_text(sig.get("log") or [], 60), ',"log":', _log_text(bk.get("log", []), 100),
                     ',"candles15_hist":', "null" if have_hist and have_hist == hkey else htext,
                     ',"candles15":', c15, ',"candles3":', c3,
                     ',"trades":', "null" if have_trades and have_trades == tkey else ttext,
                     ',"options":', opt_text, "}"))
 
 
-def view(st: dict, u: dict, runner: Runner | None, now: dt.datetime) -> dict:
+def view(st: dict, u: dict, runner: Runner | None, now: dt.datetime, book: str = "buy") -> dict:
     """The page's data as one dict (the settings answer, tests): page_json's content with the 15-minute history and the day's candles in one
     list, without the option charts."""
-    d = json.loads(page_json(st, u, runner, now, options=False))
+    d = json.loads(page_json(st, u, runner, now, options=False, book=book))
     d["candles15"] = (d.pop("candles15_hist") or []) + d["candles15"]
     d.pop("options", None)
     return d

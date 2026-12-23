@@ -6,22 +6,31 @@ import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
 import { FRESH_MS, LiveCandles, NSE_SESSION, candleTarget, linePoints, type Start } from '../../lib/liveCandles'
 import { fresh, stream, useLiveTicks } from '../../lib/stream'
 import { KEEP } from '../../lib/warm'
-import { CHANNEL_KEY, loadChannel } from './load'
+import { CHANNEL_KEY, SELL_KEY, loadChannel, type Book } from './load'
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
 interface Line { price: number; title: string; color: string; dash?: boolean }       // dash: a trade's own line (S / R lines are solid)
 interface Seg { from: number; to: number; a: number; b: number; color: string }
 interface Break { t: string; side: 'CALL' | 'PUT'; entry: number; stop: number; target: number; upper: number; lower: number; start: string; slope: number }
-interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; break?: Break }
-interface Pos { entered: string; kind: string; setup: string; side: string; symbol: string; token?: string; entry: number; fut_entry: number; stop: number; target: number
-  lots: number; qty: number; risk_rs: number; premium_rs: number; ltp: number | null; fut: number | null; open_pnl: number | null; exit_due?: string }
+interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; sell_state?: string; break?: Break }
+interface PosBase { entered: string; kind: string; setup: string; side: 'CALL' | 'PUT'; fut_entry: number; stop: number; target: number
+  lots: number; qty: number; risk_rs: number; fut: number | null; open_pnl: number | null; exit_due?: string }
+/** Option Buying's open trade: the ATM CALL / PUT bought. */
+interface Pos extends PosBase { symbol: string; token?: string; entry: number; premium_rs: number; ltp: number | null }
+interface Leg { symbol: string; token: string; strike: number; entry: number; ltp?: number | null }
+/** Option Selling's open trade: the hedge bought, then the option sold. */
+interface SellPos extends PosBase { type: 'CE' | 'PE'; sell: Leg; hedge: Leg; credit: number; margin_rs: number; max_loss_rs: number }
 interface Trade { id: string; entered: string; exited: string; kind: string; side: string; symbol: string; entry: number; exit: number; fut_entry: number
-  fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number }
-interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null; token?: string } | null
-  lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
-  options?: Record<'CALL' | 'PUT', { symbol: string; token?: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
-  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number }
-  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number }; keys?: { hist: string; trades: string } }
+  fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number
+  type?: string; hedge_symbol?: string; sell_entry?: number; sell_exit?: number; hedge_entry?: number; hedge_exit?: number }
+interface Panel { symbol: string; token?: string; strike?: number; ltp: number | null; held: boolean; candles: Candle[]
+  hedge?: { symbol: string; token?: string; strike?: number; ltp: number | null } }
+interface Data { book?: Book; enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null; token?: string } | null
+  lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | SellPos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
+  options?: Record<'CALL' | 'PUT', Panel>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
+  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number; sell_otm?: number; hedge_gap?: number }
+  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number; sell_entries?: number; sell_last_us?: number | null }
+  keys?: { hist: string; trades: string } }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
@@ -150,6 +159,16 @@ function LivePx({ spec, fallback, render = num }: { spec?: string | null; fallba
   return <>{render(fresh(t) ? t.ltp : fallback)}</>
 }
 
+/** Option Selling's open P&L from both legs' pushed ticks: (sold at - now) + (hedge now - bought at), times the quantity. */
+function SpreadPnl({ p, sellSpec, hedgeSpec }: { p: SellPos; sellSpec: string | null; hedgeSpec: string | null }) {
+  const { ticks } = useLiveTicks([sellSpec, hedgeSpec], !!(sellSpec || hedgeSpec))
+  const tk = (spec: string | null) => (spec ? ticks[spec.slice(spec.indexOf(':') + 1)] : undefined)
+  const a = tk(sellSpec), b = tk(hedgeSpec)
+  const s = fresh(a) ? a.ltp : p.sell.ltp, h = fresh(b) ? b.ltp : p.hedge.ltp
+  const pnl = s != null && h != null ? Math.round(((p.sell.entry - s) + (h - p.hedge.entry)) * p.qty * 100) / 100 : p.open_pnl
+  return <b style={{ fontSize: 20, color: tone(pnl) }}>{rs(pnl)}</b>
+}
+
 /** NSE trading hours on a weekday (IST): the pushed ticks are asked for only then. */
 const nseHours = (ms = Date.now()) => {
   const t = Math.floor(ms / 1000) + 19_800, sod = t % 86400, wd = (Math.floor(t / 86400) + 4) % 7
@@ -159,26 +178,88 @@ const nseHours = (ms = Date.now()) => {
 const STATE: Record<string, string> = { watching: 'watching the 3-min channel' }
 const NO_SEGS: Seg[] = []
 const NO_CANDLES: Candle[] = []
+const BOOK_KEY = 'channel.book'
+
+/** Each tab's rules, big at the top (owner, 23 Dec 2026: "uske rules dikhne chahiye uppar ki yah hoga isme bada bada uppar hi"), with the
+ * options they would trade right now. */
+function Rules({ d, sell }: { d: Data; sell: boolean }) {
+  const r = d.rules
+  const gap = r.hedge_gap ?? 300
+  const risk = rs((d.capital * d.risk_pct) / 100)
+  const call = d.options?.CALL, put = d.options?.PUT
+  const now = (o?: { symbol: string } | null) => (o ? <small> · now {o.symbol}</small> : null)
+  return (
+    <div className="card cbrules">
+      <h2>{sell ? 'Option Selling · directional hedge' : 'Option Buying · ATM CALL / PUT'} <span className="chip">PAPER</span></h2>
+      {sell ? (<>
+        <div className="rule"><b className="up">▲ Break UP</b> (3-min close above the channel):
+          <span className="step">1) BUY the PUT {gap} pts lower (hedge){now(put?.hedge)}</span> → <span className="step">2) SELL the PUT 1 strike under the ATM{now(put)}</span></div>
+        <div className="rule"><b className="down">▼ Break DOWN</b> (3-min close below the channel):
+          <span className="step">1) BUY the CALL {gap} pts higher (hedge){now(call?.hedge)}</span> → <span className="step">2) SELL the CALL 1 strike over the ATM{now(call)}</span></div>
+        <div className="rule"><b>Exit</b> (read on the NIFTY future): stop 1 pt beyond the other side of the channel · target 1:{r.rr} · out {r.exit_at} →
+          <span className="step">1) BUY back the sold option</span> → <span className="step">2) SELL the hedge</span></div>
+        <div className="rule"><b>Size</b>: {risk} ({d.risk_pct}% of the capital) is lost if the stop is hit · time decay is our profit · never sold without the hedge ·
+          one trade at a time · its own trades and P&amp;L</div>
+      </>) : (<>
+        <div className="rule"><b className="up">▲ Break UP</b> (3-min close above the channel): <span className="step">BUY the ATM CALL{now(call)}</span></div>
+        <div className="rule"><b className="down">▼ Break DOWN</b> (3-min close below the channel): <span className="step">BUY the ATM PUT{now(put)}</span></div>
+        <div className="rule"><b>Exit</b> (read on the NIFTY future): stop 1 pt beyond the other side of the channel · target 1:{r.rr} · out {r.exit_at} →
+          <span className="step">SELL the option</span></div>
+        <div className="rule"><b>Size</b>: {risk} ({d.risk_pct}% of the capital) is lost if the stop is hit ({r.delta} × stop points × lot) · one trade at a time ·
+          its own trades and P&amp;L</div>
+      </>)}
+      <div className="sub" style={{ marginTop: 6 }}>Setups on the 15-min {d.future?.symbol ?? 'NIFTY future'}: One Red ({r.run_greens}+ greens, {r.run_points}+ pts, then a red),
+        One Green (the mirror), or a red candle rejected at a resistance → the 3-min channel of that move; entries until {r.last_break}.
+        Both tabs take the same breaks.</div>
+    </div>
+  )
+}
 
 /** Channel Break (owner, 22 Dec 2026): NIFTY future 15-minute setups (One Red, One Green, resistance rejection), the 3-minute channel
- * break picks the side (above = ATM CALL, below = ATM PUT); stop beyond the other side of the channel, 1:2, out 15:15. PAPER only. */
+ * break picks the side. Two tabs on the same breaks (owner, 23 Dec 2026): Option Buying (the ATM CALL / PUT bought) and Option Selling
+ * (the directional hedge: an option sold, its hedge bought first); each its own switch, trades and P&L. PAPER only. */
 export default function ChannelPage() {
+  const [book, setBook] = useState<Book>(() => {
+    try { return localStorage.getItem(BOOK_KEY) === 'sell' ? 'sell' : 'buy' } catch { return 'buy' }
+  })
+  const pick = (b: Book) => {
+    setBook(b)
+    try { localStorage.setItem(BOOK_KEY, b) } catch { /* private window: this visit only */ }
+  }
+  return (
+    <div className="page">
+      <div className="cbtabs" role="tablist">
+        {(['buy', 'sell'] as const).map((b) => (
+          <button key={b} role="tab" aria-selected={book === b} className={book === b ? 'btn primary' : 'btn'} onClick={() => pick(b)}>
+            {b === 'buy' ? 'Option Buying' : 'Option Selling'}</button>))}
+      </div>
+      <Content key={book} book={book} />
+    </div>
+  )
+}
+
+function Content({ book }: { book: Book }) {
   const qc = useQueryClient()
+  const sell = book === 'sell'
   // fetched ahead by lib/warm.ts: the page opens from what is in hand; an unchanged history / trade list is not sent again (./load.ts)
-  const q = useQuery({ queryKey: CHANNEL_KEY, queryFn: () => loadChannel<Data>(qc), refetchInterval: 3_000, retry: false, gcTime: KEEP })
-  const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post('/api/channel-break/settings', b),
+  const q = useQuery({ queryKey: sell ? SELL_KEY : CHANNEL_KEY, queryFn: () => loadChannel<Data>(qc, book), refetchInterval: 3_000, retry: false, gcTime: KEEP })
+  const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post('/api/channel-break/settings', { ...b, book }),
     onSuccess: () => qc.invalidateQueries({ queryKey: CHANNEL_KEY }) })
   const [cap, setCap] = useState('')
   const [risk, setRisk] = useState('')
   const d = q.data
   const c15 = useMemo(() => (d ? [...(d.candles15_hist ?? []), ...d.candles15] : []), [d?.candles15_hist, d?.candles15])
-  if (q.isError && !d) return <div className="page"><div className="card"><h2>Channel Break</h2><p className="sub">Could not load. Please refresh.</p></div></div>
-  if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
-  const p = d.position
+  if (q.isError && !d) return <div className="card"><h2>Channel Break</h2><p className="sub">Could not load. Please refresh.</p></div>
+  if (!d) return <div className="skeleton" style={{ height: 140 }} />
+  const bp = sell ? null : (d.position as Pos | null)             // Option Buying's open trade
+  const sp = sell ? (d.position as SellPos | null) : null         // Option Selling's
+  const p: PosBase | null = bp ?? sp
   // pushed ticks in NSE hours (Angel One's or Sahi's, as the page's data source): the charts and prices move with every tick
   const tickOn = nseHours()
   const futSpec = tickOn && d.future?.token ? `NFO:${d.future.token}` : null
-  const optSpec = tickOn && p?.token ? `NFO:${p.token}` : null
+  const optSpec = tickOn && bp?.token ? `NFO:${bp.token}` : null
+  const sellSpec = tickOn && sp?.sell.token ? `NFO:${sp.sell.token}` : null
+  const hedgeSpec = tickOn && sp?.hedge.token ? `NFO:${sp.hedge.token}` : null
   const segs: Seg[] = []
   const last = d.future?.ltp ?? c15[c15.length - 1]?.close ?? 0
   // the lines named from the price outward (owner, 23 Dec 2026: "proper pata chalna chahiye ki kaha line mark kari hai"): R1 the nearest
@@ -189,8 +270,8 @@ export default function ChannelPage() {
   // the 3-minute chart: the same 15-minute lines; its scale takes in the nearest resistance above and support below the price (owner, 23 Dec)
   const above = named.find((l) => l.name === 'R1')
   const below = named.find((l) => l.name === 'S1')
-  const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: `${p.side} ${p.lots} lots`, color: '#2563eb', dash: true }, { price: p.stop, title: 'SL', color: '#6b7280', dash: true },
-    { price: p.target, title: '1:2', color: '#0a8a58', dash: true }] : []
+  const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: sp ? `SELL ${sp.type === 'PE' ? 'PUT' : 'CALL'} ${p.lots} lots` : `${p.side} ${p.lots} lots`, color: '#2563eb', dash: true },
+    { price: p.stop, title: 'SL', color: '#6b7280', dash: true }, { price: p.target, title: '1:2', color: '#0a8a58', dash: true }] : []
   for (const c of d.live_channels ?? []) {
     const from = ts(c.start), to = ts(c.t) + 180 * 6, m = (to - from) / 180
     const atEnd = (v: number) => v + c.slope * 6
@@ -201,25 +282,21 @@ export default function ChannelPage() {
     const b = shown.break, from = ts(b.start), to = ts(b.t), m = (to - from) / 180
     segs.push({ from, to, a: b.upper - b.slope * m, b: b.upper, color: '#9333ea' }, { from, to, a: b.lower - b.slope * m, b: b.lower, color: '#9333ea' })
   }
+  const name = sell ? 'Option Selling' : 'Option Buying'
 
   return (
-    <div className="page">
+    <>
       {q.isError && <div className="alert">Connection lost: showing the last data, trying again every 3 seconds.</div>}
+      <Rules d={d} sell={sell} />
       <div className="card" style={{ borderLeft: '4px solid #7c3aed' }}>
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
-          <div>
-            <h2 style={{ margin: 0 }}>Channel Break · NIFTY Future · ATM Call / Put · PAPER</h2>
-            <div className="sub">15-min setups on {d.future?.symbol ?? 'the NIFTY future'}: One Red ({d.rules.run_greens}+ greens, {d.rules.run_points}+ pts, then a red), One Green (the mirror), or a red candle
-              rejected at a resistance → on 3-min candles the channel of that move: a close above it = BUY the ATM CALL, below = BUY the ATM PUT (until {d.rules.last_break}) ·
-              stop 1 pt beyond the other side of the channel, target 1:{d.rules.rr} (on the future) · out {d.rules.exit_at} · one trade at a time ·
-              lots = {d.risk_pct}% of capital ÷ ({d.rules.delta} × stop points × lot)</div>
-          </div>
+          <h2 style={{ margin: 0 }}>Channel Break · NIFTY Future · {name} · PAPER</h2>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
-            {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
+            {d.enabled ? `Switch ${name} OFF` : `Switch ${name} ON (paper)`}</button>
         </div>
         <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
           <div><div className="sub">{d.future?.symbol ?? 'Future'}</div><b style={{ fontSize: 20 }}><LivePx spec={futSpec} fallback={d.future?.ltp} /></b></div>
-          <div><div className="sub">Booked (paper)</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
+          <div><div className="sub">Booked (paper, {name})</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
           <div><div className="sub">Net of est. costs</div><b style={{ color: tone(d.net) }}>{rs(d.net)}</b></div>
           <div><div className="sub">Trades / wins</div><b>{d.count} / {d.wins}</b></div>
           <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
@@ -227,7 +304,7 @@ export default function ChannelPage() {
           <div><div className="sub">Decision at a candle close</div><b>{d.speed?.last_us != null ? `${d.speed.last_us.toLocaleString('en-IN')} µs` : '–'}</b>
             {d.speed?.max_us ? <span className="sub"> (max {d.speed.max_us.toLocaleString('en-IN')} µs)</span> : null}</div>
           <div>
-            <div className="sub">Capital (risk per trade {rs(d.capital * d.risk_pct / 100)})</div>
+            <div className="sub">Capital, both tabs (risk per trade {rs(d.capital * d.risk_pct / 100)})</div>
             <div className="row" style={{ gap: 6 }}>
               <input className="input" style={{ width: 130 }} placeholder={String(d.capital)} value={cap} onChange={(e) => setCap(e.target.value.replace(/[^0-9]/g, ''))} />
               <input className="input" style={{ width: 70 }} placeholder={`${d.risk_pct}%`} value={risk} onChange={(e) => setRisk(e.target.value.replace(/[^0-9.]/g, ''))} />
@@ -238,24 +315,47 @@ export default function ChannelPage() {
         </div>
       </div>
 
-      {p && (
+      {bp && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>Open trade (paper)</h3>
+          <h3 style={{ marginTop: 0 }}>Open trade (paper) · option buying</h3>
           <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
-            <div><div className="sub">Side</div><b style={{ color: p.side === 'CALL' ? 'var(--success)' : 'var(--danger)' }}>{p.side}</b></div>
-            <div><div className="sub">Option</div><b>{p.symbol}</b></div>
-            <div><div className="sub">Bought</div><b>{p.entered.slice(11, 16)} @ {num(p.entry)}</b></div>
-            <div><div className="sub">Now</div><b><LivePx spec={optSpec} fallback={p.ltp} /></b></div>
-            <div><div className="sub">Lots (qty)</div><b>{p.lots} ({p.qty})</b></div>
-            <div><div className="sub">Future in / now</div><b>{num(p.fut_entry)} / <LivePx spec={futSpec} fallback={p.fut} /></b></div>
-            <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(p.stop)}</b></div>
-            <div><div className="sub">Target 1:2 (future)</div><b>{num(p.target)}</b></div>
-            <div><div className="sub">Setup</div><b>{p.kind} {p.setup.slice(11)}</b></div>
-            <div><div className="sub">Open P&amp;L</div><LivePx spec={optSpec} fallback={p.ltp} render={(v) => {
-              const pnl = v != null ? Math.round((v - p.entry) * p.qty * 100) / 100 : p.open_pnl
+            <div><div className="sub">Side</div><b style={{ color: bp.side === 'CALL' ? 'var(--success)' : 'var(--danger)' }}>{bp.side}</b></div>
+            <div><div className="sub">Option</div><b>{bp.symbol}</b></div>
+            <div><div className="sub">Bought</div><b>{bp.entered.slice(11, 16)} @ {num(bp.entry)}</b></div>
+            <div><div className="sub">Now</div><b><LivePx spec={optSpec} fallback={bp.ltp} /></b></div>
+            <div><div className="sub">Lots (qty)</div><b>{bp.lots} ({bp.qty})</b></div>
+            <div><div className="sub">Future in / now</div><b>{num(bp.fut_entry)} / <LivePx spec={futSpec} fallback={bp.fut} /></b></div>
+            <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(bp.stop)}</b></div>
+            <div><div className="sub">Target 1:2 (future)</div><b>{num(bp.target)}</b></div>
+            <div><div className="sub">Setup</div><b>{bp.kind} {bp.setup.slice(11)}</b></div>
+            <div><div className="sub">Open P&amp;L</div><LivePx spec={optSpec} fallback={bp.ltp} render={(v) => {
+              const pnl = v != null ? Math.round((v - bp.entry) * bp.qty * 100) / 100 : bp.open_pnl
               return <b style={{ fontSize: 20, color: tone(pnl) }}>{rs(pnl)}</b>
             }} /></div>
-            {p.exit_due && <div className="sub" style={{ color: 'var(--danger)' }}>Exit ({p.exit_due}) waits for an option price</div>}
+            {bp.exit_due && <div className="sub" style={{ color: 'var(--danger)' }}>Exit ({bp.exit_due}) waits for an option price</div>}
+          </div>
+        </div>
+      )}
+
+      {sp && (
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Open trade (paper) · option selling</h3>
+          <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
+            <div><div className="sub">Break</div><b style={{ color: sp.side === 'CALL' ? 'var(--success)' : 'var(--danger)' }}>{sp.side === 'CALL' ? '▲ UP' : '▼ DOWN'}</b></div>
+            <div><div className="sub">1) Hedge bought</div><b>{sp.hedge.symbol}</b>
+              <div className="sub">@ {num(sp.hedge.entry)} · now <LivePx spec={hedgeSpec} fallback={sp.hedge.ltp} /></div></div>
+            <div><div className="sub">2) Sold</div><b>{sp.sell.symbol}</b>
+              <div className="sub">@ {num(sp.sell.entry)} · now <LivePx spec={sellSpec} fallback={sp.sell.ltp} /></div></div>
+            <div><div className="sub">Credit a unit</div><b>{num(sp.credit)}</b></div>
+            <div><div className="sub">In at</div><b>{sp.entered.slice(11, 16)}</b></div>
+            <div><div className="sub">Lots (qty)</div><b>{sp.lots} ({sp.qty})</b></div>
+            <div><div className="sub">Future in / now</div><b>{num(sp.fut_entry)} / <LivePx spec={futSpec} fallback={sp.fut} /></b></div>
+            <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(sp.stop)}</b></div>
+            <div><div className="sub">Target 1:2 (future)</div><b>{num(sp.target)}</b></div>
+            <div><div className="sub">At risk at the stop · margin (est.)</div><b>{rs(sp.risk_rs)} · {rs(sp.margin_rs)}</b></div>
+            <div><div className="sub">Setup</div><b>{sp.kind} {sp.setup.slice(11)}</b></div>
+            <div><div className="sub">Open P&amp;L</div><SpreadPnl p={sp} sellSpec={sellSpec} hedgeSpec={hedgeSpec} /></div>
+            {sp.exit_due && <div className="sub" style={{ color: 'var(--danger)' }}>Exit ({sp.exit_due}) waits for a price of both options</div>}
           </div>
         </div>
       )}
@@ -280,8 +380,23 @@ export default function ChannelPage() {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>
       {(['CALL', 'PUT'] as const).map((side) => {
         const o = d.options?.[side]
-        const lines: Line[] = p && p.side === side ? [{ price: p.entry, title: `BUY ${p.lots} lots`, color: '#2563eb', dash: true }] : []
         const spec = tickOn && o?.token ? `NFO:${o.token}` : null
+        if (sell) {
+          // Option Selling: the CALL a break DOWN sells / the PUT a break UP sells, with the hedge bought first (header)
+          const held = sp && sp.type === (side === 'CALL' ? 'CE' : 'PE') ? sp : null
+          const lines: Line[] = held ? [{ price: held.sell.entry, title: `SOLD ${held.lots} lots`, color: '#dc2626', dash: true }] : []
+          const hspec = tickOn && o?.hedge?.token ? `NFO:${o.hedge.token}` : null
+          return (
+            <div className="card" key={side}>
+              <h3 style={{ margin: 0 }}><span style={{ background: side === 'CALL' ? '#dc2626' : '#16a34a', color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13 }}>
+                SELL {side} · 3 MIN</span>{o ? <>{o.symbol}{o.held ? ' (open trade)' : ''}<LivePx spec={spec} fallback={o.ltp} render={(v) => (v != null ? ` · ${num(v)}` : '')} /></> : 'loading…'}</h3>
+              <p className="sub" style={{ margin: '4px 0 0' }}>sold on a break {side === 'CALL' ? '▼ DOWN' : '▲ UP'} · hedge bought first: {o?.hedge ? <b>{o.hedge.symbol}</b> : '–'}
+                {o?.hedge ? <LivePx spec={hspec} fallback={o.hedge.ltp} render={(v) => (v != null ? ` · ${num(v)}` : '')} /> : null}</p>
+              <Chart candles={o?.candles ?? NO_CANDLES} lines={lines} segs={NO_SEGS} fitKey={`s${side}-${o?.symbol ?? ''}`} height={280} spec={spec} step={180} start="sameDay" bars={125} />
+            </div>
+          )
+        }
+        const lines: Line[] = bp && bp.side === side ? [{ price: bp.entry, title: `BUY ${bp.lots} lots`, color: '#2563eb', dash: true }] : []
         return (
           <div className="card" key={side}>
             <h3 style={{ margin: 0 }}><span style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626', color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13 }}>
@@ -297,22 +412,40 @@ export default function ChannelPage() {
         {d.setups.length === 0 ? <p className="sub">None yet: waiting for a One Red, a One Green or a rejection at a resistance on the 15-minute future.</p> : (
           <div style={{ overflowX: 'auto' }}>
             <table className="table">
-              <thead><tr><th>15-min candle</th><th>Setup</th><th>High / low</th><th>State</th><th>3-min break</th><th>Side</th><th>Stop / target (future)</th></tr></thead>
-              <tbody>{d.setups.map((s) => (
-                <tr key={s.t + s.kind}>
-                  <td>{s.t.slice(11)}</td><td>{s.kind}</td><td>{num(s.high)} / {num(s.low)}</td><td>{STATE[s.state] ?? s.state}</td>
-                  <td>{s.break ? `${s.break.t.slice(11)} close ${num(s.break.entry)}` : '–'}</td>
-                  <td style={{ color: s.break?.side === 'PUT' ? 'var(--danger)' : 'var(--success)', fontWeight: 700 }}>{s.break?.side ?? '–'}</td>
-                  <td>{s.break ? `${num(s.break.stop)} / ${num(s.break.target)}` : '–'}</td></tr>))}</tbody>
+              <thead><tr><th>15-min candle</th><th>Setup</th><th>High / low</th><th>State ({name})</th><th>3-min break</th><th>Side</th><th>Stop / target (future)</th></tr></thead>
+              <tbody>{d.setups.map((s) => {
+                const state = sell ? (s.sell_state ?? s.state) : s.state
+                return (
+                  <tr key={s.t + s.kind}>
+                    <td>{s.t.slice(11)}</td><td>{s.kind}</td><td>{num(s.high)} / {num(s.low)}</td><td>{STATE[state] ?? state}</td>
+                    <td>{s.break ? `${s.break.t.slice(11)} close ${num(s.break.entry)}` : '–'}</td>
+                    <td style={{ color: s.break?.side === 'PUT' ? 'var(--danger)' : 'var(--success)', fontWeight: 700 }}>{s.break ? (sell ? (s.break.side === 'CALL' ? '▲ sell PUT' : '▼ sell CALL') : s.break.side) : '–'}</td>
+                    <td>{s.break ? `${num(s.break.stop)} / ${num(s.break.target)}` : '–'}</td></tr>)
+              })}</tbody>
             </table>
           </div>
         )}
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>History (paper)</h3>
-        <p className="sub" style={{ margin: '6px 0 0' }}>{d.count} trades · {d.wins} wins · booked <b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b> · net of est. costs <b style={{ color: tone(d.net) }}>{rs(d.net)}</b></p>
-        {d.trades.length === 0 ? <p className="sub">No trade yet.</p> : (
+        <h3 style={{ marginTop: 0 }}>History (paper) · {name}</h3>
+        <p className="sub" style={{ margin: '6px 0 0' }}>{d.count} trades · {d.wins} wins · booked <b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b> · net of est. costs <b style={{ color: tone(d.net) }}>{rs(d.net)}</b>
+          {' · '}{sell ? 'Option Buying keeps its own P&L in its tab' : 'Option Selling keeps its own P&L in its tab'}</p>
+        {d.trades.length === 0 ? <p className="sub">No trade yet.</p> : sell ? (
+          <div style={{ overflowX: 'auto', marginTop: 8 }}>
+            <table className="table">
+              <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Setup</th><th>Break</th><th>Hedge (bought)</th><th>Sold</th><th>Lots (qty)</th><th>Hedge in → out</th>
+                <th>Sold @ → bought back</th><th>Future in → out</th><th>Result</th><th>P&amp;L</th><th>Net</th></tr></thead>
+              <tbody>{d.trades.map((t) => (
+                <tr key={t.id}>
+                  <td>{t.entered.slice(5, 10)}</td><td>{t.entered.slice(11, 19)}</td><td>{t.exited.slice(11, 19)}</td><td>{t.kind}</td><td>{t.side === 'CALL' ? '▲ UP' : '▼ DOWN'}</td>
+                  <td>{t.hedge_symbol ?? '–'}</td><td>{t.symbol}</td><td>{t.lots} ({t.qty})</td><td>{num(t.hedge_entry)} → {num(t.hedge_exit)}</td>
+                  <td>{num(t.sell_entry)} → {num(t.sell_exit)}</td><td>{num(t.fut_entry)} → {num(t.fut_exit)}</td><td>{t.why}</td>
+                  <td style={{ color: tone(t.pnl), fontWeight: 600 }}>{rs(t.pnl)}</td>
+                  <td style={{ color: tone(t.pnl - t.charges - t.slippage), fontWeight: 700 }}>{rs(t.pnl - t.charges - t.slippage)}</td></tr>))}</tbody>
+            </table>
+          </div>
+        ) : (
           <div style={{ overflowX: 'auto', marginTop: 8 }}>
             <table className="table">
               <thead><tr><th>Day</th><th>In</th><th>Out</th><th>Setup</th><th>Side</th><th>Option</th><th>Lots (qty)</th><th>Buy @</th><th>Sell @</th>
@@ -329,10 +462,10 @@ export default function ChannelPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>What happened</h3>
+        <h3 style={{ marginTop: 0 }}>What happened · {name}</h3>
         {[...d.log.map((x) => ({ ...x, who: 'you' })), ...d.signal_log.map((x) => ({ ...x, who: 'market' }))].sort((a, b) => b.t.localeCompare(a.t)).slice(0, 80)
           .map((x, i) => <div key={i} className="sub">{x.t.slice(5, 16)} · {x.msg}</div>)}
       </div>
-    </div>
+    </>
   )
 }
