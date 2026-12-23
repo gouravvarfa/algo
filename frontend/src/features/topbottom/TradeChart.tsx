@@ -2,20 +2,41 @@ import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type Ser
 import { useEffect, useRef, useState } from 'react'
 import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
 import { cssVar } from '../../lib/theme'
-import { isTodayIst, money, n2, num } from '../../lib/format'
+import { money, n2, num } from '../../lib/format'
+import { LiveCandles, bothTargets, candleTarget, closeTarget, sessionOf } from '../../lib/liveCandles'
 import { pnlUnits } from '../../lib/pnl'
 import type { Snapshot } from '../../lib/types'
 
 type Kind = 'line' | 'candle'
+type Level = { price: number; color: string; title: string }
+
+/** The price lines of one series moved in place: a line is created or removed only when the number of lines changes. */
+function syncLevels(s: ISeriesApi<'Line'> | ISeriesApi<'Candlestick'>, cur: IPriceLine[], want: Level[]): IPriceLine[] {
+  want.forEach((l, i) => {
+    const o = cur[i]?.options()
+    if (!o) cur.push(s.createPriceLine({ price: l.price, color: l.color, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: l.title }))
+    else if (o.price !== l.price || o.color !== l.color || o.title !== l.title) cur[i].applyOptions({ price: l.price, color: l.color, title: l.title })
+  })
+  while (cur.length > want.length) s.removePriceLine(cur.pop()!)
+  return cur
+}
 
 /** The live chart: close line (or candles), BUY/SELL arrows, roll marker, the latest TOP and BOTTOM, and two dashed horizontal lines for the
- * OPEN position only: entry (green) and stop-loss (red, with the rupee loss if it is hit). The chart is rebuilt when the theme changes. */
-export function TradeChart({ snap, kind, fitSignal, liveLtp }: { snap: Snapshot; kind: Kind; fitSignal: number; liveLtp?: number }) {
+ * OPEN position only: entry (green) and stop-loss (red, with the rupee loss if it is hit). The chart is rebuilt when the theme changes.
+ * Smooth (owner, 23 Dec 2026: "chart bhot smooth hone chahiye"): a new snapshot moves only the candles that changed (lib/liveCandles.ts),
+ * the pushed price (`liveLtp` at exchange time `liveTs`) moves the newest candle and on 15-minute candles (`step` 900) starts the next one
+ * at its first tick; markers and lines are set again only when they changed, so the zoom / scroll never jump. */
+export function TradeChart({ snap, kind, fitSignal, liveLtp, liveTs, step = 86400 }: { snap: Snapshot; kind: Kind; fitSignal: number; liveLtp?: number; liveTs?: number; step?: number }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const line = useRef<ISeriesApi<'Line'> | null>(null)
   const candle = useRef<ISeriesApi<'Candlestick'> | null>(null)
-  const levels = useRef<{ series: ISeriesApi<'Line'> | ISeriesApi<'Candlestick'>; pl: IPriceLine }[]>([])
+  const lvLine = useRef<IPriceLine[]>([])
+  const lvCandle = useRef<IPriceLine[]>([])
+  const live = useRef<LiveCandles | null>(null)
+  const liveFor = useRef('')
+  const marks = useRef('')
+  const timeVis = useRef<boolean | null>(null)
   const [themeTick, setThemeTick] = useState(0)
   const [ohlc, setOhlc] = useState('')
   const fitted = useRef(false)
@@ -44,18 +65,20 @@ export function TradeChart({ snap, kind, fitSignal, liveLtp }: { snap: Snapshot;
     })
     line.current = ch.addLineSeries({ color: cssVar('--accent'), lineWidth: 2, lastValueVisible: true, priceLineVisible: true, priceLineStyle: 2 })
     candle.current = ch.addCandlestickSeries({ upColor: c.up, downColor: c.down, borderUpColor: c.up, borderDownColor: c.down, wickUpColor: c.up, wickDownColor: c.down, priceLineStyle: 2, visible: false })
+    // the O / H / L / C readout: worked out on the move, shown at most once a frame and only when its text changed (no re-render per mouse move)
+    let want = '', frame = 0
     ch.subscribeCrosshairMove((p) => {
       const c = p.seriesData.get(candle.current!) as { open: number; high: number; low: number; close: number } | undefined
       const l = p.seriesData.get(line.current!) as { value: number } | undefined
-      if (c && 'open' in c) setOhlc(`O ${n2(c.open)}  H ${n2(c.high)}  L ${n2(c.low)}  C ${n2(c.close)}`)
-      else if (l) setOhlc(`Close ${n2(l.value)}`)
-      else setOhlc('')
+      want = c && 'open' in c ? `O ${n2(c.open)}  H ${n2(c.high)}  L ${n2(c.low)}  C ${n2(c.close)}` : l ? `Close ${n2(l.value)}` : ''
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; setOhlc((cur) => (cur === want ? cur : want)) })
     })
     chart.current = ch
-    levels.current = []
+    lvLine.current = []; lvCandle.current = []
+    live.current = null; liveFor.current = ''; marks.current = ''; timeVis.current = null
     fitted.current = false
     const detach = attachChartFocus(host.current, ch, setFocused)
-    return () => { detach(); setFocused(false); ch.remove(); chart.current = null }
+    return () => { if (frame) cancelAnimationFrame(frame); detach(); setFocused(false); ch.remove(); chart.current = null }
   }, [themeTick])
 
   // data, markers, levels
@@ -73,11 +96,15 @@ export function TradeChart({ snap, kind, fitSignal, liveLtp }: { snap: Snapshot;
     }
     // intraday candles (the 15-minute view): show the time of day on the axis, not only the date
     const c0 = snap.candles
-    ch.timeScale().applyOptions({ timeVisible: c0.length > 1 && c0[c0.length - 1].time - c0[c0.length - 2].time < 86400 })
-    ls.setData(snap.candles.map((k) => ({ time: k.time as UTCTimestamp, value: k.close })))
-    cs.setData(snap.candles.map((k) => ({ time: k.time as UTCTimestamp, open: k.open, high: k.high, low: k.low, close: k.close })))
-    ls.applyOptions({ visible: kind === 'line' })
-    cs.applyOptions({ visible: kind === 'candle' })
+    const tv = c0.length > 1 && c0[c0.length - 1].time - c0[c0.length - 2].time < 86400
+    if (timeVis.current !== tv) { timeVis.current = tv; ch.timeScale().applyOptions({ timeVisible: tv }) }
+    // the candles (and the close line): only what changed moves; another instrument, contract or timeframe is set afresh
+    const lk = `${key}|${step}`
+    if (!live.current || liveFor.current !== lk) {
+      live.current = new LiveCandles(bothTargets(closeTarget(ls), candleTarget(cs)), step, sessionOf(snap.instrument.exch_seg), step >= 86400 ? 'never' : 'always')
+      liveFor.current = lk
+    }
+    live.current.set(c0)
 
     // only trades, the roll and the System Points the rules use now (the latest TOP and the latest BOTTOM); other events live in the tables
     const pts = snap.system_points ?? []
@@ -89,37 +116,41 @@ export function TradeChart({ snap, kind, fitSignal, liveLtp }: { snap: Snapshot;
       .filter((m) => /^(BUY|SELL) |^ROLL [A-Z]{3}→/.test(m.text))
       .map((m) => ({ time: m.time as UTCTimestamp, position: m.position, shape: m.shape as SeriesMarker<Time>['shape'], color: m.color, text: m.text.replace(/\.\d+$/, '') }))
     const markers = [...trades, ...sp].sort((a, b) => (a.time as number) - (b.time as number))
-    ls.setMarkers(kind === 'line' ? markers : [])
-    cs.setMarkers(kind === 'candle' ? markers : [])
+    const mk = kind + JSON.stringify(markers)
+    if (marks.current !== mk) {
+      marks.current = mk
+      ls.setMarkers(kind === 'line' ? markers : [])
+      cs.setMarkers(kind === 'candle' ? markers : [])
+    }
 
-    for (const { series, pl } of levels.current) { try { series.removePriceLine(pl) } catch { /* chart rebuilt */ } }
-    levels.current = []
     const p = snap.position
+    const want: Level[] = []
     if (p) {
       const loss = Math.abs(p.entry_price - p.active_stop) * (snap.pnl_per_point ?? pnlUnits(snap.instrument))   // MCX gold: lots x point value, not the quantity
       const worse = p.direction === 'BUY' ? p.active_stop < p.entry_price : p.active_stop > p.entry_price
-      for (const s of [ls, cs]) {
-        levels.current.push({ series: s, pl: s.createPriceLine({ price: p.entry_price, color: cssVar('--success'), lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: `ENTRY ${p.direction} ${num(p.entry_price)}` }) })
-        levels.current.push({ series: s, pl: s.createPriceLine({ price: p.active_stop, color: cssVar('--danger'), lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: worse ? `STOP ${num(p.active_stop)} · loss ${money(loss)}` : `STOP ${num(p.active_stop)} · locks +${money(loss)}` }) })
-      }
+      want.push({ price: p.entry_price, color: cssVar('--success'), title: `ENTRY ${p.direction} ${num(p.entry_price)}` },
+        { price: p.active_stop, color: cssVar('--danger'), title: worse ? `STOP ${num(p.active_stop)} · loss ${money(loss)}` : `STOP ${num(p.active_stop)} · locks +${money(loss)}` })
     }
+    lvLine.current = syncLevels(ls, lvLine.current, want)
+    lvCandle.current = syncLevels(cs, lvCandle.current, want)
     if (!fitted.current && snap.candles.length) {
       ch.timeScale().setVisibleLogicalRange({ from: Math.max(0, snap.candles.length - 45), to: snap.candles.length + 6 })
       fitted.current = true
     }
-  }, [snap, kind, themeTick])
+  }, [snap, kind, themeTick, step])
 
-  // a price pushed by the stream moves the forming (last) candle between snapshots: its close follows the price, its high / low stretch to include it
   useEffect(() => {
-    const ls = line.current, cs = candle.current, last = snap.candles[snap.candles.length - 1]
-    if (liveLtp == null || !ls || !cs || !last) return
-    // only TODAY's candle may move (times are IST wall clock written as UTC): if the snapshot has no candle for today yet, an older day's candle
-    // must never take today's price (19 Nov 2026: 18 Nov showed today's price); the next snapshot brings today's candle
-    if (!isTodayIst(last.time)) return
-    const t = last.time as UTCTimestamp
-    ls.update({ time: t, value: liveLtp })
-    cs.update({ time: t, open: last.open, high: Math.max(last.high, liveLtp), low: Math.min(last.low, liveLtp), close: liveLtp })
-  }, [liveLtp, snap.candles]) // eslint-disable-line react-hooks/exhaustive-deps
+    line.current?.applyOptions({ visible: kind === 'line' })
+    candle.current?.applyOptions({ visible: kind === 'candle' })
+  }, [kind, themeTick])
+
+  // a price pushed by the stream moves the forming (last) candle between snapshots: its close follows the price, its high / low only widen.
+  // Only the candle of the tick's own time moves (exchange time, inside the session): an older day's candle never takes today's price
+  // (19 Nov 2026: 18 Nov showed today's price); on 15-minute candles the next candle starts at its first tick, on daily ones the snapshot brings it
+  useEffect(() => {
+    if (liveLtp == null || liveTs == null) return
+    live.current?.tick(liveLtp, liveTs)
+  }, [liveLtp, liveTs])
 
   useEffect(() => {
     if (!fitSignal || !chart.current) return

@@ -12,6 +12,8 @@ import { Icon, type IconName } from './Icon'
 import { BrandMark } from './BrandMark'
 import { BottomNav, Hamburger, NavBackdrop } from './MobileNav'
 import { ThemeToggle } from './ThemeToggle'
+import { WhatsNew } from './WhatsNew'
+import { watchVersion } from '../lib/version'
 import '../features/admin/admin.css'
 import { DataSourceSwitch } from '../features/settings/dataSource'
 import { IndexChart, MarketTicker, type TickerItem } from '../features/market/MarketTicker'
@@ -152,6 +154,7 @@ export function Shell() {
   const { mode, me } = useSession()
   const signedIn = mode !== 'platform' || !!me
   useEffect(() => (signedIn ? warmAll(qc) : undefined), [qc, signedIn])     // the chart pages open at once (lib/warm.ts)
+  useEffect(() => watchVersion(), [])           // a newer version live: the open page reloads itself (lib/version.ts)
   return (
     <div className={'shell' + (nav ? ' nav-open' : '')}>
       <Sidebar />
@@ -161,6 +164,7 @@ export function Shell() {
       <Notices />
       <Outlet />
       <BottomNav moreOpen={nav} onMore={() => setNav((v) => !v)} />
+      {signedIn && <WhatsNew />}
     </div>
   )
 }

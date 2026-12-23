@@ -5,6 +5,9 @@ import type { IChartApi } from 'lightweight-charts'
 export const PAGE_FRIENDLY_CHART = {
   handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
   handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
+  // no glide after a swipe (owner, 23 Dec 2026, as the scanner's chart: "chart bhot smooth hone chahiye"): the chart stops where the finger
+  // leaves it instead of drifting and shaking on
+  kineticScroll: { mouse: false, touch: false },
 } as const
 
 const ACTIVE = {
@@ -37,11 +40,19 @@ export function attachChartFocus(host: HTMLElement, chart: IChartApi, onChange: 
       ts.setVisibleLogicalRange({ from: mid - (mid - r.from) * k, to: mid + (r.to - mid) * k })
     }
   }
+  // a pinch zooms the chart, never the whole page (Safari's own gesture events); a vertical swipe still scrolls the page (pan-y), so a page
+  // of stacked charts never traps the finger
+  const noPageZoom = (e: Event) => e.preventDefault()
+  const gestures = ['gesturestart', 'gesturechange', 'gestureend'] as const
+  host.style.touchAction = 'pan-y'
+  host.style.overscrollBehavior = 'contain'
+  for (const g of gestures) host.addEventListener(g, noPageZoom, { passive: false })
   host.addEventListener('pointerdown', onDown)
   host.addEventListener('wheel', onWheel, { passive: false })
   document.addEventListener('pointerdown', onOutside)
   document.addEventListener('keydown', onKey)
   return () => {
+    for (const g of gestures) host.removeEventListener(g, noPageZoom)
     host.removeEventListener('pointerdown', onDown)
     host.removeEventListener('wheel', onWheel)
     document.removeEventListener('pointerdown', onOutside)

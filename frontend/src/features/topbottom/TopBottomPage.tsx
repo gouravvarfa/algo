@@ -248,6 +248,10 @@ function Content({ tabs, snap: s0, ov, idx, journal, kind, setKind, tf, pickTf, 
   const view = realOnly ? 'real' : hasReal ? (pick ?? (rq.data!.real_on || rq.data!.state?.position ? 'real' : 'paper')) : 'paper'
   const s = useMemo(() => (view === 'real' ? realSnap(s0, rq.data ?? NO_REAL) : s0), [view, rq.data, s0])
   const st = s.stats, inst = s.instrument
+  // the chart's snapshot is made once per new data, not on every pushed tick: a new object each render set the whole chart again about
+  // 8 times a second in the 15-minute view (and took its newest candle back to the 30-second-old poll between ticks)
+  const on15 = tf === '15m' && !!c15?.candles?.length
+  const chartSnap = useMemo(() => (on15 && c15 ? with15m(s, c15.candles, inst.exch_seg) : s), [on15, c15, s, inst.exch_seg])
   // live prices pushed by the server (SSE): the futures contract being traded and its index; the engine's own numbers (entry, stop, signals) are unchanged
   const ix = INDEX_STREAM[inst.symbol]
   const open = sessionOpen(ov, inst)        // MCX (gold, silver) stays live in the evening after NSE closes: before, its ticks stopped at 15:30
@@ -329,7 +333,7 @@ function Content({ tabs, snap: s0, ov, idx, journal, kind, setKind, tf, pickTf, 
           </div>
           <span className="legend"><i style={{ background: 'var(--accent)' }} />Close <i className="dash" style={{ color: 'var(--success)' }} />Entry <i className="dash" style={{ color: 'var(--danger)' }} />Stop-loss ▲ BUY ▼ SELL <b style={{ color: 'var(--warning)' }}>●</b> latest TOP / BOTTOM</span>
           {/* Line or Candles, whichever is chosen, also on 15 minutes (owner, 21 Nov 2026: the 15m view was always candles and Line did nothing) */}
-          <TradeChart snap={tf === '15m' && c15?.candles?.length ? with15m(s, c15.candles, inst.exch_seg) : s} kind={kind} fitSignal={fit} liveLtp={liveLtp} />
+          <TradeChart snap={chartSnap} kind={kind} fitSignal={fit} liveLtp={liveLtp} liveTs={liveLtp != null ? futTick?.ts : undefined} step={on15 ? 900 : 86400} />
           {tf === '15m' && <p className="note">15-minute chart of {c15?.contract ?? inst.trading_symbol} for display (from the stored 1-minute candles and live ticks); the strategy itself still uses daily System Points.</p>}
           {s.engine_note && <p className={`note ${s.engine_warning ? 'neg' : ''}`} style={s.engine_warning ? { fontWeight: 650 } : undefined}>{s.engine_warning ? '⚠ ' : '✔ '}{s.engine_note}</p>}
           <p className="note">Last confirmed bar {s.last_confirmed_bar.slice(0, 10)}. The rightmost point is today&apos;s forming candle (Angel One) and can still change; signals use confirmed closes and the 15-minute gap protocol.</p>

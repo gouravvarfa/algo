@@ -1,0 +1,53 @@
+import { useEffect, useRef, useState } from 'react'
+
+/** "What's new" (owner, 23 Dec 2026: "jo jo naya kiya uska pop dena front par jaise dusre tool dete hai, 5 sec me chale jayega", "pop toh
+ * samne aaye main front me"): after an update every browser shows the newest note once, in the middle of the screen in front of the page,
+ * for 5 seconds (the bar at its foot runs down; the pointer on it holds it; a click outside, ✕ or Esc closes it). When something new ships,
+ * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
+export const NOTES: { id: string; title: string; items: string[] }[] = [
+  {
+    id: '2026-12-23-smooth-charts',
+    title: "What's new",
+    items: [
+      'Channel Break: 4 charts: 15-min support / resistance · 3-min channel with the same lines · ATM CALL · ATM PUT.',
+      'Smooth live charts: the candles move with every tick, no jumps, your zoom stays (click a chart to zoom with the wheel).',
+      'Charts open at once: Channel Break, Top Bottom and Auto Stocks.',
+      'Open pages never slow down the trades in the live market.',
+      'Channel Break data comes from your own source: Sahi or Angel One.',
+      "Weekly Hedge: the hand-drawn lines are removed; the system's lines stay.",
+    ],
+  },
+]
+
+const KEY = 'whatsnew.seen'
+export const SHOW_MS = 5000
+
+export function WhatsNew() {
+  const [note, setNote] = useState(() => {
+    try { return localStorage.getItem(KEY) === NOTES[0]?.id ? null : NOTES[0] ?? null } catch { return null }
+  })
+  const left = useRef(SHOW_MS)
+  const since = useRef(0)
+  const timer = useRef<number | undefined>(undefined)
+  const run = () => { window.clearTimeout(timer.current); since.current = Date.now(); timer.current = window.setTimeout(() => setNote(null), Math.max(0, left.current)) }
+  const hold = () => { window.clearTimeout(timer.current); left.current -= Date.now() - since.current }
+  useEffect(() => {
+    if (!note) return
+    try { localStorage.setItem(KEY, note.id) } catch { /* private window: shown each visit */ }
+    left.current = SHOW_MS
+    run()
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setNote(null) }
+    document.addEventListener('keydown', onKey)
+    return () => { window.clearTimeout(timer.current); document.removeEventListener('keydown', onKey) }
+  }, [note]) // eslint-disable-line react-hooks/exhaustive-deps
+  if (!note) return null
+  return (
+    <div className="wn-back" onClick={() => setNote(null)}>
+      <div className="whatsnew" role="dialog" aria-labelledby="wn-title" onClick={(e) => e.stopPropagation()} onMouseEnter={hold} onMouseLeave={run}>
+        <div className="wn-head"><b id="wn-title">✨ {note.title}</b><button type="button" className="wn-x" aria-label="Close" onClick={() => setNote(null)}>✕</button></div>
+        <ul>{note.items.map((x) => <li key={x}>{x}</li>)}</ul>
+        <div className="wn-bar" style={{ animationDuration: `${SHOW_MS}ms` }} />
+      </div>
+    </div>
+  )
+}

@@ -424,3 +424,27 @@ def test_an_open_position_without_system_lines_gets_them_once():
     assert pos["auto_lines"][0]["price"] == 26300.0 and "system lines for this week" in " ".join(x["msg"] for x in u["log"])
     v = hedge.view(u, None)
     assert any(x["price"] == 26300.0 for x in v["system_lines"])
+
+
+def test_hand_lines_removed_once_system_lines_stay(tmp_path, monkeypatch):
+    """Owner, 23 Dec 2026: the hand-drawn lines of every person go (kept in the state as "lines_removed"), the system's stay; once only."""
+    monkeypatch.setattr(hedge, "STATE_PATH", tmp_path / "state.json")
+    now = dt.datetime(2026, 12, 23, 9, 40)
+    sys_lines = [{"price": 26300.0, "tf": "W", "kind": "R"}, {"price": 25400.0, "tf": "D", "kind": "S"}]
+    hedge.save_state({"users": {
+        "a": {"enabled": True, "lines": [], "position": {"auto_lines": sys_lines, "m15_lines": []}, "log": []},
+        "b": {"enabled": True, "lines": [{"id": "1", "price": 25472.0, "tf": "W"}, {"id": "2", "price": 25205.0, "tf": "D"}],
+              "position": {"auto_lines": sys_lines, "m15_lines": [{"price": 25500.0}]}, "log": []}}, "log": []})
+    assert hedge.clear_hand_lines_once(now) == 2
+    st = hedge.load_state()
+    b = st["users"]["b"]
+    assert b["lines"] == [] and st["users"]["a"]["lines"] == []
+    assert [x["price"] for x in b["lines_removed"][0]["lines"]] == [25472.0, 25205.0]
+    assert "25472" in b["log"][0]["msg"]
+    assert b["position"]["auto_lines"] == sys_lines and b["position"]["m15_lines"] == [{"price": 25500.0}]
+    assert hedge.all_lines(b, b["position"]) == [26300.0, 25400.0, 25500.0]
+    # a line drawn afterwards stays: the removal never runs again
+    hedge.set_lines(b, [{"price": 25600, "tf": "D"}], now)
+    hedge.save_state(st)
+    assert hedge.clear_hand_lines_once(now) == 0
+    assert [x["price"] for x in hedge.load_state()["users"]["b"]["lines"]] == [25600.0]

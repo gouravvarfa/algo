@@ -133,6 +133,31 @@ label.field input, label.field select { text-transform: none; letter-spacing: 0;
 .skeleton { background: linear-gradient(90deg, var(--bg-hover), var(--bg-soft), var(--bg-hover)); background-size: 200% 100%; animation: sk 1.2s linear infinite; border-radius: var(--r-sm); min-height: 18px; }
 @keyframes sk { to { background-position: -200% 0; } }
 .viewbanner { position: sticky; top: var(--bar-h); z-index: 25; padding: 8px 24px; background: var(--warning-soft); color: var(--warning); border-bottom: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); font-weight: 600; }
+/* Channel Break charts (features/channel): selected by a click, then the wheel zooms them (lib/chartScroll.ts) */
+.cbchart { border-radius: 8px; transition: box-shadow .15s ease; }
+.cbchart.focused { box-shadow: 0 0 0 2px var(--accent); }
+/* the S / R lines as tags above the 15-minute chart: where each line is, nearest first from the price (NOW) */
+.lnchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.lnchip { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lnchip b { font-weight: 700; margin-right: 2px; }
+.lnchip small { color: var(--text-muted); }
+.lnchip.r { color: #dc2626; border-color: color-mix(in srgb, #dc2626 45%, var(--border)); background: color-mix(in srgb, #dc2626 8%, var(--bg-surface)); }
+.lnchip.s { color: #16a34a; border-color: color-mix(in srgb, #16a34a 45%, var(--border)); background: color-mix(in srgb, #16a34a 8%, var(--bg-surface)); }
+.lnchip.now { color: var(--text-primary); border-color: var(--accent); background: var(--accent-soft, var(--bg-soft)); }
+/* "What's new" after an update (app/WhatsNew.tsx): in the middle of the screen, in front of the page; the bar runs down the 5 seconds */
+.wn-back { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 18px; background: rgba(8, 14, 26, .42); animation: wn-fade .2s ease-out; }
+.whatsnew { position: relative; overflow: hidden; width: min(480px, 100%); background: var(--bg-surface); color: var(--text-primary); border: 1px solid var(--border);
+  border-top: 4px solid #7c3aed; border-radius: var(--r-lg); box-shadow: 0 24px 64px rgba(8, 14, 26, .38); padding: 18px 22px 22px; font-size: 14px; animation: wn-in .25s ease-out; }
+.whatsnew .wn-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 17px; }
+.whatsnew .wn-x { background: none; border: 0; cursor: pointer; color: var(--text-muted); font-size: 16px; padding: 2px 4px; border-radius: 6px; }
+.whatsnew .wn-x:hover { background: var(--bg-hover); color: var(--text-primary); }
+.whatsnew ul { margin: 12px 0 0; padding-left: 20px; display: grid; gap: 7px; line-height: 1.45; }
+.whatsnew .wn-bar { position: absolute; left: 0; bottom: 0; height: 4px; width: 100%; background: #7c3aed; transform-origin: left; animation-name: wn-time; animation-timing-function: linear; animation-fill-mode: forwards; }
+.whatsnew:hover .wn-bar { animation-play-state: paused; }
+@keyframes wn-in { from { opacity: 0; transform: translateY(12px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes wn-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes wn-time { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .wn-back, .whatsnew { animation: none; } }
 .toast { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%); background: var(--text-primary); color: var(--bg-surface); padding: 8px 14px; border-radius: var(--r-md); z-index: 80; box-shadow: var(--shadow-md); }
 
 /* ---- small shared bits used by several pages ---- */

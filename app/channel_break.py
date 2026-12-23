@@ -1261,7 +1261,7 @@ class Runner:
                 ser = self._pg_opt[tok] = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
             arr = ser.json((day, rkey), day, newest, look)
             ltp = self.ltp(tok)
-            out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"ltp":' + (json.dumps(ltp) if ltp is not None and math.isfinite(ltp) else "null")
+            out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"ltp":' + (json.dumps(ltp) if ltp is not None and math.isfinite(ltp) else "null")
                        + ',"held":' + ("true" if side in held else "false") + ',"candles":' + arr + "}")
         while len(self._opt_cache) > 20:
             self._opt_cache.pop(next(iter(self._opt_cache)))
@@ -1348,7 +1348,7 @@ def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_h
     head = {"enabled": u.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"], "lot_size": runner.lot_size if runner else DEFAULT_LOT,
             "source": runner.src.label if runner is not None else "Angel One", "lines_from": runner.lines_from if runner is not None else "",
             "speed": dict(runner.stats) if runner is not None else {},
-            "future": {"symbol": runner.fut["symbol"], "ltp": fut} if runner is not None and runner.fut else None,
+            "future": {"symbol": runner.fut["symbol"], "ltp": fut, "token": runner._fut_tok} if runner is not None and runner.fut else None,
             "lines": runner.lines if runner is not None else [], "setups": sig.get("setups", []) if live else [],
             "live_channels": runner.live_channels() if runner is not None and live else [],
             "position": pos, "booked": booked, "net": net, "wins": wins, "count": count,

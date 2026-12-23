@@ -1,22 +1,25 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi } from 'lightweight-charts'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { post } from '../../lib/api'
+import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
+import { FRESH_MS, LiveCandles, NSE_SESSION, candleTarget, linePoints, type Start } from '../../lib/liveCandles'
+import { fresh, stream, useLiveTicks } from '../../lib/stream'
 import { KEEP } from '../../lib/warm'
 import { CHANNEL_KEY, loadChannel } from './load'
 
 interface Candle { time: number; open: number; high: number; low: number; close: number }
-interface Line { price: number; title: string; color: string }
+interface Line { price: number; title: string; color: string; dash?: boolean }       // dash: a trade's own line (S / R lines are solid)
 interface Seg { from: number; to: number; a: number; b: number; color: string }
 interface Break { t: string; side: 'CALL' | 'PUT'; entry: number; stop: number; target: number; upper: number; lower: number; start: string; slope: number }
 interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; break?: Break }
-interface Pos { entered: string; kind: string; setup: string; side: string; symbol: string; entry: number; fut_entry: number; stop: number; target: number
+interface Pos { entered: string; kind: string; setup: string; side: string; symbol: string; token?: string; entry: number; fut_entry: number; stop: number; target: number
   lots: number; qty: number; risk_rs: number; premium_rs: number; ltp: number | null; fut: number | null; open_pnl: number | null; exit_due?: string }
 interface Trade { id: string; entered: string; exited: string; kind: string; side: string; symbol: string; entry: number; exit: number; fut_entry: number
   fut_exit: number | null; lots: number; qty: number; why: string; pnl: number; charges: number; slippage: number }
-interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null } | null
+interface Data { enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null; token?: string } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
-  options?: Record<'CALL' | 'PUT', { symbol: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
+  options?: Record<'CALL' | 'PUT', { symbol: string; token?: string; ltp: number | null; held: boolean; candles: Candle[] }>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
   rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number }
   source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number }; keys?: { hist: string; trades: string } }
 
@@ -26,15 +29,21 @@ const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)'
 /** 'YYYY-MM-DD HH:MM' (IST) -> the chart's time (IST wall clock as UTC seconds). */
 const ts = (s: string) => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10), +s.slice(11, 13), +s.slice(14, 16)) / 1000
 
-/** A candle chart with flat price lines and sloped segments (the channel). */
-function Chart({ candles, lines, segs, fitKey, height }: { candles: Candle[]; lines: Line[]; segs: Seg[]; fitKey: string; height: number }) {
+/** A candle chart with flat price lines and sloped segments (the channel). The price scale always takes in the candles and the `fit`
+ * prices (default: every line); other lines show when they fall inside it. Smooth (owner, 23 Dec 2026: "chart bhot smooth hone chahiye"):
+ * a poll moves only the candles that changed, the pushed ticks of `spec` (EXCH:TOKEN) move the newest candle as they come, lines and
+ * channel sides are moved in place, the zoom / scroll stay where they are. The wheel scrolls the page; click the chart to zoom with it. */
+function Chart({ candles, lines, segs, fitKey, height, fit, spec, step, start, bars, right = 4 }: { candles: Candle[]; lines: Line[]; segs: Seg[]; fitKey: string
+  height: number; fit?: number[]; spec?: string | null; step: number; start: Start; bars: number; right?: number }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
-  const segSeries = useRef<ISeriesApi<'Line'>[]>([])
+  const live = useRef<LiveCandles | null>(null)
+  const segSeries = useRef<{ s: ISeriesApi<'Line'>; key: string }[]>([])
   const pls = useRef<IPriceLine[]>([])
   const key = useRef('')
   const prices = useRef<number[]>([])
+  const [focused, setFocused] = useState(false)
 
   useEffect(() => {
     const el = host.current
@@ -42,41 +51,114 @@ function Chart({ candles, lines, segs, fitKey, height }: { candles: Candle[]; li
     const css = getComputedStyle(document.documentElement)
     const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f
     const border = v('--border', '#dfe4ec'), muted = v('--text-muted', '#66748a'), up = v('--success', '#0a8a58'), down = v('--danger', '#d02d3c')
-    const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
+    const c = createChart(el, { ...PAGE_FRIENDLY_CHART, autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
       crosshair: { mode: 0 }, grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 70 },
       timeScale: { borderColor: border, timeVisible: true, secondsVisible: false, rightOffset: 4 } })
-    series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false,
+    const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false,
       autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => {
         const r = base()
         const ps = prices.current
         if (!r || !r.priceRange || !ps.length) return r
         return { ...r, priceRange: { minValue: Math.min(r.priceRange.minValue, ...ps), maxValue: Math.max(r.priceRange.maxValue, ...ps) } }
       } })
+    series.current = s
+    live.current = new LiveCandles(candleTarget(s), step, NSE_SESSION, start)
     chart.current = c
     key.current = ''
-    return () => { c.remove(); chart.current = null; series.current = null; pls.current = []; segSeries.current = [] }
-  }, [])
+    const detach = attachChartFocus(el, c, setFocused)
+    return () => { detach(); c.remove(); chart.current = null; series.current = null; live.current = null; pls.current = []; segSeries.current = [] }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // the pushed ticks (declared before the candles: another option's ticks start afresh before its candles go in)
   useEffect(() => {
-    const s = series.current, c = chart.current
-    if (!s || !c) return
-    s.setData(candles.map((x) => ({ ...x, time: x.time as UTCTimestamp })))
-    if (fitKey !== key.current && candles.length) { key.current = fitKey; c.timeScale().fitContent() }
-    prices.current = lines.map((l) => l.price)
-    pls.current.forEach((pl) => s.removePriceLine(pl))
-    pls.current = lines.map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: l.title }))
-    segSeries.current.forEach((x) => c.removeSeries(x))
-    segSeries.current = segs.filter((g) => g.to > g.from).map((g) => {
-      const ls = c.addLineSeries({ color: g.color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false })
-      ls.setData([{ time: g.from as UTCTimestamp, value: g.a }, { time: g.to as UTCTimestamp, value: g.b }])
-      return ls
-    })
-  }, [candles, lines, segs, fitKey])
+    live.current?.resetTicks()
+    if (!spec) return
+    const tok = spec.slice(spec.indexOf(':') + 1)
+    let seen = 0
+    const on = () => {
+      const t = stream.tick(tok)
+      if (!t || t.at === seen || Date.now() - t.at > FRESH_MS) return
+      seen = t.at
+      live.current?.tick(t.ltp, t.ts)
+    }
+    const off = stream.subscribe([spec], on)
+    on()
+    return off
+  }, [spec])
 
-  return <div ref={host} style={{ height, marginTop: 8 }} />
+  // the server's candles (each poll): only what changed moves
+  useEffect(() => {
+    const lc = live.current, c = chart.current
+    if (!lc || !c) return
+    lc.set(candles)
+    // the first view (owner, 23 Dec 2026: "itna zoom in me hona chahiye", as Sahi's 15-minute chart): the newest `bars` candles and `right`
+    // slots of room; a chart with few candles yet keeps a normal candle width (room on the left), never two candles across the whole chart.
+    // Later polls and ticks leave the zoom / scroll where the person put it
+    if (fitKey !== key.current && candles.length) {
+      key.current = fitKey
+      const n = candles.length, span = Math.max(60, Math.min(n, bars))
+      c.timeScale().setVisibleLogicalRange({ from: n - span - 0.5, to: n - 1 + right })
+    }
+  }, [candles, fitKey])
+
+  // flat lines: moved in place, never removed and drawn again on a poll
+  const linesKey = lines.map((l) => `${l.price}|${l.color}|${l.title}|${l.dash ? 1 : 0}`).join(';')
+  const fitPrices = (fit ?? lines.map((l) => l.price)).join(',')
+  useEffect(() => {
+    const s = series.current
+    if (!s) return
+    prices.current = fitPrices ? fitPrices.split(',').map(Number) : []
+    const cur = pls.current
+    lines.forEach((l, i) => {
+      const o = cur[i]?.options()
+      const st = l.dash ? 2 : 0
+      if (!o) cur.push(s.createPriceLine({ price: l.price, color: l.color, lineWidth: 2, lineStyle: st, axisLabelVisible: true, title: l.title }))
+      else if (o.price !== l.price || o.color !== l.color || o.title !== l.title || o.lineStyle !== st) cur[i].applyOptions({ price: l.price, color: l.color, title: l.title, lineStyle: st })
+    })
+    while (cur.length > lines.length) s.removePriceLine(cur.pop()!)
+  }, [linesKey, fitPrices]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // the channel sides: a side's points are set again only when it moved
+  const segsKey = segs.map((g) => `${g.from}|${g.to}|${g.a}|${g.b}|${g.color}`).join(';')
+  useEffect(() => {
+    const c = chart.current
+    if (!c) return
+    const want = segs.filter((g) => g.to > g.from)
+    const cur = segSeries.current
+    want.forEach((g, i) => {
+      const k = `${g.from}|${g.to}|${g.a}|${g.b}|${g.color}`
+      let x = cur[i]
+      if (!x) {
+        x = { s: c.addLineSeries({ color: g.color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }), key: '' }
+        cur.push(x)
+      }
+      if (x.key === k) return
+      x.key = k
+      x.s.applyOptions({ color: g.color })
+      x.s.setData(linePoints(g.from, g.to, g.a, g.b, step))
+    })
+    while (cur.length > want.length) c.removeSeries(cur.pop()!.s)
+  }, [segsKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  return <div ref={host} className={'cbchart' + (focused ? ' focused' : '')} style={{ height, marginTop: 8 }} />
+}
+
+/** A price that follows the pushed ticks of `spec` (only this number re-renders, at most every ~120 ms), else the poll's. */
+function LivePx({ spec, fallback, render = num }: { spec?: string | null; fallback: number | null | undefined; render?: (v: number | null | undefined) => ReactNode }) {
+  const { ticks } = useLiveTicks([spec], !!spec)
+  const t = spec ? ticks[spec.slice(spec.indexOf(':') + 1)] : undefined
+  return <>{render(fresh(t) ? t.ltp : fallback)}</>
+}
+
+/** NSE trading hours on a weekday (IST): the pushed ticks are asked for only then. */
+const nseHours = (ms = Date.now()) => {
+  const t = Math.floor(ms / 1000) + 19_800, sod = t % 86400, wd = (Math.floor(t / 86400) + 4) % 7
+  return wd > 0 && wd < 6 && sod >= 9 * 3600 + 14 * 60 && sod < 15 * 3600 + 31 * 60
 }
 
 const STATE: Record<string, string> = { watching: 'watching the 3-min channel' }
+const NO_SEGS: Seg[] = []
+const NO_CANDLES: Candle[] = []
 
 /** Channel Break (owner, 22 Dec 2026): NIFTY future 15-minute setups (One Red, One Green, resistance rejection), the 3-minute channel
  * break picks the side (above = ATM CALL, below = ATM PUT); stop beyond the other side of the channel, 1:2, out 15:15. PAPER only. */
@@ -93,11 +175,22 @@ export default function ChannelPage() {
   if (q.isError && !d) return <div className="page"><div className="card"><h2>Channel Break</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const p = d.position
+  // pushed ticks in NSE hours (Angel One's or Sahi's, as the page's data source): the charts and prices move with every tick
+  const tickOn = nseHours()
+  const futSpec = tickOn && d.future?.token ? `NFO:${d.future.token}` : null
+  const optSpec = tickOn && p?.token ? `NFO:${p.token}` : null
   const segs: Seg[] = []
   const last = d.future?.ltp ?? c15[c15.length - 1]?.close ?? 0
-  const srLines: Line[] = d.lines.map((l) => ({ price: l.price, title: `${l.price > last ? 'R' : 'S'} ${l.price} (${l.touches})`, color: l.price > last ? '#dc2626' : '#16a34a' }))
-  const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: `${p.side} ${p.lots} lots`, color: '#2563eb' }, { price: p.stop, title: 'SL', color: '#6b7280' },
-    { price: p.target, title: '1:2', color: '#0a8a58' }] : []
+  // the lines named from the price outward (owner, 23 Dec 2026: "proper pata chalna chahiye ki kaha line mark kari hai"): R1 the nearest
+  // resistance above, S1 the nearest support below; solid lines with name, price and touches, and listed as tags above the chart
+  const named = [...d.lines.filter((l) => l.price > last).sort((a, b) => a.price - b.price).map((l, i) => ({ ...l, name: `R${i + 1}` })),
+    ...d.lines.filter((l) => l.price <= last).sort((a, b) => b.price - a.price).map((l, i) => ({ ...l, name: `S${i + 1}` }))]
+  const srLines: Line[] = named.map((l) => ({ price: l.price, title: `${l.name} ${Math.round(l.price)} (${l.touches})`, color: l.name[0] === 'R' ? '#dc2626' : '#16a34a' }))
+  // the 3-minute chart: the same 15-minute lines; its scale takes in the nearest resistance above and support below the price (owner, 23 Dec)
+  const above = named.find((l) => l.name === 'R1')
+  const below = named.find((l) => l.name === 'S1')
+  const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: `${p.side} ${p.lots} lots`, color: '#2563eb', dash: true }, { price: p.stop, title: 'SL', color: '#6b7280', dash: true },
+    { price: p.target, title: '1:2', color: '#0a8a58', dash: true }] : []
   for (const c of d.live_channels ?? []) {
     const from = ts(c.start), to = ts(c.t) + 180 * 6, m = (to - from) / 180
     const atEnd = (v: number) => v + c.slope * 6
@@ -125,7 +218,7 @@ export default function ChannelPage() {
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
         <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div><div className="sub">{d.future?.symbol ?? 'Future'}</div><b style={{ fontSize: 20 }}>{num(d.future?.ltp)}</b></div>
+          <div><div className="sub">{d.future?.symbol ?? 'Future'}</div><b style={{ fontSize: 20 }}><LivePx spec={futSpec} fallback={d.future?.ltp} /></b></div>
           <div><div className="sub">Booked (paper)</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
           <div><div className="sub">Net of est. costs</div><b style={{ color: tone(d.net) }}>{rs(d.net)}</b></div>
           <div><div className="sub">Trades / wins</div><b>{d.count} / {d.wins}</b></div>
@@ -152,13 +245,16 @@ export default function ChannelPage() {
             <div><div className="sub">Side</div><b style={{ color: p.side === 'CALL' ? 'var(--success)' : 'var(--danger)' }}>{p.side}</b></div>
             <div><div className="sub">Option</div><b>{p.symbol}</b></div>
             <div><div className="sub">Bought</div><b>{p.entered.slice(11, 16)} @ {num(p.entry)}</b></div>
-            <div><div className="sub">Now</div><b>{num(p.ltp)}</b></div>
+            <div><div className="sub">Now</div><b><LivePx spec={optSpec} fallback={p.ltp} /></b></div>
             <div><div className="sub">Lots (qty)</div><b>{p.lots} ({p.qty})</b></div>
-            <div><div className="sub">Future in / now</div><b>{num(p.fut_entry)} / {num(p.fut)}</b></div>
+            <div><div className="sub">Future in / now</div><b>{num(p.fut_entry)} / <LivePx spec={futSpec} fallback={p.fut} /></b></div>
             <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(p.stop)}</b></div>
             <div><div className="sub">Target 1:2 (future)</div><b>{num(p.target)}</b></div>
             <div><div className="sub">Setup</div><b>{p.kind} {p.setup.slice(11)}</b></div>
-            <div><div className="sub">Open P&amp;L</div><b style={{ fontSize: 20, color: tone(p.open_pnl) }}>{rs(p.open_pnl)}</b></div>
+            <div><div className="sub">Open P&amp;L</div><LivePx spec={optSpec} fallback={p.ltp} render={(v) => {
+              const pnl = v != null ? Math.round((v - p.entry) * p.qty * 100) / 100 : p.open_pnl
+              return <b style={{ fontSize: 20, color: tone(pnl) }}>{rs(pnl)}</b>
+            }} /></div>
             {p.exit_due && <div className="sub" style={{ color: 'var(--danger)' }}>Exit ({p.exit_due}) waits for an option price</div>}
           </div>
         </div>
@@ -166,24 +262,31 @@ export default function ChannelPage() {
 
       <div className="card">
         <h3 style={{ margin: 0 }}>15 minute · {d.future?.symbol ?? 'NIFTY future'} · support / resistance</h3>
-        <p className="sub" style={{ margin: '4px 0 0' }}>{d.lines.length ? `${d.lines.length} lines from ${d.lines_from || 'the 15-minute history'} before today` : 'The lines are worked out from the 15-minute history before today (loading).'}</p>
-        <Chart candles={c15} lines={[...srLines, ...tradeLines]} segs={[]} fitKey="c15" height={360} />
+        <p className="sub" style={{ margin: '4px 0 0' }}>{d.lines.length ? `${d.lines.length} lines from ${d.lines_from || 'the 15-minute history'} before today` : 'The lines are worked out from the 15-minute history before today (loading).'}
+          {' · '}the candles move with every live tick · click a chart to zoom with the wheel (Ctrl + wheel any time), drag to move it</p>
+        {named.length > 0 && (
+          <div className="lnchips">{[...named.map((l) => ({ k: l.name, p: l.price, t: l.touches })), { k: 'NOW', p: last, t: -1 }].sort((a, b) => b.p - a.p).map((x) => (
+            <span key={x.k} className={'lnchip ' + (x.k === 'NOW' ? 'now' : x.k[0] === 'R' ? 'r' : 's')}><b>{x.k}</b> {num(x.p)}{x.t >= 0 ? <small> · {x.t} touches</small> : null}</span>))}</div>
+        )}
+        <Chart candles={c15} lines={[...srLines, ...tradeLines]} segs={NO_SEGS} fitKey="c15" height={380} spec={futSpec} step={900} start="always" bars={125} right={6} />
       </div>
 
       <div className="card">
         <h3 style={{ margin: 0 }}>3 minute · today · {(d.live_channels ?? []).length ? `watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')} (orange)` : 'a channel appears when a setup is watched'}{shown ? ` · last break ${shown.kind} ${shown.t.slice(11)} (purple)` : ''}</h3>
-        <Chart candles={d.candles3} lines={tradeLines} segs={segs} fitKey="c3" height={320} />
+        <p className="sub" style={{ margin: '4px 0 0' }}>15-minute support (green) / resistance (red) lines drawn here too{above || below ? `: nearest ${below ? `S1 ${num(below.price)}` : ''}${above && below ? ' · ' : ''}${above ? `R1 ${num(above.price)}` : ''}` : ''}</p>
+        <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>
       {(['CALL', 'PUT'] as const).map((side) => {
         const o = d.options?.[side]
-        const lines: Line[] = p && p.side === side ? [{ price: p.entry, title: `BUY ${p.lots} lots`, color: '#2563eb' }] : []
+        const lines: Line[] = p && p.side === side ? [{ price: p.entry, title: `BUY ${p.lots} lots`, color: '#2563eb', dash: true }] : []
+        const spec = tickOn && o?.token ? `NFO:${o.token}` : null
         return (
           <div className="card" key={side}>
             <h3 style={{ margin: 0 }}><span style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626', color: '#fff', borderRadius: 6, padding: '3px 10px', marginRight: 10, fontSize: 13 }}>
-              ATM {side} · 3 MIN</span>{o ? `${o.symbol}${o.held ? ' (open trade)' : ''}${o.ltp != null ? ` · ${num(o.ltp)}` : ''}` : 'loading…'}</h3>
-            <Chart candles={o?.candles ?? []} lines={lines} segs={[]} fitKey={`${side}-${o?.symbol ?? ''}`} height={280} />
+              ATM {side} · 3 MIN</span>{o ? <>{o.symbol}{o.held ? ' (open trade)' : ''}<LivePx spec={spec} fallback={o.ltp} render={(v) => (v != null ? ` · ${num(v)}` : '')} /></> : 'loading…'}</h3>
+            <Chart candles={o?.candles ?? NO_CANDLES} lines={lines} segs={NO_SEGS} fitKey={`${side}-${o?.symbol ?? ''}`} height={280} spec={spec} step={180} start="sameDay" bars={125} />
           </div>
         )
       })}

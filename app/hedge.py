@@ -330,6 +330,31 @@ def set_lines(u: dict, lines: list[dict], now: dt.datetime) -> None:
     u["lines"] = clean                   # a line drawn / dragged is no longer written to the log (owner, 22 Dec 2026: "jo log hai unhe hatado")
 
 
+HAND_LINES_CLEARED = "2026-12-23"
+
+
+def clear_hand_lines_once(now: dt.datetime) -> int:
+    """Once (owner, 23 Dec 2026: "weekly hedge jo hamne line banayi woh sare user ki hata dena", asked: the hand-drawn lines): every
+    person's own lines leave the chart and the break check; the system's daily / weekly and 15-minute lines stay and keep working. The
+    removed lines are kept in the state ("lines_removed") and written in each person's log. Returns how many were removed."""
+    st = load_state()
+    if st.get("hand_lines_cleared") == HAND_LINES_CLEARED:
+        return 0
+    n = 0
+    for u in st.get("users", {}).values():
+        old = u.get("lines") or []
+        if old:
+            u.setdefault("lines_removed", []).append({"t": now.strftime("%Y-%m-%d %H:%M:%S"), "lines": old})
+            u["lines"] = []
+            u.setdefault("log", [])
+            note(u, "your hand-drawn lines were removed (" + ", ".join(f"{x['price']:.0f}" for x in old) + "); the system's lines stay", now)
+            n += len(old)
+    st["hand_lines_cleared"] = HAND_LINES_CLEARED
+    save_state(st)
+    log.info("weekly hedge: %d hand-drawn line(s) removed (the system's lines stay)", n)
+    return n
+
+
 # ------------------------------------------------------------------------------------------------------------------ the runner (paper)
 class Runner:
     """Polls every few seconds in NSE hours: on each weekly expiry day at 09:30 the square-off and the new entry; a line check at every
@@ -787,6 +812,11 @@ class Runner:
 
     async def loop(self) -> None:
         from app.paper_trading.engine import now_ist
+        try:
+            async with self.lock:
+                clear_hand_lines_once(now_ist())
+        except Exception:
+            log.exception("hedge: removing the hand-drawn lines failed")
         await asyncio.sleep(20)
         while True:
             try:
