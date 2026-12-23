@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // a chart that takes any call (jsdom has no canvas); the pushed ticks are off
@@ -18,7 +18,7 @@ const base = { enabled: true, capital: 10_000_000, risk_pct: 1, lot_size: 65, fu
 const BUY = { ...base, book: 'buy', position: null, booked: 1_000, net: 900, wins: 1, count: 1,
   trades: [{ id: 'b1', entered: '2026-12-22 10:42:00', exited: '2026-12-22 12:42:00', kind: '1R', side: 'CALL', symbol: 'NIFTY 25700 CE', entry: 120, exit: 121,
     fut_entry: 25757.5, fut_exit: 25870.6, lots: 1, qty: 1_000, why: 'TARGET 1:2', pnl: 1_000, charges: 50, slippage: 50 }],
-  options: { CALL: { symbol: 'NIFTY 25700 CE', token: 'C0', ltp: 120, held: false, candles: [] }, PUT: { symbol: 'NIFTY 25700 PE', token: 'P0', ltp: 110, held: false, candles: [] } } }
+  options: { CALL: { symbol: 'NIFTY29DEC2625700CE', token: 'C0', strike: 25700, ltp: 120, held: false, candles: [] }, PUT: { symbol: 'NIFTY29DEC2625700PE', token: 'P0', strike: 25700, ltp: 110, held: false, candles: [] } } }
 const SELL = { ...base, book: 'sell', booked: 22_750, net: 20_000, wins: 1, count: 1,
   position: { entered: '2026-12-23 10:42:00', kind: '1R', setup: '2026-12-23 10:00', side: 'CALL', type: 'PE', fut_entry: 25757.5, stop: 25700, target: 25870,
     lots: 89, qty: 5785, risk_rs: 99_550, fut: 25760, open_pnl: 5_000, credit: 81.4, margin_rs: 4_237_351, max_loss_rs: 1_264_977,
@@ -26,8 +26,8 @@ const SELL = { ...base, book: 'sell', booked: 22_750, net: 20_000, wins: 1, coun
   trades: [{ id: 's1', entered: '2026-12-22 10:42:00', exited: '2026-12-22 12:42:00', kind: '1R', side: 'CALL', type: 'PE', symbol: 'NIFTY 25650 PE',
     hedge_symbol: 'NIFTY 25350 PE', entry: 81.4, exit: 77.5, sell_entry: 103.1, sell_exit: 98.0, hedge_entry: 21.7, hedge_exit: 20.5, fut_entry: 25757.5,
     fut_exit: 25870.6, lots: 89, qty: 5785, why: 'TARGET 1:2', pnl: 22_750, charges: 1_500, slippage: 1_250 }],
-  options: { CALL: { symbol: 'NIFTY 25750 CE', token: 'C1', ltp: 90, held: false, candles: [], hedge: { symbol: 'NIFTY 26050 CE', token: 'C2', ltp: 13 } },
-    PUT: { symbol: 'NIFTY 25650 PE', token: 'P1', ltp: 100, held: true, candles: [], hedge: { symbol: 'NIFTY 25350 PE', token: 'P2', ltp: 21 } } } }
+  options: { CALL: { symbol: 'NIFTY29DEC26C25750', token: 'C1', strike: 25750, ltp: 90, held: false, candles: [], hedge: { symbol: 'NIFTY29DEC26C26050', token: 'C2', strike: 26050, ltp: 13 } },
+    PUT: { symbol: 'NIFTY29DEC26P25650', token: 'P1', strike: 25650, ltp: 100, held: true, candles: [], hedge: { symbol: 'NIFTY29DEC26P25350', token: 'P2', strike: 25350, ltp: 21 } } } }
 
 const ok = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))
 
@@ -47,7 +47,10 @@ describe('Channel Break tabs (owner, 23 Dec 2026: "option buying" / "option sell
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ChannelPage /></QueryClientProvider>)
     expect(await screen.findByRole('heading', { name: /Option Buying · ATM CALL \/ PUT/ })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Option Buying' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByText(/BUY the ATM CALL/)).toBeInTheDocument()
+    const steps = (side: 'UP' | 'DOWN') => within(screen.getByRole('list', { name: `Break ${side} steps` })).getAllByRole('listitem').map((li) => li.textContent)
+    expect(steps('UP')).toEqual(['1Buythe ATMCALL 25,700₹120.00'])                  // as a person reads it: no exchange symbol
+    expect(steps('DOWN')).toEqual(['1Buythe ATMPUT 25,700₹110.00'])
+    expect(screen.getByText('Expiry 29 Dec')).toBeInTheDocument()
     expect(screen.getAllByText('₹1,000').length).toBeGreaterThan(0)                  // Option Buying's booked P&L
     expect(calls.every((c) => !c.url.includes('b=sell'))).toBe(true)
 
@@ -55,8 +58,9 @@ describe('Channel Break tabs (owner, 23 Dec 2026: "option buying" / "option sell
     expect(await screen.findByRole('heading', { name: /Option Selling · directional hedge/ })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Option Selling' })).toHaveAttribute('aria-selected', 'true')
     expect(calls.some((c) => c.url.includes('b=sell'))).toBe(true)
-    expect(screen.getByText(/1\) BUY the PUT 300 pts lower \(hedge\)/)).toBeInTheDocument()   // the hedge first ...
-    expect(screen.getByText(/2\) SELL the PUT 1 strike under the ATM/)).toBeInTheDocument()   // ... then the option sold
+    expect(steps('UP')).toEqual(['1Buy hedge300 pts lowerPUT 25,350₹21.00', '2Sell1 strike under the ATMPUT 25,650₹100.00'])   // the hedge first, then the sold one
+    expect(steps('DOWN')).toEqual(['1Buy hedge300 pts higherCALL 26,050₹13.00', '2Sell1 strike over the ATMCALL 25,750₹90.00'])
+    expect(screen.getByText('1) Buy back the sold option → 2) Sell the hedge')).toBeInTheDocument()
     expect(screen.getByText('1) Hedge bought')).toBeInTheDocument()
     expect(screen.getByText('2) Sold')).toBeInTheDocument()
     expect(screen.getAllByText('₹22,750').length).toBeGreaterThan(0)                 // its own booked P&L, not Option Buying's

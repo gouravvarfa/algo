@@ -180,37 +180,76 @@ const NO_SEGS: Seg[] = []
 const NO_CANDLES: Candle[] = []
 const BOOK_KEY = 'channel.book'
 
-/** Each tab's rules, big at the top (owner, 23 Dec 2026: "uske rules dikhne chahiye uppar ki yah hoga isme bada bada uppar hi"), with the
- * options they would trade right now. */
+type OptNow = { symbol: string; strike?: number; ltp: number | null } | null | undefined
+const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']
+/** "29 Dec" from an option symbol of Angel One (NIFTY29DEC2625300PE) or Sahi (NIFTY29DEC26P25300); '' when none is found. */
+const expiryOf = (sym?: string) => {
+  const m = sym?.match(/(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}/)
+  return m && MONTHS.includes(m[2]) ? `${Number(m[1])} ${m[2][0]}${m[2].slice(1).toLowerCase()}` : ''
+}
+const px2 = (v: number) => '₹' + v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+/** One step of a rule: what is done, to which option (as a person reads it: "PUT 25,300", not the exchange symbol) and its price now. */
+function Step({ n, act, note, type, o }: { n: number; act: string; note: string; type: 'CALL' | 'PUT'; o: OptNow }) {
+  return (
+    <li>
+      <span className="cbr-n">{n}</span>
+      <span className="cbr-act">{act}<small>{note}</small></span>
+      <span className="cbr-opt">{o ? (o.strike ? `${type} ${o.strike.toLocaleString('en-IN')}` : o.symbol) : type}</span>
+      <span className="cbr-px">{o?.ltp != null ? px2(o.ltp) : '–'}</span>
+    </li>
+  )
+}
+
+/** Each tab's rules at the top (owner, 23 Dec 2026: "uske rules dikhne chahiye uppar ki yah hoga isme bada bada uppar hi"; then "font bhot
+ * gande lag rahe hai" about the first version, a wall of big bold boxes): the two breaks side by side, each a short numbered list of what
+ * is bought and sold with the options and prices of right now, then the exit and the size in two lines. */
 function Rules({ d, sell }: { d: Data; sell: boolean }) {
   const r = d.rules
   const gap = r.hedge_gap ?? 300
   const risk = rs((d.capital * d.risk_pct) / 100)
   const call = d.options?.CALL, put = d.options?.PUT
-  const now = (o?: { symbol: string } | null) => (o ? <small> · now {o.symbol}</small> : null)
+  const expiry = expiryOf(call?.symbol ?? put?.symbol)
   return (
     <div className="card cbrules">
-      <h2>{sell ? 'Option Selling · directional hedge' : 'Option Buying · ATM CALL / PUT'} <span className="chip">PAPER</span></h2>
-      {sell ? (<>
-        <div className="rule"><b className="up">▲ Break UP</b> (3-min close above the channel):
-          <span className="step">1) BUY the PUT {gap} pts lower (hedge){now(put?.hedge)}</span> → <span className="step">2) SELL the PUT 1 strike under the ATM{now(put)}</span></div>
-        <div className="rule"><b className="down">▼ Break DOWN</b> (3-min close below the channel):
-          <span className="step">1) BUY the CALL {gap} pts higher (hedge){now(call?.hedge)}</span> → <span className="step">2) SELL the CALL 1 strike over the ATM{now(call)}</span></div>
-        <div className="rule"><b>Exit</b> (read on the NIFTY future): stop 1 pt beyond the other side of the channel · target 1:{r.rr} · out {r.exit_at} →
-          <span className="step">1) BUY back the sold option</span> → <span className="step">2) SELL the hedge</span></div>
-        <div className="rule"><b>Size</b>: {risk} ({d.risk_pct}% of the capital) is lost if the stop is hit · time decay is our profit · never sold without the hedge ·
-          one trade at a time · its own trades and P&amp;L</div>
-      </>) : (<>
-        <div className="rule"><b className="up">▲ Break UP</b> (3-min close above the channel): <span className="step">BUY the ATM CALL{now(call)}</span></div>
-        <div className="rule"><b className="down">▼ Break DOWN</b> (3-min close below the channel): <span className="step">BUY the ATM PUT{now(put)}</span></div>
-        <div className="rule"><b>Exit</b> (read on the NIFTY future): stop 1 pt beyond the other side of the channel · target 1:{r.rr} · out {r.exit_at} →
-          <span className="step">SELL the option</span></div>
-        <div className="rule"><b>Size</b>: {risk} ({d.risk_pct}% of the capital) is lost if the stop is hit ({r.delta} × stop points × lot) · one trade at a time ·
-          its own trades and P&amp;L</div>
-      </>)}
-      <div className="sub" style={{ marginTop: 6 }}>Setups on the 15-min {d.future?.symbol ?? 'NIFTY future'}: One Red ({r.run_greens}+ greens, {r.run_points}+ pts, then a red),
+      <div className="cbr-head">
+        <div>
+          <div className="cbr-kicker">Rules</div>
+          <h2>{sell ? 'Option Selling · directional hedge' : 'Option Buying · ATM CALL / PUT'}</h2>
+          <p className="cbr-lead">{sell ? 'Sell an option in the direction of the break, its hedge bought first. Time decay is our profit.'
+            : 'Buy the ATM option in the direction of the break.'}</p>
+        </div>
+        <div className="cbr-tags">{expiry && <span className="chip muted">Expiry {expiry}</span>}<span className="chip">PAPER</span></div>
+      </div>
+      <div className="cbr-grid">
+        <div className="cbr-side up">
+          <div className="cbr-side-h"><b>▲ Break UP</b><small>3-min close above the channel</small></div>
+          <ol className="cbr-steps" aria-label="Break UP steps">
+            {sell ? (<>
+              <Step n={1} act="Buy hedge" note={`${gap} pts lower`} type="PUT" o={put?.hedge} />
+              <Step n={2} act="Sell" note="1 strike under the ATM" type="PUT" o={put} />
+            </>) : <Step n={1} act="Buy" note="the ATM" type="CALL" o={call} />}
+          </ol>
+        </div>
+        <div className="cbr-side down">
+          <div className="cbr-side-h"><b>▼ Break DOWN</b><small>3-min close below the channel</small></div>
+          <ol className="cbr-steps" aria-label="Break DOWN steps">
+            {sell ? (<>
+              <Step n={1} act="Buy hedge" note={`${gap} pts higher`} type="CALL" o={call?.hedge} />
+              <Step n={2} act="Sell" note="1 strike over the ATM" type="CALL" o={call} />
+            </>) : <Step n={1} act="Buy" note="the ATM" type="PUT" o={put} />}
+          </ol>
+        </div>
+      </div>
+      <dl className="cbr-facts">
+        <div><dt>Exit</dt><dd>Stop 1 pt beyond the other side of the channel · target 1:{r.rr} · out at {r.exit_at}, read on the NIFTY future
+          <span className="ord">{sell ? '1) Buy back the sold option → 2) Sell the hedge' : 'Sell the option'}</span></dd></div>
+        <div><dt>Size</dt><dd>{risk} ({d.risk_pct}% of the capital) is lost if the stop is hit{sell ? '' : ` (${r.delta} × stop points × lot)`} · one trade at a time
+          {sell ? ' · never sold without the hedge' : ''} · its own trades and P&amp;L</dd></div>
+      </dl>
+      <p className="sub cbr-foot">Setups on the 15-min {d.future?.symbol ?? 'NIFTY future'}: One Red ({r.run_greens}+ greens, {r.run_points}+ pts, then a red),
         One Green (the mirror), or a red candle rejected at a resistance → the 3-min channel of that move; entries until {r.last_break}.
-        Both tabs take the same breaks.</div>
+        Both tabs take the same breaks.</p>
     </div>
   )
 }
@@ -228,9 +267,9 @@ export default function ChannelPage() {
   }
   return (
     <div className="page">
-      <div className="cbtabs" role="tablist">
+      <div className="seg big cbtabs" role="tablist" aria-label="Channel Break">
         {(['buy', 'sell'] as const).map((b) => (
-          <button key={b} role="tab" aria-selected={book === b} className={book === b ? 'btn primary' : 'btn'} onClick={() => pick(b)}>
+          <button key={b} type="button" role="tab" aria-selected={book === b} className={book === b ? 'on' : ''} onClick={() => pick(b)}>
             {b === 'buy' ? 'Option Buying' : 'Option Selling'}</button>))}
       </div>
       <Content key={book} book={book} />
@@ -377,7 +416,7 @@ function Content({ book }: { book: Book }) {
         <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(420px, 100%), 1fr))', gap: 16 }}>{/* never wider than a phone */}
       {(['CALL', 'PUT'] as const).map((side) => {
         const o = d.options?.[side]
         const spec = tickOn && o?.token ? `NFO:${o.token}` : null

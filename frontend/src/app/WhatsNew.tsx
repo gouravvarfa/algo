@@ -6,6 +6,15 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-23-cleaner-rules',
+    title: "What's new",
+    items: [
+      'Channel Break: cleaner rules on top: Break UP and Break DOWN side by side, each a short numbered list of what is bought and sold.',
+      'The options read as "PUT 25,300 · ₹100.30" (today\'s strikes and prices), no long exchange symbols; lighter, calmer fonts.',
+      'Option Buying / Option Selling as one switch on top, like the Angel One / Sahi one; the charts fit a phone screen.',
+    ],
+  },
+  {
     id: '2026-12-23-option-selling',
     title: "What's new",
     items: [
