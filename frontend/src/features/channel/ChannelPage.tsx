@@ -206,7 +206,9 @@ const nextTitle = (p: PosBase, first?: number, card = false) =>
 /** The setups table's last cell: the One Red (One Green) armed, or the entry it gave. */
 const oneCell = (s: Setup, state: string) => {
   const up = s.break?.side === 'CALL', one = up ? 'One Red' : 'One Green'
-  if (s.entry) return `${one} ${s.entry.one.slice(11)} → in ${s.entry.t.slice(0, 8)} @ ${num(s.entry.fut)} · stop ${num(s.entry.stop)}`
+  // a setup that shared its One Red with the trade taken (one trade at a time) shows the cross, not an entry of its own
+  if (s.entry) return /entry$/.test(state) ? `${one} ${s.entry.one.slice(11)} → in ${s.entry.t.slice(0, 8)} @ ${num(s.entry.fut)} · stop ${num(s.entry.stop)}`
+    : `${one} ${s.entry.one.slice(11)} crossed ${s.entry.t.slice(0, 8)} @ ${num(s.entry.fut)} (not taken)`
   if (s.one) return `${one} ${s.one.t.slice(11)}: in ${up ? 'above' : 'under'} ${num(up ? s.one.high : s.one.low)} · stop ${num(up ? s.one.low : s.one.high)}`
   return s.break && /entry$/.test(state) ? `${num(s.break.stop)} / ${num(s.break.target)} (old rule)` : '–'
 }
