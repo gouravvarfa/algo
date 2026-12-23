@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
+import { noPageZoom } from '../../lib/chartScroll'
 
 export interface HLine { id: string; price: number; tf: 'D' | 'W' }
 /** A line the system drew itself (daily / weekly at the entry, the entry day's nearby 15-minute ones): shown dashed, never dragged. */
@@ -239,6 +240,7 @@ function LineChart({ tf, lines, system = [], position, drawing, onAdd, onMove, o
       crosshair: { mode: 0 },                     // Normal: the crosshair follows the mouse (Magnet snapped it to the close, away from the '+')
       grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 78 },
       timeScale: { borderColor: border, timeVisible: tf === '15m' || tf === '5m', secondsVisible: false, rightOffset: 4 } })
+    const unzoom = noPageZoom(el)                 // a pinch zooms the chart, never the whole page
     const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
     fitted.current = false
     chart.current = c
@@ -339,6 +341,7 @@ function LineChart({ tf, lines, system = [], position, drawing, onAdd, onMove, o
       el.removeEventListener('pointerleave', leave)
       window.removeEventListener('keydown', key)
       preview.current = null
+      unzoom()
       c.remove()
       chart.current = null
       series.current = null

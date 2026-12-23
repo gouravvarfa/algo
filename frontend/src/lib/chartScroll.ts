@@ -10,6 +10,29 @@ export const PAGE_FRIENDLY_CHART = {
   kineticScroll: { mouse: false, touch: false },
 } as const
 
+const GESTURES = ['gesturestart', 'gesturechange', 'gestureend'] as const
+
+/** A two-finger pinch over a chart zooms the chart, never the whole page (owner, 23 Dec 2026: a pinch on a chart enlarged the whole
+ * tool; the scanner had the same bug and the same fix). The browser's own page zoom is stopped while the gesture is over the chart:
+ * Safari's / the iPad's gesture events, a touch move with two or more fingers, and a trackpad pinch (it comes as the wheel with Ctrl).
+ * The chart still gets every one of these events and zooms itself; one finger and the plain wheel are left alone, so the page still
+ * scrolls. The listeners are not passive (the browser ignores preventDefault in a passive one) and sit on the chart's own box, so a
+ * touch anywhere else on the page scrolls at full speed. Put it on EVERY chart's box, panes included. Returns a cleanup function. */
+export function noPageZoom(host: HTMLElement): () => void {
+  const stop = (e: Event) => { if (e.cancelable) e.preventDefault() }
+  const pinch = (e: TouchEvent) => { if (e.touches.length > 1 && e.cancelable) e.preventDefault() }
+  const trackpad = (e: WheelEvent) => { if (e.ctrlKey && e.cancelable) e.preventDefault() }
+  const o: AddEventListenerOptions = { passive: false }
+  for (const g of GESTURES) host.addEventListener(g, stop, o)
+  host.addEventListener('touchmove', pinch, o)
+  host.addEventListener('wheel', trackpad, o)
+  return () => {
+    for (const g of GESTURES) host.removeEventListener(g, stop)
+    host.removeEventListener('touchmove', pinch)
+    host.removeEventListener('wheel', trackpad)
+  }
+}
+
 const ACTIVE = {
   handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
   handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
@@ -40,19 +63,17 @@ export function attachChartFocus(host: HTMLElement, chart: IChartApi, onChange: 
       ts.setVisibleLogicalRange({ from: mid - (mid - r.from) * k, to: mid + (r.to - mid) * k })
     }
   }
-  // a pinch zooms the chart, never the whole page (Safari's own gesture events); a vertical swipe still scrolls the page (pan-y), so a page
-  // of stacked charts never traps the finger
-  const noPageZoom = (e: Event) => e.preventDefault()
-  const gestures = ['gesturestart', 'gesturechange', 'gestureend'] as const
+  // a pinch zooms the chart, never the whole page; a vertical swipe still scrolls the page (pan-y), so a page of stacked charts never
+  // traps the finger
+  const unzoom = noPageZoom(host)
   host.style.touchAction = 'pan-y'
   host.style.overscrollBehavior = 'contain'
-  for (const g of gestures) host.addEventListener(g, noPageZoom, { passive: false })
   host.addEventListener('pointerdown', onDown)
   host.addEventListener('wheel', onWheel, { passive: false })
   document.addEventListener('pointerdown', onOutside)
   document.addEventListener('keydown', onKey)
   return () => {
-    for (const g of gestures) host.removeEventListener(g, noPageZoom)
+    unzoom()
     host.removeEventListener('pointerdown', onDown)
     host.removeEventListener('wheel', onWheel)
     document.removeEventListener('pointerdown', onOutside)

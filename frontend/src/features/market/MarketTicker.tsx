@@ -3,6 +3,7 @@ import { createChart, type ISeriesApi, type LogicalRange, type UTCTimestamp } fr
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { get } from '../../lib/api'
+import { noPageZoom } from '../../lib/chartScroll'
 import { fresh, type Tick, useLiveTicks } from '../../lib/stream'
 import { bollinger, rsi } from './indicators'
 import './market.css'
@@ -245,6 +246,7 @@ export function IndexChart({ item, onClose }: { item: TickerItem; onClose: () =>
       rightPriceScale: { borderColor: line, minimumWidth: 78, scaleMargins: { top: 0.06, bottom: lowerPanes + 0.03 } },
       timeScale: { borderColor: line, timeVisible: !DAILY(tf), secondsVisible: false, rightOffset: 4, visible: !ind.rsi },
     })
+    const unzoom = [noPageZoom(el)]               // a pinch zooms the chart, never the whole page (the RSI pane too, below)
     const t = (k: Candle) => k.time as UTCTimestamp
     const s = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false })
     const bbs: Partial<Record<'upper' | 'lower' | 'mid', ISeriesApi<'Line'>>> = {}
@@ -274,6 +276,7 @@ export function IndexChart({ item, onClose }: { item: TickerItem; onClose: () =>
         timeScale: { borderColor: line, timeVisible: !DAILY(tf), secondsVisible: false, rightOffset: 4 },
         handleScroll: false, handleScale: false,
       })
+      unzoom.push(noPageZoom(rbox.current))
       const r = rc.addLineSeries({ color: purple, lineWidth: 1, priceLineVisible: false, lastValueVisible: true,
         autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) })
       rsiLine = r
@@ -297,6 +300,7 @@ export function IndexChart({ item, onClose }: { item: TickerItem; onClose: () =>
       const r = c.timeScale().getVisibleLogicalRange()
       if (r) view.current = { tf, range: r }
       ser.current = null
+      unzoom.forEach((f) => f())
       c.remove(); rc?.remove()
     }
   }, [candles, tf, item.prev_close, ind.bb, ind.rsi, showVol, bands, rs]) // eslint-disable-line react-hooks/exhaustive-deps

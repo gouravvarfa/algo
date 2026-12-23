@@ -14,6 +14,7 @@ export const NOTES: { id: string; title: string; items: string[] }[] = [
       'Time decay is now our profit; the same stop / 1:2 target / 15:15 exit on the future and the same risk per trade.',
       'Each tab has its own switch, its own trades and its own P&L.',
       'The rules of each tab are shown big at the top. Paper only.',
+      'All charts: a two-finger pinch (or a trackpad pinch) zooms only the chart, never the whole page.',
     ],
   },
   {

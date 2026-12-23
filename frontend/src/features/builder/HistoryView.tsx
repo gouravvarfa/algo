@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { get } from '../../lib/api'
-import { PAGE_FRIENDLY_CHART } from '../../lib/chartScroll'
+import { PAGE_FRIENDLY_CHART, noPageZoom } from '../../lib/chartScroll'
 import { cssVar, useTheme } from '../../lib/theme'
 import { n0 } from '../../lib/format'
 import type { BtMetrics } from './ResultView'
@@ -27,6 +27,7 @@ function CompareChart({ runs }: { runs: Run[] }) {
   useEffect(() => {
     if (!host.current) return
     const ch: IChartApi = createChart(host.current, { ...PAGE_FRIENDLY_CHART, autoSize: true, height: 280, layout: { background: { color: 'transparent' }, textColor: cssVar('--text-secondary') }, grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(128,128,128,.15)' } } })
+    const unzoom = noPageZoom(host.current)      // a pinch zooms the chart, never the whole page
     runs.forEach((r, i) => {
       if (!r.metrics.trades) return
       const by: Record<string, number> = {}
@@ -34,7 +35,7 @@ function CompareChart({ runs }: { runs: Run[] }) {
       ch.addLineSeries({ color: COLS[i], lineWidth: 2, title: r.strategy.name }).setData(Object.entries(by).map(([t, v]) => ({ time: t as unknown as UTCTimestamp, value: v })))
     })
     ch.timeScale().fitContent()
-    return () => ch.remove()
+    return () => { unzoom(); ch.remove() }
   }, [runs, dark])
   return <div ref={host} style={{ height: 280 }} />
 }

@@ -1,6 +1,6 @@
 import { createChart, type IChartApi, type UTCTimestamp } from 'lightweight-charts'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { PAGE_FRIENDLY_CHART } from '../../lib/chartScroll'
+import { PAGE_FRIENDLY_CHART, noPageZoom } from '../../lib/chartScroll'
 import { cssVar, useTheme } from '../../lib/theme'
 import { n0, num, sign } from '../../lib/format'
 
@@ -23,6 +23,7 @@ function EquityChart({ metrics }: { metrics: BtMetrics }) {
   useEffect(() => {
     if (!host.current) return
     const ch: IChartApi = createChart(host.current, { ...PAGE_FRIENDLY_CHART, autoSize: true, height: 280, layout: { background: { color: 'transparent' }, textColor: cssVar('--text-secondary') }, grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(128,128,128,.15)' } } })
+    const unzoom = noPageZoom(host.current)      // a pinch zooms the chart, never the whole page
     const by: Record<string, BtMetrics['equity'][number]> = {}
     metrics.equity.forEach((p) => { by[p.date] = p })
     const pts = Object.values(by)
@@ -30,7 +31,7 @@ function EquityChart({ metrics }: { metrics: BtMetrics }) {
     ch.addHistogramSeries({ color: 'rgba(220,38,38,.45)', priceScaleId: 'dd' }).setData(pts.map((p) => ({ time: p.date as unknown as UTCTimestamp, value: p.drawdown })))
     ch.priceScale('dd').applyOptions({ scaleMargins: { top: 0.7, bottom: 0 } })
     ch.timeScale().fitContent()
-    return () => ch.remove()
+    return () => { unzoom(); ch.remove() }
   }, [metrics, dark])
   return <div ref={host} style={{ height: 280 }} />
 }
