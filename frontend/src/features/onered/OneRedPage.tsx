@@ -54,7 +54,7 @@ export function Tag({ text, bg }: { text: string; bg: string }) {
 }
 
 /** One live candle chart with price lines (the lines are redrawn on every refresh; the view is fitted when `fitKey` changes). */
-export function Candles({ candles, lines, fitKey, height }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number }) {
+export function Candles({ candles, lines, fitKey, height, noWicks = false }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number; noWicks?: boolean }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -71,7 +71,7 @@ export function Candles({ candles, lines, fitKey, height }: { candles: Candle[];
     const c = createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: muted, fontSize: 11, attributionLogo: false },
       crosshair: { mode: 0 }, grid: { vertLines: { color: border }, horzLines: { color: border } }, rightPriceScale: { borderColor: border, minimumWidth: 70 },
       timeScale: { borderColor: border, timeVisible: true, secondsVisible: false, rightOffset: 4 } })
-    series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false,
+    series.current = c.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, wickVisible: !noWicks, borderVisible: false,
       // the price scale also takes in the lines (entry, stop, next level): a line outside the candles' range is still on screen
       autoscaleInfoProvider: (base: () => AutoscaleInfo | null) => {
         const r = base()
@@ -223,17 +223,12 @@ export default function OneRedPage() {
   const [cap, setCap] = useState('')
   const [risk, setRisk] = useState('')
   const [tf, setTf] = useState(3)
-  const [tab, setTab] = useState<'one' | 'fresh'>('one')
+  const [tab] = useState<'one' | 'fresh'>('fresh')      // owner, 24 Dec 2026: "one red me bus 10 star rehnedo baki 3 5 15 hata dena": only 10★ is shown
   const d = q.data
   if (q.isError) return <div className="page"><div className="card"><h2>One Red</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const s = d.setup, p = d.position
-  const tabs = (
-    <div className="row" style={{ gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-      <button className={tab === 'one' ? 'btn primary' : 'btn'} onClick={() => setTab('one')}>One Red · 3 / 5 / 15 min</button>
-      <button className={tab === 'fresh' ? 'btn primary' : 'btn'} onClick={() => setTab('fresh')}>10★ Fresh trend</button>
-    </div>
-  )
+  const tabs = null
   if (tab === 'fresh') {
     const row = d.compare?.rows.find((r) => r.tf === FRESH)
     const fp = row?.position
@@ -244,8 +239,10 @@ export default function OneRedPage() {
           <div><div className="sub">NIFTY</div><b style={{ fontSize: 20 }}>{num(d.nifty)}</b></div>
           <div><div className="sub">10★ trades / wins</div><b>{row?.count ?? 0} / {row?.wins ?? 0}</b></div>
           <div><div className="sub">10★ net (after est. costs)</div><b style={{ color: tone(row?.net) }}>{rs(row?.net ?? 0)}</b></div>
-          <div><div className="sub">Status (one switch for all One Red books)</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
+          <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
           <div><div className="sub">Capital · risk</div><b>{rs(d.capital)} · {d.risk_pct}%</b></div>
+          <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
+            {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
         <FreshCard row={row} rules={d.rules.fresh} riskPct={d.risk_pct} />
         <Charts tf={FRESH} setTf={setTf} compare={d.compare} books={[]} />

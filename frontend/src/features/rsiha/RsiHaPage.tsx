@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
-import { Countdown, Tag, type Candle, type Line } from '../onered/OneRedPage'
+import { Candles, Countdown, Tag, type Candle, type Line } from '../onered/OneRedPage'
 
 interface Plan { side: string; entry: number; stop: number; risk_pts: number; target: number; high_t: string | null; low_t: string | null }
 interface Side { phase: 'low' | 'up' | 'wait' | null; low: number | null; high: number | null; low_t: string | null; high_t: string | null; plan: Plan | null }
@@ -17,6 +17,7 @@ interface Rules { tf: number; rsi: number; oversold: number; overbought: number;
   last_entry: string; exit_at: string }
 export interface RsiHaData { enabled: boolean; capital: number; risk_pct: number; nifty: number | null; rsi: number | null; sides: Record<'CE' | 'PE', Side>
   position: Pos | null; trades: Trade[]; count: number; wins: number; gross: number; net: number; charges: number; log: Note[]; notes: Note[]; rules: Rules }
+interface OptData { side: 'CE' | 'PE'; option: { symbol: string; strike: number; expiry: string; held: boolean } | null; candles: Candle[]; lines: Line[]; ltp: number | null; source?: string }
 interface ChartData { candles: Candle[]; rsi: { time: number; value: number }[]; lines: Line[]; ltp: number | null }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
@@ -81,12 +82,70 @@ function HaChart({ d }: { d?: ChartData }) {
     <div ref={rhost} style={{ height: 170 }} /></>
 }
 
+/** The ATM call's or put's own 3-minute premium chart, Heikin Ashi bodies (the open option of that side while a trade is held). */
+function OptChart({ side }: { side: 'CE' | 'PE' }) {
+  const q = useQuery({ queryKey: ['rsi-ha-opt', side], queryFn: () => get<OptData>(`/api/rsi-ha/option?side=${side}`), refetchInterval: 2_000, retry: 1 })
+  const d = q.data, call = side === 'CE'
+  return (
+    <div className="card">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <h3 style={{ margin: 0 }}><Tag text={`OPTION · ${call ? 'CALL' : 'PUT'} · 3 MIN · HEIKIN ASHI`} bg={call ? '#15803d' : '#b91c1c'} />
+          {d?.option ? `${d.option.held ? 'Open' : 'ATM'} ${d.option.symbol}` : `ATM ${call ? 'call' : 'put'}`}{d?.ltp != null ? ` · ${num(d.ltp)}` : ''}</h3>
+        <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown tf={3} /><span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span></span>
+      </div>
+      {d && !d.option && <p className="sub">The ATM {call ? 'call' : 'put'} appears in market hours.</p>}
+      <Candles candles={d?.candles ?? []} lines={d?.lines ?? []} fitKey={`${side}-${d?.option?.symbol ?? ''}`} height={300} noWicks />
+    </div>
+  )
+}
+
 function phaseText(side: 'CE' | 'PE', s: Side, r: Rules) {
   const call = side === 'CE'
   if (s.plan) return <>READY · BUY ATM {call ? 'CALL' : 'PUT'} the moment NIFTY trades {call ? 'above' : 'below'} <b>{num(s.plan.entry)}</b> · SL <b style={{ color: 'var(--danger)' }}>{num(s.plan.stop)}</b> ({num(s.plan.risk_pts)} pts) · 70% at <b>{num(s.plan.target)}</b></>
   if (s.phase === 'low') return <>RSI {call ? `≤ ${r.near}` : `≥ ${r.near_ob}`} seen · {call ? 'LOW' : 'HIGH'} so far <b>{num(s.low)}</b> · waiting for a {call ? 'green' : 'red'} Heikin Ashi candle to confirm it</>
   if (s.phase === 'up') return <>{call ? 'LOW' : 'HIGH'} <b>{num(s.low)}</b> confirmed · {call ? 'HIGH' : 'LOW'} forming <b>{num(s.high)}</b> · waiting for the first {call ? 'red' : 'green'} Heikin Ashi candle</>
   return <>Waiting for RSI {call ? `${r.oversold} or near (≤ ${r.near})` : `${r.overbought} or near (≥ ${r.near_ob})`}</>
+}
+
+const GREEN = '#15803d', RED = '#b91c1c', SKY = '#0284c7'
+const tileBox = { background: 'var(--surface-2, #f4f6fa)', border: '1px solid var(--border, #e3e8f0)', borderRadius: 12, padding: '10px 14px' }
+
+function Tile({ label, value, color, big = true }: { label: string; value: React.ReactNode; color?: string; big?: boolean }) {
+  return <div style={tileBox}><div className="sub" style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.6 }}>{label}</div>
+    <div style={{ fontSize: big ? 22 : 16, fontWeight: 800, color, marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>{value}</div></div>
+}
+
+function RuleCard({ title, color, steps }: { title: string; color: string; steps: React.ReactNode[] }) {
+  return (
+    <div style={{ ...tileBox, borderLeft: `5px solid ${color}`, padding: '12px 16px' }}>
+      <div style={{ fontWeight: 800, color, letterSpacing: 0.5, marginBottom: 6 }}>{title}</div>
+      <ol style={{ margin: 0, paddingLeft: 20, lineHeight: 1.55, fontSize: 14.5 }}>{steps.map((x, i) => <li key={i}>{x}</li>)}</ol>
+    </div>
+  )
+}
+
+/** One side's setup as steps: RSI zone -> first swing -> second swing -> ready (the current step lit). */
+function Track({ side, s, r }: { side: 'CE' | 'PE'; s: Side; r: Rules }) {
+  const call = side === 'CE', color = call ? GREEN : RED
+  const at = s.phase === 'wait' ? 3 : s.phase === 'up' ? 2 : s.phase === 'low' ? 1 : 0
+  const steps = [call ? `RSI ≤ ${r.near}` : `RSI ≥ ${r.near_ob}`, call ? `LOW ${s.low != null ? num(s.low) : ''}` : `HIGH ${s.low != null ? num(s.low) : ''}`,
+    call ? `HIGH ${s.high != null ? num(s.high) : ''}` : `LOW ${s.high != null ? num(s.high) : ''}`, call ? 'BUY CALL above HIGH' : 'BUY PUT below LOW']
+  return (
+    <div style={{ ...tileBox, padding: '12px 16px' }}>
+      <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <Tag text={call ? 'CALL' : 'PUT'} bg={color} />
+        {steps.map((t, i) => (
+          <span key={i} className="row" style={{ alignItems: 'center', gap: 8 }}>
+            <span style={{ padding: '4px 10px', borderRadius: 999, fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap',
+              background: i < at ? 'var(--surface, #fff)' : i === at ? color : 'transparent', color: i === at ? '#fff' : i < at ? color : 'var(--text-muted, #8a96a8)',
+              border: `1px solid ${i <= at ? color : 'var(--border, #dfe4ec)'}` }}>{i < at ? '✓ ' : ''}{t.trim()}</span>
+            {i < steps.length - 1 && <span className="sub">→</span>}
+          </span>
+        ))}
+      </div>
+      <div style={{ marginTop: 8, fontSize: 14.5 }}>{phaseText(side, s, r)}</div>
+    </div>
+  )
 }
 
 /** RSI Reversal · Heikin Ashi (owner, 24 Dec 2026): NIFTY 3-minute HA + RSI(28); oversold -> LOW -> HIGH -> its break = BUY the ATM call,
@@ -103,61 +162,69 @@ export default function RsiHaPage() {
   if (q.isError) return <div className="page"><div className="card"><h2>RSI Reversal · Heikin Ashi</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const r = d.rules, p = d.position
+  const zone = d.rsi == null ? undefined : d.rsi <= r.near ? GREEN : d.rsi >= r.near_ob ? RED : undefined
+  const grid = (min: number) => ({ display: 'grid', gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))`, gap: 12 })
   return (
     <div className="page">
-      <div className="card" style={{ borderLeft: '4px solid #0ea5e9' }}>
-        <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
-          <h2 style={{ margin: 0 }}>RSI Reversal · Heikin Ashi · NIFTY {r.tf}-min · PAPER</h2>
+      <div className="card" style={{ borderTop: `4px solid ${SKY}` }}>
+        <div className="row" style={{ alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+          <div>
+            <h2 style={{ margin: 0 }}>RSI Reversal · Heikin Ashi · NIFTY {r.tf}-min · PAPER</h2>
+            <div className="sub" style={{ marginTop: 4 }}>NIFTY {r.tf}-min Heikin Ashi, no wicks: every level is the Heikin Ashi body · RSI({r.rsi}) {r.oversold} / {r.overbought}, near counts (≤ {r.near} / ≥ {r.near_ob})</div>
+          </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
-        <ol style={{ margin: '10px 0 10px 20px', padding: 0, lineHeight: 1.6, fontSize: 15 }}>
-          <li><b>Chart:</b> NIFTY {r.tf}-min Heikin Ashi, no wicks: every level is the Heikin Ashi <b>body</b>. RSI({r.rsi}) {r.oversold} / {r.overbought}; near counts: ≤ {r.near} / ≥ {r.near_ob}.</li>
-          <li><b style={{ color: 'var(--success)' }}>CALL:</b> RSI oversold → LOW (first green HA confirms) → HIGH (first red HA confirms) → pullback → NIFTY trades above the HIGH = <b>BUY ATM call at once</b>. SL = the LOW.</li>
-          <li><b style={{ color: 'var(--danger)' }}>PUT:</b> RSI overbought → HIGH (first red HA confirms) → LOW (first green HA confirms) → bounce → NIFTY trades below the LOW = <b>BUY ATM put at once</b>. SL = the HIGH.</li>
-          <li><b>Profit:</b> at 1:{r.rr} sell {r.book_pct}% · the rest keeps the original SL until the SL or {r.exit_at}. The SL level traded through before the entry → that swing is cancelled, a new one is looked for.</li>
-          <li><b>Size:</b> {d.risk_pct}% of capital ÷ ({r.delta} × SL points × lot) · ATM option, nearest weekly expiry · one trade at a time · no entry after {r.last_entry} · out at {r.exit_at}.</li>
-        </ol>
-        <div className="row" style={{ gap: 24, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div><div className="sub">NIFTY</div><b style={{ fontSize: 20 }}>{num(d.nifty)}</b></div>
-          <div><div className="sub">RSI ({r.rsi})</div><b style={{ fontSize: 20, color: d.rsi != null && d.rsi <= r.near ? 'var(--success)' : d.rsi != null && d.rsi >= r.near_ob ? 'var(--danger)' : 'inherit' }}>{num(d.rsi)}</b></div>
-          <div><div className="sub">Trades / wins</div><b>{d.count} / {d.wins}</b></div>
-          <div><div className="sub">Net (after est. costs)</div><b style={{ fontSize: 20, color: tone(d.net) }}>{rs(d.net)}</b></div>
-          <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
-          <div>
-            <div className="sub">Capital (risk per trade {rs(d.capital * d.risk_pct / 100)})</div>
-            <div className="row" style={{ gap: 6 }}>
-              <input className="input" style={{ width: 130 }} placeholder={String(d.capital)} value={cap} onChange={(e) => setCap(e.target.value.replace(/[^0-9]/g, ''))} />
-              <input className="input" style={{ width: 70 }} placeholder={`${d.risk_pct}%`} value={risk} onChange={(e) => setRisk(e.target.value.replace(/[^0-9.]/g, ''))} />
-              <button className="btn" disabled={(!cap && !risk) || settings.isPending}
-                onClick={() => { settings.mutate({ ...(cap ? { capital: Number(cap) } : {}), ...(risk ? { risk_pct: Number(risk) } : {}) }); setCap(''); setRisk('') }}>Save</button>
-            </div>
-          </div>
+        <div style={{ ...grid(140), marginTop: 14 }}>
+          <Tile label="NIFTY" value={num(d.nifty)} />
+          <Tile label={`RSI (${r.rsi})`} value={<>{num(d.rsi)}{zone && <span style={{ fontSize: 12, marginLeft: 6 }}>{zone === GREEN ? 'OVERSOLD' : 'OVERBOUGHT'}</span>}</>} color={zone} />
+          <Tile label="Trades / wins" value={`${d.count} / ${d.wins}`} />
+          <Tile label="Net after costs" value={rs(d.net)} color={tone(d.net)} />
+          <Tile label="Status" value={d.enabled ? 'ON' : 'OFF'} color={d.enabled ? 'var(--success)' : 'var(--danger)'} />
+        </div>
+        <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 }}>
+          <span className="sub">Capital {rs(d.capital)} · risk {d.risk_pct}% = {rs(d.capital * d.risk_pct / 100)} a trade</span>
+          <input className="input" style={{ width: 130 }} placeholder="new capital" value={cap} onChange={(e) => setCap(e.target.value.replace(/[^0-9]/g, ''))} />
+          <input className="input" style={{ width: 80 }} placeholder="risk %" value={risk} onChange={(e) => setRisk(e.target.value.replace(/[^0-9.]/g, ''))} />
+          <button className="btn" disabled={(!cap && !risk) || settings.isPending}
+            onClick={() => { settings.mutate({ ...(cap ? { capital: Number(cap) } : {}), ...(risk ? { risk_pct: Number(risk) } : {}) }); setCap(''); setRisk('') }}>Save</button>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Rules</h3>
+        <div style={grid(280)}>
+          <RuleCard title="CALL · RSI OVERSOLD" color={GREEN} steps={[<>RSI ≤ {r.near} (near {r.oversold})</>, <>LOW · the first <b>green</b> HA confirms it</>,
+            <>HIGH · the first <b>red</b> HA confirms it</>, <>a small pullback</>, <>NIFTY above the HIGH → <b>BUY ATM call at once</b></>, <>SL = the LOW</>]} />
+          <RuleCard title="PUT · RSI OVERBOUGHT" color={RED} steps={[<>RSI ≥ {r.near_ob} (near {r.overbought})</>, <>HIGH · the first <b>red</b> HA confirms it</>,
+            <>LOW · the first <b>green</b> HA confirms it</>, <>a small bounce</>, <>NIFTY below the LOW → <b>BUY ATM put at once</b></>, <>SL = the HIGH</>]} />
+          <RuleCard title="EXIT · SIZE · TIME" color={SKY} steps={[<>1:{r.rr} → sell <b>{r.book_pct}%</b></>, <>the rest: original SL, or {r.exit_at}</>,
+            <>SL broken before the entry → that swing is cancelled</>, <>{d.risk_pct}% of capital ÷ ({r.delta} × SL pts × lot)</>,
+            <>ATM, nearest weekly expiry · one trade at a time</>, <>no entry after {r.last_entry} · out at {r.exit_at}</>]} />
         </div>
       </div>
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Setups now</h3>
-        <div style={{ lineHeight: 1.8 }}>
-          <div><Tag text="CALL" bg="#15803d" />{phaseText('CE', d.sides.CE, r)}</div>
-          <div><Tag text="PUT" bg="#b91c1c" />{phaseText('PE', d.sides.PE, r)}</div>
+        <div style={{ display: 'grid', gap: 10 }}>
+          <Track side="CE" s={d.sides.CE} r={r} />
+          <Track side="PE" s={d.sides.PE} r={r} />
         </div>
       </div>
 
       {p && (
-        <div className="card">
-          <h3 style={{ marginTop: 0 }}>Open trade (paper) · BUY ATM {p.side === 'CE' ? 'CALL' : 'PUT'}</h3>
-          <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
-            <div><div className="sub">Option</div><b>{p.symbol}</b></div>
-            <div><div className="sub">Bought</div><b>{p.entered.slice(11, 16)} @ {num(p.entry)}</b></div>
-            <div><div className="sub">Now</div><b>{num(p.ltp)}</b></div>
-            <div><div className="sub">Lots (left)</div><b>{p.lots} ({p.left} open)</b></div>
-            <div><div className="sub">NIFTY entry level</div><b>{num(p.level)}</b></div>
-            <div><div className="sub">SL (NIFTY)</div><b style={{ color: 'var(--danger)' }}>{num(p.stop)}</b></div>
-            <div><div className="sub">1:{r.rr} · {p.book_lots} lots out</div><b>{p.legs.length ? 'done' : num(p.target)}</b></div>
-            <div><div className="sub">P&amp;L (booked + open)</div><b style={{ fontSize: 20, color: tone(p.open_pnl) }}>{rs(p.open_pnl)}</b></div>
-            {p.exit_due && <div className="sub" style={{ color: 'var(--danger)' }}>Exit ({p.exit_due}) waits for an option price</div>}
+        <div className="card" style={{ borderLeft: `5px solid ${p.side === 'CE' ? GREEN : RED}` }}>
+          <h3 style={{ marginTop: 0 }}>Open trade (paper) · BUY ATM {p.side === 'CE' ? 'CALL' : 'PUT'} · {p.symbol}</h3>
+          <div style={grid(140)}>
+            <Tile big={false} label="Bought" value={`${p.entered.slice(11, 16)} @ ${num(p.entry)}`} />
+            <Tile big={false} label="Now" value={num(p.ltp)} />
+            <Tile big={false} label="Lots (open)" value={`${p.lots} (${p.left})`} />
+            <Tile big={false} label="NIFTY entry level" value={num(p.level)} />
+            <Tile big={false} label="SL (NIFTY)" value={num(p.stop)} color="var(--danger)" />
+            <Tile big={false} label={`1:${r.rr} · ${p.book_lots} lots`} value={p.legs.length ? 'booked' : num(p.target)} />
+            <Tile label="P&L (booked + open)" value={rs(p.open_pnl)} color={tone(p.open_pnl)} />
           </div>
+          {p.exit_due && <p className="sub" style={{ color: 'var(--danger)' }}>Exit ({p.exit_due}) waits for an option price</p>}
         </div>
       )}
 
@@ -168,6 +235,9 @@ export default function RsiHaPage() {
         </div>
         <HaChart d={ch.data} />
       </div>
+
+      <OptChart side="CE" />
+      <OptChart side="PE" />
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>History (paper)</h3>

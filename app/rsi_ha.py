@@ -546,6 +546,36 @@ def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
                       "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M")}}
 
 
+def ha_bodies(cs: list[dict]) -> list[dict]:
+    """Chart candles {time, open, high, low, close} as Heikin Ashi bodies (no wicks), as the NIFTY chart draws them."""
+    out = heikin([{"t": c["time"], **c} for c in cs])
+    return [{"time": h["t"], "open": round(h["open"], 2), "high": round(max(h["open"], h["close"]), 2),
+             "low": round(min(h["open"], h["close"]), 2), "close": round(h["close"], 2)} for h in out]
+
+
+def leg_of(u: dict, runner: Runner | None, side: str, today: dt.date) -> dict | None:
+    """The option a side's chart shows: the person's open option of that side, else the ATM one (the strike nearest NIFTY now)."""
+    p = u.get("position")
+    if p and p["side"] == side:
+        return {k: p[k] for k in ("symbol", "strike", "expiry", "token")} | {"held": True}
+    o = runner.opts if runner is not None else None
+    spot = runner.ltp() if runner is not None else None
+    if not o or o["day"] != today.isoformat() or not o[side] or not spot:
+        return None
+    k = min(o[side], key=lambda s: abs(s - spot))
+    return {"symbol": o[side][k]["symbol"], "strike": k, "expiry": o["expiry"], "token": o[side][k]["token"], "held": False}
+
+
+def option_lines(u: dict, side: str) -> list[dict]:
+    p = u.get("position")
+    if not p or p["side"] != side:
+        return []
+    left = p["lots"] - sum(g["lots"] for g in p["legs"])
+    out = [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({left} open)", "color": "#2563eb"}]
+    out += [{"price": g["exit"], "title": f"SOLD {g['lots']} ({g['why']})", "color": "#d97706"} for g in p["legs"]]
+    return out
+
+
 def chart(st: dict, u: dict, runner: Runner | None, today: dt.date, keep: int = 160) -> dict:
     """NIFTY's 3-minute Heikin Ashi candles (the forming one included, from the live ticks), RSI(28) under them and the levels: a waiting
     setup's entry / stop / 1:1.15, or the open trade's."""

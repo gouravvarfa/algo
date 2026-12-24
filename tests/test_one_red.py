@@ -3,6 +3,14 @@ import asyncio
 import datetime as dt
 
 from app import one_red as R
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _old_books_on(monkeypatch, request):
+    """The 3 / 5 / 15 books are stopped in the app (owner, 24 Dec 2026: "bus 10 star rehnedo"); their rules are still tested here."""
+    if "stopped" not in request.node.name:
+        monkeypatch.setattr(R, "RUNNING", R.TIMEFRAMES)
 
 DAY = dt.date(2026, 12, 21)
 T = lambda h, m, s=0: dt.datetime(2026, 12, 21, h, m, s)
@@ -970,3 +978,14 @@ def test_fx_fetch_clears_an_earlier_refusal_once_the_candles_are_read():
 
     asyncio.run(main())
     assert fx["why"] is None and fx["idx"]
+
+
+def test_stopped_books_take_no_entry():
+    assert R.RUNNING == ()
+    r, st = FakeRunner(), {"users": {}}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    bars = [bar(9, 15, 100, 104, 99, 103), bar(9, 18, 103, 110, 102, 109), bar(9, 21, 109, 110, 100, 105)]
+    run(r, st, T(9, 24, 1), 105, bars)
+    run(r, st, T(9, 25), 110.5)                                             # would be an entry on the old books
+    assert u["position"] is None and u["trades"] == []

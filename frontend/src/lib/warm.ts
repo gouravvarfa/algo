@@ -45,6 +45,8 @@ const DATA: Record<string, (qc: QueryClient) => Promise<unknown>> = {
   '/rsi-ha': (qc) => Promise.all([
     qc.prefetchQuery({ queryKey: ['rsi-ha'], queryFn: () => get('/api/rsi-ha'), staleTime: 2_000, gcTime: KEEP }),
     qc.prefetchQuery({ queryKey: ['rsi-ha-chart'], queryFn: () => get('/api/rsi-ha/chart'), staleTime: 1_000, gcTime: KEEP }),
+    qc.prefetchQuery({ queryKey: ['rsi-ha-opt', 'CE'], queryFn: () => get('/api/rsi-ha/option?side=CE'), staleTime: 1_000, gcTime: KEEP }),
+    qc.prefetchQuery({ queryKey: ['rsi-ha-opt', 'PE'], queryFn: () => get('/api/rsi-ha/option?side=PE'), staleTime: 1_000, gcTime: KEEP }),
   ]),
   '/top-bottom': (qc) => topBottom(qc, ownDataSource),
   '/auto-stocks': async (qc) => {

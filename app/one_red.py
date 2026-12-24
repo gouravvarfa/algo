@@ -92,6 +92,7 @@ POLL_SECONDS = 1.0                    # the break of the red high is looked for 
 NO_FOLLOW = True                       # owner, 19 Dec 2026: only One Reds with no follow-through (see the module note)
 NFT_POINTS = 1.0                       # the next candle may dip at most this many premium points below the red low
 TIMEFRAMES = (3, 5, 15)                # candle sizes run side by side (owner, 19 Dec 2026); 3 is the original one
+RUNNING = ()                           # owner, 24 Dec 2026: "one red me bus 10 star rehnedo baki 3 5 15 hata dena": only 10★ runs; the 3 / 5 / 15 books' records stay in the file
 INTERVALS = {1: "ONE_MINUTE", 3: "THREE_MINUTE", 5: "FIVE_MINUTE", 15: "FIFTEEN_MINUTE"}   # chart candles asked from Sahi / Angel One
 NEAR_POINTS = 500                      # the calls this close to the ATM stay subscribed all day: a new ATM's premium candles are already built
 FRESH = 10                             # the 10★ "Fresh trend" book (owner, 24 Dec 2026): its key next to the 3 / 5 / 15-minute books
@@ -639,7 +640,7 @@ class Runner:
                 sig["setup"] = None
                 signal_note(sig, f"setup {setup['t'][11:]} cancelled: no entry after 15:00", now)
                 changed = True
-            elif price > setup["high"] and sig.get("watch"):
+            elif price > setup["high"] and sig.get("watch") and tf in RUNNING:
                 want = [u for u in users if u.get("enabled") and not u.get("position")]
                 call = {**sig["watch"], "ltp": float(price)}  # the very call whose chart made the setup, at its live premium
                 for u in want:
@@ -968,6 +969,8 @@ class Runner:
         dirty = "compare_from" not in st
         st.setdefault("compare_from", now.date().isoformat())      # the day the 3 / 5 / 15 comparison started
         for tf in TIMEFRAMES:
+            if tf not in RUNNING and not any(book(st, uid, tf).get("position") for uid in list(st.get("users", {}))):
+                continue                                      # stopped (24 Dec 2026); a trade still open would be seen to its exit
             sig = signal_of(st, tf)
             before = (sig.get("watch") or {}).get("token"), sig.get("day")
             w = self.watch(st, now, tf)

@@ -41,28 +41,17 @@ describe('One Red, back in the menu with its old rules (owner, 24 Dec 2026: "sid
   })
   afterEach(() => vi.restoreAllMocks())
 
-  it('shows its rules, the waiting setup with its lots, its 3 / 5 / 15-minute charts and its own switch', async () => {
+  it('opens straight on 10★: the 3 / 5 / 15 books are gone (owner, 24 Dec 2026: "bus 10 star rehnedo baki 3 5 15 hata dena")', async () => {
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><OneRedPage /></QueryClientProvider>)
-    expect(await screen.findByRole('heading', { name: 'One Red · NIFTY ATM Call · PAPER' })).toBeInTheDocument()
-    expect(screen.getAllByText(/1\+ green candles, then one red/).length).toBeGreaterThan(0)
-    expect(screen.getAllByRole('button', { name: '3 min' }).length).toBeGreaterThan(0)
-    expect(screen.getAllByRole('button', { name: '15 min' }).length).toBeGreaterThan(0)
-    await waitFor(() => expect(calls.some((c) => c.url.includes('/api/one-red/chart?tf=3'))).toBe(true))
-    fireEvent.click(screen.getByRole('button', { name: 'Switch OFF' }))
-    await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.includes('/api/one-red/settings') && c.body === JSON.stringify({ enabled: false }))).toBe(true))
-  })
-
-  it('the 10★ tab shows its rules, what they read now and its own 3-minute charts (owner, 24 Dec 2026)', async () => {
-    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><OneRedPage /></QueryClientProvider>)
-    await screen.findByRole('heading', { name: 'One Red · NIFTY ATM Call · PAPER' })
-    expect(screen.queryByRole('heading', { name: /10★ Fresh trend/ })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '10★ Fresh trend' }))
     expect(await screen.findByRole('heading', { name: '10★ Fresh trend · NIFTY 3-min · PAPER' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'One Red · NIFTY ATM Call · PAPER' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /3 \/ 5 \/ 15/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '15 min' })).toBeNull()
     expect(screen.getByText(/ADX\(14\) below 20/)).toBeInTheDocument()
     expect(screen.getByText(/ARMED · red 11:24 · BUY on a 3-min close above 25,431.5 · SL NIFTY 25,402/)).toBeInTheDocument()
     expect(screen.getByText('History (paper) · 10★')).toBeInTheDocument()
-    expect(screen.getByText('10★ net (after est. costs)')).toBeInTheDocument()
-    expect(screen.queryByText('Setup now (3 min)')).toBeNull()                    // its own tab: the 3-minute book is not on it
     await waitFor(() => expect(calls.some((c) => c.url.includes('/api/one-red/chart?tf=10'))).toBe(true))
+    fireEvent.click(screen.getByRole('button', { name: 'Switch OFF' }))
+    await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.includes('/api/one-red/settings') && c.body === JSON.stringify({ enabled: false }))).toBe(true))
   })
 })

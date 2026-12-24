@@ -703,6 +703,33 @@ async def rsi_ha_chart(request: Request):
         return fast_json.response(rsi_ha.chart(st, u, rsi_ha_runner, now_ist().date()))
 
 
+@app.get("/api/rsi-ha/option")
+async def rsi_ha_option(request: Request, side: str = "CE"):
+    """The ATM call's or put's 3-minute premium chart as Heikin Ashi bodies (owner, 24 Dec 2026: "hekki ashi me call or put ke chart bhi do"):
+    the person's open option of that side, else the ATM one; the day's candles from the person's data source (Sahi or Angel One, the same
+    cache One Red's charts use) with the live ticks moving the newest one."""
+    from app import data_source, one_red, rsi_ha
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    side = "PE" if side.upper() == "PE" else "CE"
+    async with _rsi_ha_lock():
+        st = rsi_ha.load_state()
+        u = rsi_ha.user_state(st, me["id"])
+        today = now_ist().date()
+        leg = rsi_ha.leg_of(u, rsi_ha_runner, side, today)
+        if leg is None:
+            return fast_json.response({"side": side, "option": None, "candles": [], "lines": [], "ltp": None})
+        tok = leg["token"]
+        rsi_ha_runner.orr.pin(tok)
+        sahi = data_source.source_of(me["id"]) == data_source.SAHI
+        got = one_red.history_now(("call", sahi, tok, rsi_ha.TF, today), (lambda: one_red.sahi_candles(engine, tok, rsi_ha.TF, today)) if sahi
+                                  else (lambda: one_red.angel_candles(getattr(engine, "angel", None), tok, rsi_ha.TF, today)))
+        ltp = rsi_ha_runner.ltp(tok)
+        live = one_red.candles(rsi_ha_runner.feed.builder.minutes(tok), today, rsi_ha.TF)
+        return fast_json.response({"side": side, "option": leg, "candles": rsi_ha.ha_bodies(one_red.merge_live(got or [], live, ltp)),
+                                   "lines": rsi_ha.option_lines(u, side), "ltp": ltp, "source": "Sahi" if sahi else "Angel One"})
+
+
 @app.post("/api/rsi-ha/settings")
 async def rsi_ha_settings(body: OneRedSettings, request: Request):
     from app import rsi_ha

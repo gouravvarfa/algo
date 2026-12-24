@@ -6,6 +6,14 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-24-rsi-ha-option-charts',
+    title: "What's new",
+    items: [
+      'RSI Heikin Ashi now also shows the ATM CALL and ATM PUT premium charts as Heikin Ashi without wicks (the open option while a trade is held), next to the NIFTY chart and its RSI.',
+      'One Red now runs only 10★ Fresh trend: the 3, 5 and 15-minute books are stopped and off the page. Their old trades stay saved.',
+    ],
+  },
+  {
     id: '2026-12-24-rsi-heikin-ashi',
     title: "What's new",
     items: [

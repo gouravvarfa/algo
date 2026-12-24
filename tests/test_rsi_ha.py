@@ -250,3 +250,19 @@ def test_chart_has_no_wicks():
     out = r.chart(st, r.user_state(st, "u"), run, D)
     assert out["candles"] and all(c["high"] == max(c["open"], c["close"]) and c["low"] == min(c["open"], c["close"]) for c in out["candles"])
     assert out["rsi"]
+
+
+def test_option_chart_legs_and_bodies():
+    orr = FakeOrr(_hist())
+    run = r.Runner(orr)
+    run.opts = {"day": D.isoformat(), "expiry": "2026-12-30", "lot": 65, "CE": {25350: {"token": "c1", "symbol": "C"}, 25400: {"token": "c2", "symbol": "C2"}},
+                "PE": {25350: {"token": "p1", "symbol": "P"}}}
+    orr.feed.latest["99926000"] = Tick(25362)
+    st = {"users": {}, "signal": {}}
+    u = r.user_state(st, "u")
+    assert r.leg_of(u, run, "CE", D)["token"] == "c1" and r.leg_of(u, run, "PE", D)["token"] == "p1"
+    u["position"] = {"side": "CE", "symbol": "C2", "strike": 25400, "expiry": "x", "token": "c2", "entry": 100.0, "lots": 10, "legs": []}
+    assert r.leg_of(u, run, "CE", D) == {"symbol": "C2", "strike": 25400, "expiry": "x", "token": "c2", "held": True}
+    assert r.option_lines(u, "CE")[0]["price"] == 100.0 and r.option_lines(u, "PE") == []
+    b = r.ha_bodies([{"time": 1, "open": 100, "high": 110, "low": 90, "close": 104}, {"time": 2, "open": 104, "high": 108, "low": 100, "close": 106}])
+    assert b[1] == {"time": 2, "open": 101.5, "high": 104.5, "low": 101.5, "close": 104.5}
