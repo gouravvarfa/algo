@@ -741,6 +741,7 @@ class Runner:
                         fx["idx"].update({_naive(r[0]): (r[1], r[2], r[3], r[4]) for r in frame_rows(df)})
                     elif df is not None and len(df) and "volume" in df:
                         fx["vol"].update(zip((_naive(x) for x in df.index.to_pydatetime()), df["volume"].astype(float).tolist()))
+                    fx["why"] = None                          # read now: an earlier refusal is no longer shown on the page
                 except Exception as exc:
                     fx["why"] = f"{'NIFTY' if kind == 'idx' else 'future'} candles not read: {str(exc)[:100]}"
                     if time.monotonic() - fx.get("why_at", -1e9) > 300:          # at most once in 5 minutes in the log

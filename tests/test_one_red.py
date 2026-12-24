@@ -951,3 +951,22 @@ def test_bars_of_builds_the_candles_once_per_completed_candle():
     assert r2.bars_of("111", T(10, 36, 1), 3)[-1]["t"] == T(10, 30)
     r2.bars_of("111", T(10, 36, 2), 3)
     assert len(calls) == n + 2                                                        # not kept: built again on every poll, as before
+
+
+def test_fx_fetch_clears_an_earlier_refusal_once_the_candles_are_read():
+    import pandas as pd
+    idx = pd.DatetimeIndex([dt.datetime(2026, 12, 21, 9, 15)]).tz_localize("Asia/Kolkata")
+    df = pd.DataFrame({"open": [1], "high": [2], "low": [0.5], "close": [1.5], "volume": [10]}, index=idx)
+
+    async def _candles(exch, tok, interval, days):
+        return df
+
+    r = R.Runner(NS(feed=None, _candles=_candles))
+    fx = {"day": DAY, "fut": FUT, "idx": {}, "vol": {}, "idx_try": -1e9, "vol_try": -1e9, "task": None, "why": "NIFTY candles not read: HTTP 403"}
+
+    async def main():
+        r._fx_fetch(fx, True, False)
+        await fx["task"]
+
+    asyncio.run(main())
+    assert fx["why"] is None and fx["idx"]
