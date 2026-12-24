@@ -6,6 +6,16 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-23-expiry-break',
+    title: "What's new",
+    items: [
+      'New algo in the menu: Expiry Break. It trades only on the NIFTY weekly expiry day, on the same channel breaks as Channel Break.',
+      'It takes a break only in the direction of the run: a One Red or a rejection at a resistance → CALL, a One Green → PUT.',
+      "It buys the option that expires that same day, 100 pts in the money. There is no fixed target: at 1:1.5 the stop moves to the entry, then it trails. It exits by 15:15.",
+      'It has its own switch, trades and P&L. Channel Break stays as it was. Paper only.',
+    ],
+  },
+  {
     id: '2026-12-23-break-entry-1-5',
     title: "What's new",
     items: [

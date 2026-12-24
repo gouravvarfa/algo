@@ -523,7 +523,7 @@ class ChannelSettings(BaseModel):
     enabled: bool | None = None
     capital: float | None = None
     risk_pct: float | None = None
-    book: str | None = None                    # "sell": the switch of Option Selling (rule 7); else Option Buying's
+    book: str | None = None                    # "sell": the switch of Option Selling (rule 7); "expiry": Expiry Break's (rule 8); else Option Buying's
 
 
 @app.get("/api/channel-break")
@@ -531,14 +531,14 @@ async def channel_view(request: Request, h: str = "", t: str = "", b: str = ""):
     """Channel Break (app/channel_break.py): the person's paper book, today's lines, setups, the future's 15 / 3-minute candles and the
     option charts, from their own data source (Sahi or Angel One). From memory, kept between polls (channel_break.page_json): no lock, no
     file, nothing the trading loop waits for. h / t: the keys of the 15-minute history and the trade list the browser already holds.
-    b=sell: the Option Selling tab (its own trades and P&L); else Option Buying."""
+    b=sell: the Option Selling tab (its own trades and P&L); b=expiry: the Expiry Break page (rule 8, its own book); else Option Buying."""
     me = _logged_in(request)
     from app import channel_break as cb
     from app.paper_trading.engine import now_ist
     r = cb.runner_for(me["id"])
     st = cb.BOOK.state()
     u = cb.user_state(st, me["id"])
-    book = "sell" if b == "sell" else "buy"
+    book = b if b in ("sell", "expiry") else "buy"
     return Response(cb.page_json(st, u, r, now_ist(), have_hist=h, have_trades=t, book=book).encode("utf-8"), media_type="application/json")
 
 
@@ -550,20 +550,20 @@ async def channel_settings(body: ChannelSettings, request: Request):
     now = now_ist()
     st = cb.BOOK.state()                       # the runners' own book in memory (a copy read from the file would be overwritten by them)
     u = cb.user_state(st, me["id"])
-    sb = cb.sell_book(u)
-    book = "sell" if body.book == "sell" else "buy"
+    sb, eb = cb.sell_book(u), cb.expiry_book(u)
+    book = body.book if body.book in ("sell", "expiry") else "buy"
     if body.capital is not None and body.capital >= 10_000:
         u["capital"] = float(body.capital)
-        for lg in (u, sb):                      # one capital for both tabs; each tab's P&L stays its own
-            cb.note(lg, f"capital set to Rs {u['capital']:,.0f} (Option Buying and Option Selling)", now)
+        for lg in (u, sb, eb):                  # one capital for all three books; each book's P&L stays its own
+            cb.note(lg, f"capital set to Rs {u['capital']:,.0f} (Option Buying, Option Selling and Expiry Break)", now)
     if body.risk_pct is not None and 0 < body.risk_pct <= 10:
         u["risk_pct"] = float(body.risk_pct)
-        for lg in (u, sb):
-            cb.note(lg, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade, both tabs)", now)
-    bk = sb if book == "sell" else u
+        for lg in (u, sb, eb):
+            cb.note(lg, f"risk set to {u['risk_pct']:g}% of the capital (Rs {u['capital'] * u['risk_pct'] / 100:,.0f} a trade, all three books)", now)
+    bk = sb if book == "sell" else eb if book == "expiry" else u
     if body.enabled is not None and body.enabled != bk["enabled"]:
         bk["enabled"] = body.enabled
-        what = "Option Selling" if book == "sell" else "Option Buying"
+        what = {"sell": "Option Selling", "expiry": "Expiry Break"}.get(book, "Option Buying")
         cb.note(bk, f"{what} switched ON (paper)" if body.enabled else f"{what} switched OFF: no new entry; an open trade is still managed", now)
     cb.BOOK.save()
     return cb.view(st, u, cb.runner_for(me["id"]), now, book=book)

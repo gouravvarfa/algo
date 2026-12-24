@@ -1,7 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { get } from './api'
 import { autoStocksDataSource, ownDataSource, type DataSource } from './datasource'
-import { bookKey, loadChannel, savedBook } from '../features/channel/load'
+import { EXPIRY_KEY, bookKey, loadChannel, savedBook } from '../features/channel/load'
 import { futuresOf, pickInstrument } from '../features/topbottom/pick'
 
 /** The chart pages open at once (owner, 23 Dec 2026: "charts turant open hojaye", also in market hours): their code and data are fetched
@@ -13,6 +13,7 @@ export const KEEP = 30 * 60_000           // gcTime: a page's data stays in hand
 
 const CODE: Record<string, () => Promise<unknown>> = {
   '/channel-break': () => import('../features/channel/ChannelPage'),
+  '/expiry-break': () => import('../features/channel/ExpiryBreakPage'),
   '/top-bottom': () => import('../features/topbottom/TopBottomPage'),
   '/auto-stocks': () => import('../features/autostocks/AutoStocksPage'),
 }
@@ -34,6 +35,7 @@ const DATA: Record<string, (qc: QueryClient) => Promise<unknown>> = {
     const b = savedBook()                 // the tab the page opens on (Option Buying / Option Selling); the page fetches the other one ahead
     return qc.prefetchQuery({ queryKey: bookKey(b), queryFn: () => loadChannel(qc, b), staleTime: 2_000, gcTime: KEEP })
   },
+  '/expiry-break': (qc) => qc.prefetchQuery({ queryKey: EXPIRY_KEY, queryFn: () => loadChannel(qc, 'expiry'), staleTime: 2_000, gcTime: KEEP }),
   '/top-bottom': (qc) => topBottom(qc, ownDataSource),
   '/auto-stocks': async (qc) => {
     const d = await qc.fetchQuery({ queryKey: ['auto-picks'], queryFn: () => get<{ items: { id: string }[] }>('/api/auto-picks'), staleTime: 10_000, gcTime: KEEP })

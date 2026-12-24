@@ -174,14 +174,16 @@ def _minutes(m3):
     return [(b["t"] + dt.timedelta(minutes=k), b["open"], b["high"], b["low"], b["close"]) for b in m3 for k in range(3)]
 
 
-def _play(r, feed, st, mins, opt=100.0, every_tick=True, strikes=STRIKES, prices=None):
+def _play(r, feed, st, mins, opt=100.0, every_tick=True, strikes=STRIKES, prices=None, extra=None):
     """Each 1-minute bar as four ticks of the future (open, high, low, close at :00.2, :15, :30, :45) and the options once a minute
-    (`prices`: token -> price, else `opt`); step() right after each tick, as the loop does when a tick wakes it. Then one tick of the next
-    minute closes the last candle."""
+    (`prices`: token -> price, else `opt`; `extra`: more tokens -> price, e.g. today's expiry); step() right after each tick, as the loop
+    does when a tick wakes it. Then one tick of the next minute closes the last candle."""
     for (t, o, h, l, c) in mins:
         for k in strikes:
             for tok in (f"C{k:.0f}", f"P{k:.0f}"):
                 feed.push(tok, (prices or {}).get(tok, opt), t)
+        for tok, px in (extra or {}).items():
+            feed.push(tok, px, t)
         for sec, px in ((0.2, o), (15, h), (30, l), (45, c)):
             ts = t + dt.timedelta(seconds=sec)
             feed.push("F", px, ts)
@@ -659,3 +661,207 @@ def test_the_option_charts_minutes_are_asked_ahead_one_at_a_time_and_never_befor
     assert asked == ["C200"] and all(0 < cb.OPT_REFRESH - (time.monotonic() - r._opt_cache[t][0]) <= cb.OPT_RETRY for t in r._opt_cache)
     r._book = None
     r._warm_charts(T(11, 53))                                         # no contracts yet (a fresh start): nothing to ask, no error
+
+
+# ------------------------------------------------------------------------------------------------------------------ Expiry Break (rule 8)
+def test_expiry_break_rules_with_the_run_in_the_money_delta_and_a_stop_that_trails():
+    assert cb.with_run("1R", "CALL") and not cb.with_run("1R", "PUT") and cb.with_run("1G", "PUT") and not cb.with_run("1G", "CALL")
+    assert cb.with_run("R25850", "CALL") and not cb.with_run("R25850", "PUT")          # a rejection at a resistance came after a move up
+    keys = [float(k) for k in range(25000, 26001, 50)]
+    assert cb.itm_strike(keys, 25500.0, "CALL") == 25400.0 and cb.itm_strike(keys, 25500.0, "PUT") == 25600.0
+    assert cb.itm_strike(keys, 25050.0, "CALL") is None                                # 24950 is not listed
+    t = 4 / (365 * 24)                                                                 # four hours to the expiry
+    for cp, k in (("CE", 25400.0), ("PE", 25600.0)):
+        px = cb.black(25500.0, k, 0.15, t, cp)
+        num = abs(cb.black(25501.0, k, 0.15, t, cp) - cb.black(25499.0, k, 0.15, t, cp)) / 2
+        assert abs(cb.itm_delta(px, 25500.0, k, t, cp) - num) < 0.01 and 0.8 < num < 0.95
+    assert cb.itm_delta(99.0, 25500.0, 25400.0, t, "CE") == 1.0                         # at / under its intrinsic: moves like the future
+    assert cb.itm_delta(5000.0, 25500.0, 25400.0, t, "CE") == cb.DELTA                  # no vol gives it: the plain estimate
+    z = cb.sizing(10_000_000, 1.0, 20.0, 65, 150.0, delta=1.0)
+    assert z["lots"] == 76 and z["risk_rs"] == 76 * 20.0 * 65                           # sized by its own delta
+
+    p = {"side": "CALL", "rule_entry": 200.0, "r_pts": 20.0, "stop": 179.0, "stop0": 179.0, "best": 0.0, "entered": "2026-12-22 10:03:00"}
+    assert cb.exp_exit_reason(p, 179.0, T(10, 30)) == "STOP"
+    assert not cb.trail_stop(p, 225.0) and p["stop"] == 179.0 and p["best"] == 25.0    # 1.25 x the stop distance: not yet
+    assert cb.trail_stop(p, 230.0) and p["stop"] == 200.0                              # 1.5 x: the stop to the entry
+    assert cb.exp_exit_reason(p, 199.5, T(11, 0)) == "BREAKEVEN"
+    assert cb.trail_stop(p, 245.0) and p["stop"] == 215.0                              # then 1.5 x the stop distance behind the best close
+    assert not cb.trail_stop(p, 230.0) and p["stop"] == 215.0 and p["best"] == 45.0    # never back
+    assert cb.exp_exit_reason(p, 214.0, T(11, 0)) == "TRAIL STOP" and cb.exp_exit_reason(p, 220.0, T(11, 0)) is None
+    assert cb.exp_exit_reason(p, 220.0, T(15, 15)) == "15:15" and cb.exp_exit_reason(p, 220.0, T(9, 20, dt.date(2026, 12, 23))) == "NEXT DAY"
+    q = {"side": "PUT", "rule_entry": 200.0, "r_pts": 10.0, "stop": 210.0, "stop0": 210.0, "best": 0.0, "entered": "2026-12-22 10:03:00"}
+    assert cb.exp_exit_reason(q, 210.5, T(10, 30)) == "STOP" and cb.trail_stop(q, 180.0) and q["stop"] == 195.0
+    e = {"expiry": "2026-12-22"}
+    assert not cb._expired(e, T(15, 29)) and cb._expired(e, T(15, 30)) and cb._expired(e, T(9, 20, dt.date(2026, 12, 23)))
+
+
+def _expiry_runner(tmp_path, **kw):
+    """_runner on an expiry day: today's (D's) options too, tokens XC / XP."""
+    r, feed = _runner(tmp_path, **kw)
+    s0 = {k: {"CE": cb.Opt(f"NIFTY {k:.0f} CE (today)", f"XC{k:.0f}", k, D, "CE", 65), "PE": cb.Opt(f"NIFTY {k:.0f} PE (today)", f"XP{k:.0f}", k, D, "PE", 65)}
+          for k in STRIKES}
+    r._book0 = {"day": D, "expiry": D, "strikes": s0, "keys": sorted(s0)}
+    return r, feed
+
+
+TODAY = {"XC100": 90.2, "XP300": 110.0}          # the future 190 at the break: ATM 200, today's 100 CALL / 300 PUT are 100 points in the money
+
+
+def test_expiry_break_buys_todays_in_the_money_call_and_trails_its_stop_with_its_own_pnl(tmp_path):
+    r, feed = _expiry_runner(tmp_path)
+    m3, _ = _pullback(190.0)
+    br = cb.first_break(m3, SETUP, 20.0)
+    st = _state(SETUP, {"a": {"enabled": True}})                            # Option Buying on: Expiry Break is made on too
+    _play(r, feed, st, _minutes(m3), extra=TODAY)
+    a = st["users"]["a"]
+    s = st["signal"]["setups"][0]
+    p = a["expiry"]["position"]
+    assert s["state"] == "CALL entry" and s["exp_state"] == "CALL entry" and r.stats["exp_entries"] == 1 and s["exp_decide_us"] < 50_000
+    assert a["position"]["symbol"] == "NIFTY 200 CE"                       # Option Buying: next week's ATM CALL, as before
+    assert p["symbol"] == "NIFTY 100 CE (today)" and p["strike"] == 100.0 and p["atm"] == 200.0 and p["expiry"] == D.isoformat()
+    rp = round(190.0 - br["stop"], 2)
+    assert p["entry"] == 90.2 and p["delta"] == 1.0 and p["rule_entry"] == 190.0 and p["stop"] == p["stop0"] == br["stop"] and p["r_pts"] == rp
+    assert p["be_at"] == round(190.0 + 1.5 * rp, 2) and "target" not in p and p["lots"] == int(100_000 // (rp * 65)) and "XC100" in r.src.pinned
+    assert a["expiry"]["log"][0]["msg"].startswith("BUY NIFTY 100 CE (today)")
+    up = round(190.0 + 2 * rp, 2)
+    feed.push("F", up, T(10, 3, s=40))                                      # 2 x the stop distance in profit ...
+    r.step(st, T(10, 3, s=40.05))
+    assert p["stop"] == p["stop0"]                                          # ... but the 10:03 minute has not closed yet
+    feed.push("XC100", 90.2 + 2 * rp, T(10, 4))
+    feed.push("F", up, T(10, 4, s=0.2))
+    r.step(st, T(10, 4, s=0.25))
+    assert p["best"] == round(2 * rp, 2) and abs(p["stop"] - (190.0 + 0.5 * rp)) < 0.011 and p["trailing"] and p["best_upto"] == "2026-12-22 10:03"
+    assert a["expiry"]["log"][0]["msg"].startswith("stop moved to") and p["mark"] == 90.2 + 2 * rp
+    feed.push("XC100", 120.0, T(10, 5, s=10))
+    feed.push("F", p["stop"] - 0.5, T(10, 5, s=10))                         # back through the trailed stop
+    r.step(st, T(10, 5, s=10.05))
+    tr = a["expiry"]["trades"][0]
+    assert a["expiry"]["position"] is None and tr["why"] == "TRAIL STOP" and tr["exit"] == 120.0 and tr["stop0"] < tr["stop"]
+    assert tr["pnl"] == round((120.0 - 90.2) * tr["qty"], 2) and len(a["expiry"]["trades"]) == 1
+    assert all(t["symbol"] == "NIFTY 200 CE" for t in a["trades"]) and a["sell"]["trades"] == []      # each book its own P&L
+    assert p["id"] not in r._trail_upto
+
+
+def test_expiry_break_takes_only_the_break_with_the_run_on_its_own_switch_and_only_on_an_expiry_day(tmp_path):
+    r, feed = _expiry_runner(tmp_path)
+    m3, _ = _pullback(150.0)                                                # a PUT break of a One Red: against the rally
+    st = _state(SETUP, {"a": {"enabled": True}})
+    _play(r, feed, st, _minutes(m3), extra=TODAY)
+    a, s = st["users"]["a"], st["signal"]["setups"][0]
+    assert s["state"] == "PUT entry" and a["position"]["side"] == "PUT"     # Option Buying takes it ...
+    assert a["expiry"]["position"] is None and s["exp_state"] == "PUT break against the 1R run: not taken"   # ... Expiry Break does not
+    m3, _ = _pullback(190.0)
+    for i, (users, want) in enumerate((({"a": {"enabled": True, "expiry": {"enabled": False}}}, "CALL break (nobody switched on)"),
+                                       ({"a": {"enabled": False, "expiry": {"enabled": True}}}, "CALL entry"))):
+        (tmp_path / f"s{i}").mkdir()
+        r, feed = _expiry_runner(tmp_path / f"s{i}")
+        st = _state(SETUP, users)
+        _play(r, feed, st, _minutes(m3), extra=TODAY)
+        s = st["signal"]["setups"][0]
+        assert s["exp_state"] == want and (st["users"]["a"]["expiry"]["position"] is not None) == (want == "CALL entry")
+    assert s["state"] == "CALL break (nobody switched on)" and st["users"]["a"]["position"] is None         # Option Buying off: its own switch
+    (tmp_path / "x").mkdir()
+    r, feed = _runner(tmp_path / "x")                                       # not an expiry day: no options end today
+    st = _state(SETUP, {"a": {"enabled": True}})
+    _play(r, feed, st, _minutes(m3))
+    s = st["signal"]["setups"][0]
+    assert s["state"] == "CALL entry" and s["exp_state"] == "not an expiry day" and st["users"]["a"]["expiry"]["position"] is None
+    assert r.option_itm("CALL", D) is None
+
+
+def test_expiry_break_waits_for_a_fresh_price_and_closes_an_expired_option_at_its_last_price(tmp_path):
+    r, feed = _expiry_runner(tmp_path)
+    m3, _ = _pullback(190.0)
+    st = _state(SETUP, {"a": {"enabled": False, "expiry": {"enabled": True}}})
+    _play(r, feed, st, _minutes(m3[:-1]), extra=TODAY)
+    feed.push("XC100", 90.2, T(10, 2), recv=time.time() - 20)              # today's 100 CALL: its price 20 s old at the close
+    for (t0, o, h, l, c) in _minutes(m3[-1:]):
+        for sec, px in ((0.2, o), (15, h), (30, l), (45, c)):
+            feed.push("F", px, t0 + dt.timedelta(seconds=sec))
+    feed.push("F", 190.0, T(10, 3, s=0.2))
+    r.step(st, T(10, 3, s=0.25))
+    s = st["signal"]["setups"][0]
+    assert st["users"]["a"]["expiry"]["position"] is None and s["exp_state"] == "CALL break: no live price of today's in-the-money CALL, not taken"
+    pos = {"id": "e1", "entered": "2026-12-22 13:00:00", "side": "CALL", "rule_entry": 200.0, "r_pts": 10.0, "stop": 195.0, "stop0": 190.0,
+           "be_at": 215.0, "best": 20.0, "best_upto": "2026-12-22 15:10", "symbol": "NIFTY 100 CE (today)", "token": "XC100", "strike": 100.0,
+           "expiry": "2026-12-22", "entry": 90.0, "mark": 104.5, "qty": 650, "lots": 10, "src": "angel"}
+    (tmp_path / "y").mkdir()
+    r3, _ = _runner(tmp_path / "y")
+    st3 = _state(None, {"a": {"enabled": False, "expiry": {"enabled": True, "position": pos}}})
+    cb.user_state(st3, "a")
+    r3.step(st3, T(9, 16, dt.date(2026, 12, 23)))                            # the app was down through the expiry: no price left
+    b = st3["users"]["a"]["expiry"]
+    assert b["position"] is None and b["trades"][0]["why"] == "NEXT DAY" and b["trades"][0]["exit"] == 104.5
+    assert "has expired with no live price" in b["log"][1]["msg"] and b["trades"][0]["pnl"] == round(14.5 * 650, 2)
+
+
+def test_the_expiry_break_page_shows_its_own_book_and_todays_in_the_money_charts(tmp_path):
+    import asyncio
+    import json
+    r, feed = _expiry_runner(tmp_path)
+    m3, _ = _pullback(190.0)
+    st = r.book.state()
+    st.update(_state(SETUP, {"a": {"enabled": True}}))
+    _play(r, feed, st, _minutes(m3), extra=TODAY)
+    u = st["users"]["a"]
+
+    async def go():
+        return json.loads(cb.page_json(st, u, r, T(10, 4), book="expiry")), json.loads(cb.page_json(st, u, r, T(10, 4)))
+
+    ex, buy = asyncio.run(go())
+    assert ex["book"] == "expiry" and ex["enabled"] and ex["expiry"] == {"date": D.isoformat(), "today": True} and "expiry" not in buy
+    assert ex["position"]["symbol"] == "NIFTY 100 CE (today)" and ex["position"]["ltp"] == 90.2 and ex["position"]["open_pnl"] == 0.0
+    assert buy["position"]["symbol"] == "NIFTY 200 CE" and ex["count"] == 0 and ex["setups"][0]["exp_state"] == "CALL entry"
+    assert ex["options"]["CALL"]["symbol"] == "NIFTY 100 CE (today)" and ex["options"]["CALL"]["held"]
+    assert ex["options"]["PUT"]["symbol"] == "NIFTY 300 PE (today)" and not ex["options"]["PUT"]["held"]
+    assert ex["rules"]["itm"] == 100.0 and ex["rules"]["trail_at"] == 1.5 and ex["rules"]["trail_gap"] == 1.5
+    assert ex["candles3"] == buy["candles3"] and ex["setups"] == buy["setups"]                                # the same breaks
+    r._book0 = None                                                         # another day: next week's contracts, the next expiry
+    assert r.expiry_info(D) == {"date": "2026-12-29", "today": False}
+
+    async def other_day():
+        return json.loads(r.option_charts_json(T(10, 4), "expiry"))
+
+    other = asyncio.run(other_day())                                        # its charts: next week's 100 points in the money (held: its own)
+    assert other["CALL"]["symbol"] == "NIFTY 100 CE (today)" and other["PUT"]["symbol"] == "NIFTY 300 PE"
+
+
+def test_both_sources_hand_over_the_options_that_end_today_on_an_expiry_day(monkeypatch):
+    import asyncio
+    from app.options import master
+    nxt = dt.date(2026, 12, 29)
+
+    def c(k, ot, ex):
+        return SimpleNamespace(symbol=f"N{ex:%d}{k}{ot}", token=f"{ex:%d}{k}{ot}", strike=k, expiry=ex, option_type=ot, lot_size=65)
+
+    info = SimpleNamespace(contracts=[c(25500, "CE", D), c(25500, "CE", nxt), c(25600, "PE", D)])
+    monkeypatch.setattr(master, "load_underlying", lambda sym: info)
+    monkeypatch.setattr(master, "expiries", lambda i: sorted({x.expiry for x in i.contracts}))
+    monkeypatch.setattr(cb, "future_contract", lambda today, path=None: {"symbol": "NIFTY29DEC26FUT", "token": "F", "expiry": "2026-12-29", "lot_size": 65})
+    d = asyncio.run(cb.AngelSource(None).day(D))
+    assert d["expiry"] == nxt and [o.token for o in d["options"]] == ["2925500CE"]               # Option Buying / Selling: next week's
+    assert d["expiry0"] == D and sorted(o.token for o in d["options0"]) == ["2225500CE", "2225600PE"]   # Expiry Break: today's
+    d = asyncio.run(cb.AngelSource(None).day(dt.date(2026, 12, 23)))
+    assert d["expiry0"] is None and d["options0"] == []
+
+
+def test_a_failure_in_expiry_break_never_stops_channel_breaks_own_books(tmp_path, monkeypatch):
+    r, feed = _expiry_runner(tmp_path)
+    m3, _ = _pullback(190.0)
+    st = _state(SETUP, {"a": {"enabled": True}})
+
+    def boom(*_a, **_k):
+        raise RuntimeError("test")
+
+    monkeypatch.setattr(r, "_exp_entry", boom)
+    _play(r, feed, st, _minutes(m3), extra=TODAY)
+    a, s = st["users"]["a"], st["signal"]["setups"][0]
+    assert s["state"] == "CALL entry" and a["position"]["symbol"] == "NIFTY 200 CE" and s["exp_state"].startswith("not taken: an error")
+    a["expiry"]["position"] = {"src": "angel"}                              # a broken expiry trade: its exit fails ...
+    monkeypatch.setattr(r, "_exit_exp", boom)
+    feed.push("C200", 80.0, T(10, 3, s=5))
+    feed.push("F", a["position"]["stop"] - 0.5, T(10, 3, s=5))
+    r.step(st, T(10, 3, s=5.05))
+    assert a["position"] is None and a["trades"][0]["why"] == "STOP"        # ... Option Buying's trade still leaves at its stop
+    r._pin(D)                                                               # and the strikes are still kept live
+    assert "C200" in r.src.pinned

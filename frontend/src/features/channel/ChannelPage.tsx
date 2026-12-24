@@ -12,11 +12,14 @@ interface Candle { time: number; open: number; high: number; low: number; close:
 interface Line { price: number; title: string; color: string; dash?: boolean }       // dash: a trade's own line (S / R lines are solid)
 interface Seg { from: number; to: number; a: number; b: number; color: string }
 interface Break { t: string; side: 'CALL' | 'PUT'; entry: number; stop: number; target: number; upper: number; lower: number; start: string; slope: number }
-interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; sell_state?: string; break?: Break }
-interface PosBase { entered: string; kind: string; setup: string; side: 'CALL' | 'PUT'; fut_entry: number; stop: number; target: number
+interface Setup { t: string; kind: string; run_t: string; high: number; low: number; mirror: boolean; state: string; sell_state?: string; exp_state?: string; break?: Break }
+interface PosBase { entered: string; kind: string; setup: string; side: 'CALL' | 'PUT'; fut_entry: number; stop: number; target?: number
   lots: number; qty: number; risk_rs: number; fut: number | null; open_pnl: number | null; exit_due?: string }
 /** Option Buying's open trade: the ATM CALL / PUT bought. */
 interface Pos extends PosBase { symbol: string; token?: string; entry: number; premium_rs: number; ltp: number | null }
+/** Expiry Break's open trade (rule 8): today's option EXP_ITM points in the money; no target, the stop goes to the entry and then trails. */
+interface ExpPos extends Pos { strike: number; atm: number; expiry: string; rule_entry: number; r_pts: number; stop0: number; be_at: number; best: number
+  delta: number; trailing?: boolean }
 interface Leg { symbol: string; token: string; strike: number; entry: number; ltp?: number | null }
 /** Option Selling's open trade: the hedge bought, then the option sold. */
 interface SellPos extends PosBase { type: 'CE' | 'PE'; sell: Leg; hedge: Leg; credit: number; margin_rs: number; max_loss_rs: number }
@@ -28,8 +31,11 @@ interface Panel { symbol: string; token?: string; strike?: number; ltp: number |
 interface Data { book?: Book; enabled: boolean; capital: number; risk_pct: number; lot_size: number; future: { symbol: string; ltp: number | null; token?: string } | null
   lines: { price: number; touches: number }[]; setups: Setup[]; position: Pos | SellPos | null; trades: Trade[]; booked: number; net: number; wins: number; count: number
   options?: Record<'CALL' | 'PUT', Panel>; live_channels?: { start: string; t: string; upper: number; lower: number; slope: number; kind: string }[]; signal_log: { t: string; msg: string }[]; log: { t: string; msg: string }[]; candles15: Candle[]; candles15_hist?: Candle[] | null; candles3: Candle[]
-  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number; sell_otm?: number; hedge_gap?: number }
-  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number; sell_entries?: number; sell_last_us?: number | null }
+  rules: { run_greens: number; run_points: number; rr: number; last_break: string; exit_at: string; delta: number; sell_otm?: number; hedge_gap?: number
+    itm?: number; trail_at?: number; trail_gap?: number }
+  source?: string; lines_from?: string; speed?: { boundaries: number; last_us: number | null; max_us: number; entries: number; sell_entries?: number; sell_last_us?: number | null
+    exp_entries?: number; exp_last_us?: number | null }
+  expiry?: { date: string | null; today: boolean }                // Expiry Break: the expiry its book trades on, and whether that is today
   keys?: { hist: string; trades: string } }
 
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
@@ -192,6 +198,11 @@ const expiryOf = (sym?: string) => {
   const m = sym?.match(/(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}/)
   return m && MONTHS.includes(m[2]) ? `${Number(m[1])} ${m[2][0]}${m[2].slice(1).toLowerCase()}` : ''
 }
+/** "29 Dec" from "2026-12-29". */
+const dayName = (iso: string) => {
+  const m = MONTHS[Number(iso.slice(5, 7)) - 1]
+  return m ? `${Number(iso.slice(8, 10))} ${m[0]}${m.slice(1).toLowerCase()}` : iso
+}
 const px2 = (v: number) => '₹' + v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 /** "CALL 25,450" for an option (its strike), else its symbol. */
 const optName = (type: 'CALL' | 'PUT', o: { symbol: string; strike?: number }) => (o.strike ? `${type} ${o.strike.toLocaleString('en-IN')}` : o.symbol)
@@ -265,12 +276,57 @@ function Rules({ d, sell }: { d: Data; sell: boolean }) {
   )
 }
 
+/** Expiry Break's rules at the top (rule 8, owner, 23 Dec 2026: "ek alag algo banao", the 5-year study's best way): the same breaks, only
+ * on the expiry day and with the run, today's option in the money, a stop that goes to the entry and then trails. */
+function ExpRules({ d }: { d: Data }) {
+  const r = d.rules
+  const itm = r.itm ?? 100, at = r.trail_at ?? 1.5, gap = r.trail_gap ?? 1.5
+  const risk = rs((d.capital * d.risk_pct) / 100)
+  const e = d.expiry
+  return (
+    <div className="card cbrules">
+      <div className="cbr-head">
+        <div>
+          <div className="cbr-kicker">Rules</div>
+          <h2>Expiry Break · expiry day only · {itm} pts in the money</h2>
+          <p className="cbr-lead">Channel Break's breaks, only on the day the NIFTY weekly options expire and only in the direction of the run:
+            buy the option that expires today, {itm} points in the money.</p>
+        </div>
+        <div className="cbr-tags">
+          {e?.today ? <span className="chip ok">Expiry day today: trading</span>
+            : e?.date ? <span className="chip muted">Next expiry {dayName(e.date)}: trades only that day</span> : null}
+          <span className="chip">PAPER</span></div>
+      </div>
+      <div className="cbr-grid">
+        <div className="cbr-side up">
+          <div className="cbr-side-h"><b>▲ Break UP</b><small>of a One Red or a rejection at a resistance (a run up)</small></div>
+          <ol className="cbr-steps" aria-label="Break UP steps"><Step n={1} act="Buy" note={`${itm} pts under the ATM, expires today`} type="CALL" o={d.options?.CALL} /></ol>
+        </div>
+        <div className="cbr-side down">
+          <div className="cbr-side-h"><b>▼ Break DOWN</b><small>of a One Green (a run down)</small></div>
+          <ol className="cbr-steps" aria-label="Break DOWN steps"><Step n={1} act="Buy" note={`${itm} pts over the ATM, expires today`} type="PUT" o={d.options?.PUT} /></ol>
+        </div>
+      </div>
+      <dl className="cbr-facts">
+        <div><dt>Exit</dt><dd>Stop 1 pt beyond the other side of the channel · <b>no fixed target</b>: at {at} × the stop distance in profit the stop goes to
+          the entry, then it stays {gap} × the stop distance behind the best 1-min close · out at {r.exit_at}, read on the NIFTY future
+          <span className="ord">Sell the option</span></dd></div>
+        <div><dt>Size</dt><dd>{risk} ({d.risk_pct}% of the capital) is lost if the stop is hit (the option's own delta × stop points × lot) · one trade at a
+          time · its own trades and P&amp;L</dd></div>
+      </dl>
+      <p className="sub cbr-foot">Not taken: a break against the run (One Red → PUT, One Green → CALL) and every break on another day. Same setups and
+        channels as Channel Break; entries until {r.last_break}. Backtest, Nov 2021 – Nov 2026 on real option prices (not a promise): Channel Break's
+        rule lost; these breaks gained on expiry days.</p>
+    </div>
+  )
+}
+
 /** Channel Break (owner, 22 Dec 2026): NIFTY future 15-minute setups (One Red, One Green, resistance rejection), the 3-minute channel
  * break picks the side. Two tabs on the same breaks (owner, 23 Dec 2026): Option Buying (the ATM CALL / PUT bought) and Option Selling
  * (the directional hedge: an option sold, its hedge bought first); each its own switch, trades and P&L. PAPER only. */
 export default function ChannelPage() {
-  const [book, setBook] = useState<Book>(savedBook)
-  const pick = (b: Book) => {
+  const [book, setBook] = useState<'buy' | 'sell'>(savedBook)
+  const pick = (b: 'buy' | 'sell') => {
     setBook(b)
     try { localStorage.setItem(BOOK_KEY, b) } catch { /* private window: this visit only */ }
   }
@@ -286,19 +342,22 @@ export default function ChannelPage() {
   )
 }
 
-function Content({ book }: { book: Book }) {
+/** One book's page: Channel Break's Option Buying / Option Selling tab, or Expiry Break's own page (book "expiry", ExpiryBreakPage.tsx):
+ * the same lines, setups, channels and candles; that book's rules, switch, open trade, option charts, trades, P&L and log. */
+export function Content({ book }: { book: Book }) {
   const qc = useQueryClient()
   const sell = book === 'sell'
+  const exp = book === 'expiry'
   // fetched ahead by lib/warm.ts: the page opens from what is in hand; an unchanged history / trade list is not sent again (./load.ts)
   const q = useQuery({ queryKey: bookKey(book), queryFn: () => loadChannel<Data>(qc, book), refetchInterval: 3_000, retry: false, gcTime: KEEP })
   // the other tab fetched ahead once this one is in hand, so a switch opens at once (owner, 23 Dec 2026: "data turant aana chahiye")
   const ready = q.data != null
   useEffect(() => {
-    if (!ready) return
+    if (!ready || exp) return                                     // Expiry Break: its own page, no other tab
     const other: Book = sell ? 'buy' : 'sell'
     const id = window.setTimeout(() => void qc.prefetchQuery({ queryKey: bookKey(other), queryFn: () => loadChannel(qc, other), staleTime: 10_000, gcTime: KEEP }), 2_000)
     return () => window.clearTimeout(id)
-  }, [ready, sell, qc])
+  }, [ready, sell, exp, qc])
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post('/api/channel-break/settings', { ...b, book }),
     onSuccess: () => qc.invalidateQueries({ queryKey: CHANNEL_KEY }) })
   const [cap, setCap] = useState('')
@@ -307,9 +366,11 @@ function Content({ book }: { book: Book }) {
   const c15 = useMemo(() => (d ? [...(d.candles15_hist ?? []), ...d.candles15] : []), [d?.candles15_hist, d?.candles15])
   if (q.isError && !d) return <div className="card"><h2>Channel Break</h2><p className="sub">Could not load. Please refresh.</p></div>
   if (!d) return <div className="skeleton" style={{ height: 140 }} />
-  const bp = sell ? null : (d.position as Pos | null)             // Option Buying's open trade
+  const bp = sell ? null : (d.position as Pos | null)             // Option Buying's open trade (Expiry Break's: the same shape and more)
   const sp = sell ? (d.position as SellPos | null) : null         // Option Selling's
+  const ep = exp ? (bp as ExpPos | null) : null                   // Expiry Break's
   const p: PosBase | null = bp ?? sp
+  const trailAt = d.rules.trail_at ?? 1.5
   // pushed ticks in NSE hours (Angel One's or Sahi's, as the page's data source): the charts and prices move with every tick
   const tickOn = nseHours()
   const futSpec = tickOn && d.future?.token ? `NFO:${d.future.token}` : null
@@ -326,8 +387,11 @@ function Content({ book }: { book: Book }) {
   // the 3-minute chart: the same 15-minute lines; its scale takes in the nearest resistance above and support below the price (owner, 23 Dec)
   const above = named.find((l) => l.name === 'R1')
   const below = named.find((l) => l.name === 'S1')
+  // Expiry Break has no target: its line is where the stop goes to the entry (until it does; then the stop line itself trails)
+  const goal: Line | null = !p ? null : ep ? (ep.trailing ? null : { price: ep.be_at, title: `1:${trailAt} → SL to entry`, color: '#0a8a58', dash: true })
+    : p.target != null ? { price: p.target, title: `target 1:${d.rules.rr}`, color: '#0a8a58', dash: true } : null
   const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: sp ? `SELL ${sp.type === 'PE' ? 'PUT' : 'CALL'} ${p.lots} lots` : `${p.side} ${p.lots} lots`, color: '#2563eb', dash: true },
-    { price: p.stop, title: 'SL', color: '#6b7280', dash: true }, { price: p.target, title: `target 1:${d.rules.rr}`, color: '#0a8a58', dash: true }] : []
+    { price: p.stop, title: ep?.trailing ? 'SL (trailing)' : 'SL', color: '#6b7280', dash: true }, ...(goal ? [goal] : [])] : []
   for (const c of d.live_channels ?? []) {
     const from = ts(c.start), to = ts(c.t) + 180 * 6, m = (to - from) / 180
     const atEnd = (v: number) => v + c.slope * 6
@@ -337,7 +401,8 @@ function Content({ book }: { book: Book }) {
   // was drawn, a later setup's, and the trade sat inside it): the channel the trade came from purple, the others grey, an arrow on each
   // break candle (ENTRY where this tab traded)
   const brks = d.setups.filter((s) => s.break)
-  const took = (s: Setup) => /entry$/.test((sell ? s.sell_state : s.state) ?? '')
+  const stateOf = (s: Setup) => (exp ? (s.exp_state ?? s.state) : sell ? (s.sell_state ?? s.state) : s.state)
+  const took = (s: Setup) => /entry$/.test((exp ? s.exp_state : sell ? s.sell_state : s.state) ?? '')
   const today = d.setups[0]?.t.slice(0, 10)
   const lastTrade = d.trades.find((t) => t.entered.slice(0, 10) === today && t.setup)
   const ref = p ? { setup: p.setup, kind: p.kind } : lastTrade ? { setup: lastTrade.setup!, kind: lastTrade.kind } : null
@@ -350,15 +415,17 @@ function Content({ book }: { book: Book }) {
     marks.push({ time: to as Time, position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown', color, text: `${s.kind} ${took(s) ? 'ENTRY' : 'break'}` })
   }
   marks.sort((x, y) => (x.time as number) - (y.time as number))
-  const name = sell ? 'Option Selling' : 'Option Buying'
+  const name = exp ? 'Expiry Break' : sell ? 'Option Selling' : 'Option Buying'
+  const others = exp ? "Channel Break's Option Buying and Option Selling keep their own P&L" : sell ? 'Option Buying and Expiry Break keep their own P&L'
+    : 'Option Selling and Expiry Break keep their own P&L'
 
   return (
     <>
       {q.isError && <div className="alert">Connection lost: showing the last data, trying again every 3 seconds.</div>}
-      <Rules d={d} sell={sell} />
-      <div className="card" style={{ borderLeft: '4px solid #7c3aed' }}>
+      {exp ? <ExpRules d={d} /> : <Rules d={d} sell={sell} />}
+      <div className="card" style={{ borderLeft: `4px solid ${exp ? '#0d9488' : '#7c3aed'}` }}>
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
-          <h2 style={{ margin: 0 }}>Channel Break · NIFTY Future · {name} · PAPER</h2>
+          <h2 style={{ margin: 0 }}>{exp ? 'Expiry Break · NIFTY Future · PAPER' : `Channel Break · NIFTY Future · ${name} · PAPER`}</h2>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? `Switch ${name} OFF` : `Switch ${name} ON (paper)`}</button>
         </div>
@@ -372,7 +439,7 @@ function Content({ book }: { book: Book }) {
           <div><div className="sub">Decision at a candle close</div><b>{d.speed?.last_us != null ? `${d.speed.last_us.toLocaleString('en-IN')} µs` : '–'}</b>
             {d.speed?.max_us ? <span className="sub"> (max {d.speed.max_us.toLocaleString('en-IN')} µs)</span> : null}</div>
           <div>
-            <div className="sub">Capital, both tabs (risk per trade {rs(d.capital * d.risk_pct / 100)})</div>
+            <div className="sub">Capital, all three books (risk per trade {rs(d.capital * d.risk_pct / 100)})</div>
             <div className="row" style={{ gap: 6 }}>
               <input className="input" style={{ width: 130 }} placeholder={String(d.capital)} value={cap} onChange={(e) => setCap(e.target.value.replace(/[^0-9]/g, ''))} />
               <input className="input" style={{ width: 70 }} placeholder={`${d.risk_pct}%`} value={risk} onChange={(e) => setRisk(e.target.value.replace(/[^0-9.]/g, ''))} />
@@ -385,16 +452,21 @@ function Content({ book }: { book: Book }) {
 
       {bp && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>Open trade (paper) · option buying</h3>
+          <h3 style={{ marginTop: 0 }}>Open trade (paper) · {exp ? 'expiry break' : 'option buying'}</h3>
           <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
             <div><div className="sub">Side</div><b style={{ color: bp.side === 'CALL' ? 'var(--success)' : 'var(--danger)' }}>{bp.side}</b></div>
-            <div><div className="sub">Option</div><b>{bp.symbol}</b></div>
+            <div><div className="sub">Option{ep ? ` · ${d.rules.itm ?? 100} pts in the money` : ''}</div><b>{bp.symbol}</b>
+              {ep ? <div className="sub">{d.expiry?.today && ep.expiry === d.expiry.date ? 'expires today' : `expiry ${dayName(ep.expiry)}`}</div> : null}</div>
             <div><div className="sub">Bought</div><b>{bp.entered.slice(11, 16)} @ {num(bp.entry)}</b></div>
             <div><div className="sub">Now</div><b><LivePx spec={optSpec} fallback={bp.ltp} /></b></div>
             <div><div className="sub">Lots (qty)</div><b>{bp.lots} ({bp.qty})</b></div>
+            {ep ? <div><div className="sub">Delta (sized by it)</div><b>{num(ep.delta)}</b></div> : null}
             <div><div className="sub">Future in / now</div><b>{num(bp.fut_entry)} / <LivePx spec={futSpec} fallback={bp.fut} /></b></div>
-            <div><div className="sub">Stop (future)</div><b style={{ color: 'var(--danger)' }}>{num(bp.stop)}</b></div>
-            <div><div className="sub">Profit booked at 1:{d.rules.rr} (future)</div><b>{num(bp.target)}</b></div>
+            <div><div className="sub">Stop (future{ep?.trailing ? ', trailing' : ''})</div><b style={{ color: 'var(--danger)' }}>{num(bp.stop)}</b></div>
+            {ep ? (ep.trailing
+              ? <div><div className="sub">Best 1-min close (future)</div><b style={{ color: 'var(--success)' }}>+{num(ep.best)} pts</b></div>
+              : <div><div className="sub">Stop to the entry at 1:{trailAt} (future)</div><b>{num(ep.be_at)}</b></div>)
+              : <div><div className="sub">Profit booked at 1:{d.rules.rr} (future)</div><b>{num(bp.target)}</b></div>}
             <div><div className="sub">Setup</div><b>{bp.kind} {bp.setup.slice(11)}</b></div>
             <div><div className="sub">Open P&amp;L</div><LivePx spec={optSpec} fallback={bp.ltp} render={(v) => {
               const pnl = v != null ? Math.round((v - bp.entry) * bp.qty * 100) / 100 : bp.open_pnl
@@ -480,9 +552,11 @@ function Content({ book }: { book: Book }) {
         const lines: Line[] = bp && bp.side === side ? [{ price: bp.entry, title: `BUY ${bp.lots} lots`, color: '#2563eb', dash: true }] : []
         return (
           <div className="card" key={side}>
-            <h3 className="cbopt-h"><span className="cbbadge" style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626' }}>ATM {side} · 3 MIN</span>
+            <h3 className="cbopt-h"><span className="cbbadge" style={{ background: side === 'CALL' ? '#16a34a' : '#dc2626' }}>{exp ? 'ITM' : 'ATM'} {side} · 3 MIN</span>
               <span className="cbopt-name">{o ? optName(side, o) : 'loading…'}</span>{o?.held ? <span className="chip warn">open trade</span> : null}
               {o ? <LivePx spec={spec} fallback={o.ltp} render={pxCell} /> : null}</h3>
+            {exp ? <p className="sub cbopt-sub">bought on a break {side === 'CALL' ? '▲ UP' : '▼ DOWN'} · {d.rules.itm ?? 100} pts in the money · {o?.held || d.expiry?.today
+              ? 'expires today' : d.expiry?.date ? `expiry ${dayName(d.expiry.date)}, traded on that day` : ''}</p> : null}
             <Chart candles={o?.candles ?? NO_CANDLES} lines={lines} segs={NO_SEGS} fitKey={`${side}-${o?.symbol ?? ''}`} height={280} spec={spec} step={180} start="sameDay" bars={125} />
           </div>
         )
@@ -494,15 +568,15 @@ function Content({ book }: { book: Book }) {
         {d.setups.length === 0 ? <p className="sub">None yet: waiting for a One Red, a One Green or a rejection at a resistance on the 15-minute future.</p> : (
           <div style={{ overflowX: 'auto' }}>
             <table className="table">
-              <thead><tr><th>15-min candle</th><th>Setup</th><th>High / low</th><th>State ({name})</th><th>3-min break</th><th>Side</th><th>Stop / target (future)</th></tr></thead>
+              <thead><tr><th>15-min candle</th><th>Setup</th><th>High / low</th><th>State ({name})</th><th>3-min break</th><th>Side</th><th>{exp ? 'Stop (future), then it trails' : 'Stop / target (future)'}</th></tr></thead>
               <tbody>{d.setups.map((s) => {
-                const state = sell ? (s.sell_state ?? s.state) : s.state
+                const state = stateOf(s)
                 return (
                   <tr key={s.t + s.kind}>
                     <td>{s.t.slice(11)}</td><td>{s.kind}</td><td>{num(s.high)} / {num(s.low)}</td><td>{STATE[state] ?? state}</td>
                     <td>{s.break ? `${s.break.t.slice(11)} close ${num(s.break.entry)}` : '–'}</td>
                     <td style={{ color: s.break?.side === 'PUT' ? 'var(--danger)' : 'var(--success)', fontWeight: 700 }}>{s.break ? (sell ? (s.break.side === 'CALL' ? '▲ sell PUT' : '▼ sell CALL') : s.break.side) : '–'}</td>
-                    <td>{s.break ? `${num(s.break.stop)} / ${num(s.break.target)}` : '–'}</td></tr>)
+                    <td>{s.break ? (exp ? num(s.break.stop) : `${num(s.break.stop)} / ${num(s.break.target)}`) : '–'}</td></tr>)
               })}</tbody>
             </table>
           </div>
@@ -512,7 +586,7 @@ function Content({ book }: { book: Book }) {
       <div className="card">
         <h3 style={{ marginTop: 0 }}>History (paper) · {name}</h3>
         <p className="sub" style={{ margin: '6px 0 0' }}>{d.count} trades · {d.wins} wins · booked <b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b> · net of est. costs <b style={{ color: tone(d.net) }}>{rs(d.net)}</b>
-          {' · '}{sell ? 'Option Buying keeps its own P&L in its tab' : 'Option Selling keeps its own P&L in its tab'}</p>
+          {' · '}{others}</p>
         {d.trades.length === 0 ? <p className="sub">No trade yet.</p> : sell ? (
           <div style={{ overflowX: 'auto', marginTop: 8 }}>
             <table className="table">

@@ -28,6 +28,14 @@ Rules (as researched with the owner on the futures chart, 22 Dec 2026)
      Same stop / 1:1.5 target / 15:15 on the future; same risk % of the capital = the spread's loss at the stop (Black-76 with each leg's
      implied vol), never more lots than an estimated margin the capital covers. Its own switch, position, trades, log and P&L, never mixed
      with Option Buying's. Decided right after the buying entries, so Option Buying's decision time is unchanged.
+  8. Expiry Break (owner, 23 Dec 2026: "ek alag algo banao ussi algo application me", "side bar me alag se"): the 5-year study of these
+     rules on real option prices (Nov 2021 - Nov 2026: the live rule lost; the breaks paid only on the expiry day) made into a third paper
+     book on the SAME breaks, with its own page in the menu. Only on an expiry day of the NIFTY weekly options; only the break in the
+     direction of the 15-minute run that made the setup (One Red / a rejection at a resistance -> CALL, One Green -> PUT); BUY the option
+     of the expiry that ends TODAY, EXP_ITM points in the money (the CALL under the ATM, the PUT over it), sized by its own delta so the
+     stop costs the risk %. No fixed target: the channel stop until a 1-minute close of the future is EXP_TRAIL_AT x the stop distance in
+     profit, then the stop goes to the entry and follows EXP_TRAIL_GAP x the stop distance behind the best 1-minute close; out at 15:15.
+     Its own switch, position, trades, log and P&L. Decided after the other two books, so their decision times are unchanged.
 
 Data source (owner, 22 Dec 2026: "sahi par bhi option chain aani chahiye agar sahi wala option choose ho or angel one par angel one se sab
 aaye"): one runner per market-data source. A person whose data source is Sahi (app/data_source.py) is traded by the Sahi runner: the NIFTY
@@ -79,6 +87,11 @@ PIN_STRIKES = 5                # strikes each side of the ATM kept subscribed: t
 SELL_OTM = 50.0                # the strike sold: one strike out of the money (the PUT under the ATM on a break up, the CALL over it on a break down)
 HEDGE_GAP = 300.0              # the hedge bought: this many points farther out than the strike sold
 EXPOSURE_PCT = 3.0             # margin estimate (the cap on lots): the spread's most loss + this % of NIFTY on the sold leg (exposure margin)
+# Expiry Break (rule 8)
+EXP_ITM = 100.0                # the option bought: this many points in the money (2 strikes), of the expiry that ends today
+EXP_TRAIL_AT = 1.5             # once the future's 1-minute close is this many x the stop distance in profit: the stop to the entry ...
+EXP_TRAIL_GAP = 1.5            # ... and then this many x the stop distance behind the best 1-minute close (never back)
+EXP_PIN = 3                    # strikes each side of the in-the-money ones kept subscribed on an expiry day
 ATM_HOLD = 10.0                # the option charts move to the next strike only when NIFTY is this many points past the halfway mark (display only)
 OPT_REFRESH = 600.0            # an option chart's minutes are asked from the candle API again after this many seconds (when the live ones miss the day)
 OPT_RETRY = 30.0               # ... and after only this many when the last ask failed or gave nothing
@@ -312,9 +325,9 @@ def holes(m1: list[tuple], upto: dt.datetime) -> list[dt.datetime]:
     return out
 
 
-def sizing(capital: float, risk_pct: float, fut_pts: float, lot: int, premium: float | None) -> dict:
+def sizing(capital: float, risk_pct: float, fut_pts: float, lot: int, premium: float | None, delta: float = DELTA) -> dict:
     budget = capital * risk_pct / 100.0
-    per_lot = DELTA * fut_pts * lot
+    per_lot = delta * fut_pts * lot
     by_risk = math.floor(budget / per_lot) if per_lot > 0 else 0
     by_cash = math.floor(capital / (premium * lot)) if premium and lot else by_risk
     lots = max(0, min(by_risk, by_cash))
@@ -442,6 +455,79 @@ def spread_sizing(capital: float, risk_pct: float, fut_pts: float, side: str, se
     return out
 
 
+# ---- Expiry Break (rule 8): pure, tested
+def with_run(kind: str, side: str) -> bool:
+    """Only the break in the direction of the 15-minute run that made the setup: a One Red (after a rally) and a rejection at a resistance
+    (after a move up) -> the CALL; a One Green (after a fall) -> the PUT. In the 5-year study the breaks against the run lost."""
+    up = kind == "1R" or kind.startswith("R")
+    return side == ("CALL" if up else "PUT")
+
+
+def _near(keys: list[float], spot: float) -> float | None:
+    """The listed strike nearest `spot` (keys sorted)."""
+    if not keys:
+        return None
+    i = bisect.bisect_left(keys, spot)
+    return min(keys[max(0, i - 1):i + 1], key=lambda k: abs(k - spot))
+
+
+def itm_strike(keys: list[float], atm: float, side: str, pts: float = EXP_ITM) -> float | None:
+    """The listed strike `pts` in the money from the ATM: under it for a CALL, over it for a PUT; None when it is not listed."""
+    want = atm - pts if side == "CALL" else atm + pts
+    i = bisect.bisect_left(keys, want - 0.01)
+    return keys[i] if i < len(keys) and abs(keys[i] - want) < 0.01 else None
+
+
+def itm_delta(px: float, fwd: float, k: float, t: float, cp: str) -> float:
+    """How much the option moves with the future: its Black-76 delta at its own implied vol (0.3 .. 1). A price at / under its intrinsic
+    (no vol gives it: a deep in-the-money option on its last day) moves like the future: 1. Anything else no vol gives: DELTA."""
+    v = implied_vol(px, fwd, k, t, cp)
+    if v is None:
+        intrinsic = max(0.0, fwd - k) if cp == "CE" else max(0.0, k - fwd)
+        return 1.0 if px <= intrinsic + 0.5 else DELTA
+    d1 = (math.log(fwd / k) + 0.5 * v * v * t) / (v * math.sqrt(t))
+    n = _ncdf(d1)
+    return min(1.0, max(0.3, n if cp == "CE" else 1.0 - n))
+
+
+def trail_stop(p: dict, close: float) -> bool:
+    """Rule 8's stop after one 1-minute close of the future (p: the position's side, rule_entry, r_pts = the stop distance, stop, best):
+    the best close so far (points of profit) is kept; once it is EXP_TRAIL_AT x the stop distance the stop goes to the entry, then it
+    stays EXP_TRAIL_GAP x the stop distance behind the best close; it never goes back. True when the stop moved."""
+    call = p["side"] == "CALL"
+    e, r = p["rule_entry"], p["r_pts"]
+    best = max(p.get("best", 0.0), (close - e) if call else (e - close))
+    p["best"] = round(best, 2)
+    if r <= 0 or best < EXP_TRAIL_AT * r - 1e-9:
+        return False
+    lvl = round(e + best - EXP_TRAIL_GAP * r, 2) if call else round(e - best + EXP_TRAIL_GAP * r, 2)
+    if (lvl > p["stop"]) if call else (lvl < p["stop"]):
+        p["stop"] = lvl
+        return True
+    return False
+
+
+def exp_exit_reason(p: dict, fut: float, now: dt.datetime) -> str | None:
+    """Rule 8's exits, read on every tick of the future: the stop (the channel's = STOP, moved to the entry = BREAKEVEN, trailing above it
+    = TRAIL STOP), 15:15, the next day."""
+    call = p["side"] == "CALL"
+    if (fut <= p["stop"]) if call else (fut >= p["stop"]):
+        if p["stop"] == p.get("stop0", p["stop"]):
+            return "STOP"
+        return "BREAKEVEN" if abs(p["stop"] - p["rule_entry"]) < 0.01 else "TRAIL STOP"
+    if now.time() >= EXIT_AT:
+        return "15:15"
+    if p["entered"][:10] != now.date().isoformat():
+        return "NEXT DAY"
+    return None
+
+
+def _expired(p: dict, now: dt.datetime) -> bool:
+    """The position's option is no longer traded: its expiry day is over (the last trade at 15:30)."""
+    e, d = str(p.get("expiry") or "")[:10], now.date().isoformat()
+    return bool(e) and (e < d or (e == d and now.time() >= SESSION_CLOSE))
+
+
 def pick_expiry(expiries: list[dt.date], today: dt.date) -> dt.date | None:
     fut = sorted(e for e in expiries if e > today)
     return fut[0] if fut else None
@@ -481,6 +567,7 @@ def user_state(st: dict, uid: str) -> dict:
     u.setdefault("trades", [])
     u.setdefault("log", [])
     sell_book(u)
+    expiry_book(u)
     return u
 
 
@@ -490,6 +577,20 @@ def sell_book(u: dict) -> dict:
     b = u.get("sell")
     if b is None:
         b = u["sell"] = {"enabled": bool(u.get("enabled", False)), "position": None, "trades": [], "log": []}
+    else:
+        b.setdefault("enabled", False)
+        b.setdefault("position", None)
+        b.setdefault("trades", [])
+        b.setdefault("log", [])
+    return b
+
+
+def expiry_book(u: dict) -> dict:
+    """A person's Expiry Break book (rule 8): its own switch, position, trades and log; its P&L is never mixed with the other two. Made
+    switched on when Option Buying is on, as Option Selling's was. Paper only."""
+    b = u.get("expiry")
+    if b is None:
+        b = u["expiry"] = {"enabled": bool(u.get("enabled", False)), "position": None, "trades": [], "log": []}
     else:
         b.setdefault("enabled", False)
         b.setdefault("position", None)
@@ -597,10 +698,14 @@ class AngelSource:
         if f is None:
             raise RuntimeError("no current NIFTY future in data/nifty_fut/contracts.json")
         info = await asyncio.to_thread(master.load_underlying, SYMBOL)
-        ex = pick_expiry(master.expiries(info), today)
+        exps = master.expiries(info)
+        ex = pick_expiry(exps, today)
+        ex0 = today if today in exps else None              # an expiry day: the options that end today (Expiry Break, rule 8)
         opts = [Opt(c.symbol, str(c.token), float(c.strike), c.expiry, c.option_type, int(c.lot_size)) for c in info.contracts if c.expiry == ex]
+        opts0 = [Opt(c.symbol, str(c.token), float(c.strike), c.expiry, c.option_type, int(c.lot_size))
+                 for c in info.contracts if ex0 is not None and c.expiry == ex0]
         return {"fut": {"symbol": f["symbol"], "token": str(f["token"]), "expiry": str(f["expiry"]), "lot_size": int(f.get("lot_size") or DEFAULT_LOT)},
-                "index": INDEX_TOKEN, "index_exch": "NSE", "expiry": ex, "options": opts}
+                "index": INDEX_TOKEN, "index_exch": "NSE", "expiry": ex, "options": opts, "expiry0": ex0, "options0": opts0}
 
     async def lines_rows(self, fut: dict, today: dt.date) -> tuple[list[dict], str]:
         return await asyncio.to_thread(_stored_15m, fut["token"], today), "Angel One's 15-minute candles"
@@ -643,13 +748,17 @@ class SahiSource:
         if idx is None:
             raise RuntimeError("NIFTY 50 is not in Sahi's instrument list")
         rows = await sm.option_rows(SYMBOL)
-        ex = pick_expiry(sorted({dt.date.fromisoformat(r["expiry"]) for r in rows if r.get("expiry")}), today)
+        exps = sorted({dt.date.fromisoformat(r["expiry"]) for r in rows if r.get("expiry")})
+        ex = pick_expiry(exps, today)
+        ex0 = today if today in exps else None              # an expiry day: the options that end today (Expiry Break, rule 8)
         opts = [Opt(r["symbol"], sm.token_of(r["id"]), float(r["strike"]), ex, r["opt"], int(r["lot_size"] or DEFAULT_LOT))
                 for r in rows if ex is not None and r.get("expiry") == ex.isoformat()]
         if not opts:
             raise RuntimeError("no NIFTY options in Sahi's instrument list")
+        opts0 = [Opt(r["symbol"], sm.token_of(r["id"]), float(r["strike"]), ex0, r["opt"], int(r["lot_size"] or DEFAULT_LOT))
+                 for r in rows if ex0 is not None and r.get("expiry") == ex0.isoformat()]
         return {"fut": {"symbol": f.trading_symbol, "token": f.token, "expiry": f.expiry, "lot_size": int(f.lot_size or DEFAULT_LOT)},
-                "index": idx.token, "index_exch": idx.exch_seg, "expiry": ex, "options": opts}
+                "index": idx.token, "index_exch": idx.exch_seg, "expiry": ex, "options": opts, "expiry0": ex0, "options0": opts0}
 
     async def lines_rows(self, fut: dict, today: dt.date) -> tuple[list[dict], str]:
         try:
@@ -716,6 +825,8 @@ class Runner:
         self.hist15: list[dict] = []
         self.lines_from = ""
         self._book: dict | None = None       # the day's options of the entry expiry: {day, expiry, strikes {strike: {CE, PE}}, keys}
+        self._book0: dict | None = None      # an expiry day: the options that end TODAY, as _book (Expiry Break, rule 8); None on other days
+        self._trail_upto: dict[str, dt.datetime] = {}   # rule 8: the newest 1-minute close each open position's stop has seen (by id)
         self._day = None
         self._day_at = -1e9
         # the future's minutes: built here from its live ticks; the candle API's after a restart / a gap
@@ -750,7 +861,8 @@ class Runner:
         self._atm_shown: tuple[dt.date, float] | None = None   # the ATM the option charts show (_chart_atm)
         self._tasks: dict[str, asyncio.Task] = {}
         self._fails: dict[str, float] = {}
-        self.stats = {"boundaries": 0, "last_us": None, "max_us": 0, "entries": 0, "sell_entries": 0, "sell_last_us": None}
+        self.stats = {"boundaries": 0, "last_us": None, "max_us": 0, "entries": 0, "sell_entries": 0, "sell_last_us": None,
+                      "exp_entries": 0, "exp_last_us": None}
         # the page (page_json): its candles and texts kept between polls, never on the trading path
         self._pg_c15 = chart_candles.Day(15, SESSION_OPEN, SESSION_CLOSE)
         self._pg_c3 = chart_candles.Day(3, SESSION_OPEN, SESSION_CLOSE)
@@ -796,11 +908,7 @@ class Runner:
         return self.live_ltp(self.index_tok, today) or self.live_ltp(self._fut_tok, today)
 
     def _nearest(self, spot: float) -> float | None:
-        keys = self._book["keys"] if self._book else []
-        if not keys:
-            return None
-        i = bisect.bisect_left(keys, spot)
-        return min(keys[max(0, i - 1):i + 1], key=lambda k: abs(k - spot))
+        return _near(self._book["keys"] if self._book else [], spot)
 
     def _chart_atm(self, today: dt.date) -> float | None:
         """The ATM strike the option charts and the rules card show (owner, 23 Dec 2026: "ajj put ki candel sari nhi dikh rahi", "wah uppar
@@ -842,6 +950,31 @@ class Runner:
         if px is None:
             return None
         return {"symbol": c.symbol, "token": str(c.token), "strike": k, "expiry": b["expiry"].isoformat(), "ltp": px, "lot": c.lot_size}
+
+    def option_itm(self, side: str, today: dt.date) -> dict | None:
+        """Rule 8: the CALL / PUT of the expiry that ends TODAY, EXP_ITM points in the money from the strike nearest NIFTY now (the CALL under
+        it, the PUT over it), at its live price, from memory: {symbol, token, strike, atm, expiry, ltp, lot, spot}. None on a day with no
+        expiry, when that strike is not listed, or without a fresh price."""
+        b = self._book0
+        spot = self._spot(today)
+        if b is None or b["day"] != today or spot is None:
+            return None
+        atm = _near(b["keys"], spot)
+        k = itm_strike(b["keys"], atm, side) if atm is not None else None
+        c = b["strikes"].get(k, {}).get("CE" if side == "CALL" else "PE") if k is not None else None
+        if c is None:
+            return None
+        px = self.live_ltp(c.token, today, ENTRY_TICK_AGE)
+        if px is None:
+            return None
+        return {"symbol": c.symbol, "token": str(c.token), "strike": k, "atm": atm, "expiry": b["expiry"].isoformat(), "ltp": px,
+                "lot": c.lot_size, "spot": spot}
+
+    def expiry_info(self, today: dt.date) -> dict:
+        """Rule 8 on the page: the expiry its book trades on (today's on an expiry day, else the next one) and whether that is today."""
+        b0, b = self._book0, self._book
+        e = b0["expiry"] if b0 is not None and b0["day"] == today else (b["expiry"] if b is not None else None)
+        return {"date": e.isoformat() if e else None, "today": e == today}
 
     # ---- the future's ticks (called by the feed for every tick: keep it tiny)
     def _on_tick(self, t) -> None:
@@ -972,6 +1105,9 @@ class Runner:
         strikes: dict[float, dict] = {}
         for o in d["options"]:
             strikes.setdefault(o.strike, {})[o.option_type] = o
+        strikes0: dict[float, dict] = {}                     # an expiry day: the options that end today (rule 8)
+        for o in d.get("options0") or ():
+            strikes0.setdefault(o.strike, {})[o.option_type] = o
         rows, src = await self.src.lines_rows(fut, today)
         lines, a = await asyncio.to_thread(lambda: (levels(rows), atr(rows)))
         if str(fut["token"]) != self._fut_tok:      # a new contract: its own minutes
@@ -981,11 +1117,14 @@ class Runner:
         self.fut, self._fut_tok = fut, str(fut["token"])
         self.index_tok, self.index_exch = str(d["index"]), d.get("index_exch") or "NSE"
         self._book = {"day": today, "expiry": d["expiry"], "strikes": strikes, "keys": sorted(strikes)}
+        self._book0 = ({"day": today, "expiry": d["expiry0"], "strikes": strikes0, "keys": sorted(strikes0)}
+                       if strikes0 and d.get("expiry0") else None)
         self.lot_size = next((o.lot_size for o in d["options"]), int(fut.get("lot_size") or DEFAULT_LOT))
         self.hist15, self.lines, self.atr15, self.lines_from = rows, lines, a, src
         self._day = today
-        log.info("channel break (%s): %s, %d strikes of %s, %d lines (ATR %.1f) from %s", self.source, fut["symbol"], len(strikes),
-                 d["expiry"], len(lines), a, src)
+        log.info("channel break (%s): %s, %d strikes of %s, %d lines (ATR %.1f) from %s; %s", self.source, fut["symbol"], len(strikes),
+                 d["expiry"], len(lines), a, src,
+                 f"an expiry day: {len(strikes0)} strikes of {d['expiry0']} (Expiry Break)" if self._book0 else "not an expiry day")
 
     def _task(self, name: str, make) -> None:
         """A background job: never awaited by the trading loop; one at a time per name; a failure is logged (at most every 5 minutes)."""
@@ -1059,8 +1198,8 @@ class Runner:
         return changed
 
     def _exits(self, users: list, now: dt.datetime, today: dt.date) -> bool:
-        """This runner's open paper trades (also of a person who switched off), Option Buying's and Option Selling's: read on the future,
-        filled at the options' live prices."""
+        """This runner's open paper trades (also of a person who switched off), Option Buying's, Option Selling's and Expiry Break's: read
+        on the future, filled at the options' live prices."""
         changed = False
         fut = None
         for _uid, u in users:
@@ -1096,7 +1235,88 @@ class Runner:
                         continue
                     self._close_sell(b, now, fs, fh, why, fut)
                 changed = True
+            e = u.get("expiry")                                      # Expiry Break (rule 8): after the other two books
+            ep = e.get("position") if e else None
+            if ep and ep.get("src", ANGEL) == self.source:
+                if fut is None:
+                    fut = self.live_ltp(self._fut_tok, today)
+                try:
+                    changed = self._exit_exp(e, ep, fut, now, today) or changed
+                except Exception:                                    # never stops the other two books
+                    self._failed("expiry break exit")
         return changed
+
+    def _failed(self, what: str) -> None:
+        """A failure of Expiry Break's own code (rule 8), logged with its traceback at most every 5 minutes; Channel Break's two books go on."""
+        mono = time.monotonic()
+        if mono - self._fails.get(what, -1e9) > 300:
+            self._fails[what] = mono
+            log.exception("channel break (%s): %s failed", self.source, what)
+
+    def _exit_exp(self, b: dict, p: dict, fut: float | None, now: dt.datetime, today: dt.date) -> bool:
+        """Rule 8's open trade on this wake: its stop after the 1-minute closes since the last look (_trail), then its exits, read on the
+        future and filled at the option's live price. An option that has expired with no live price left (the app was down through the
+        expiry) is closed at its last price seen. True when the book changed."""
+        changed = False
+        if self._trail(p, today):
+            changed = True
+            if not p.get("trailing"):
+                p["trailing"] = True
+                note(b, f"stop moved to {p['stop']:,.2f} (the entry {p['rule_entry']:,.2f}): the future was {EXP_TRAIL_AT:g}x the stop distance "
+                        f"in profit; from here it stays {EXP_TRAIL_GAP * p['r_pts']:,.2f} points behind the best 1-minute close", now)
+        why = p.get("exit_due") or (exp_exit_reason(p, fut, now) if fut is not None else None)
+        if not why and now.time() >= EXIT_AT:
+            why = "15:15"
+        if not why and p["entered"][:10] != today.isoformat():
+            why = "NEXT DAY"
+        if not why:
+            return changed
+        fill = self.live_ltp(p["token"], today)
+        if fill is None and _expired(p, now):
+            last = self.ltp(p["token"]) or p.get("mark")
+            fill = last if last is not None else p["entry"]
+            note(b, f"{p['symbol']} has expired with no live price: closed at its last price seen, {fill:,.2f}"
+                    + ("" if last is not None else " (none seen: the entry price)"), now)
+        if fill is None:
+            if p.get("exit_due") != why:
+                p["exit_due"] = why
+                note(b, f"exit ({why}) waits for a live price of {p['symbol']}", now)
+                changed = True
+            return changed
+        self._close_exp(b, now, fill, why, fut)
+        return True
+
+    def _trail(self, p: dict, today: dt.date) -> bool:
+        """Rule 8: the stop after every 1-minute candle of the future closed since the last look (trail_stop on its close), on the day of
+        the entry; then the option's live price kept as its mark. True when the stop moved."""
+        if p["entered"][:10] != today.isoformat():
+            return False
+        eff = self._eff_now(today)
+        if eff is None:
+            return False
+        last = eff.replace(second=0, microsecond=0) - _M1             # the newest closed minute
+        pid = p.get("id", "")
+        up = self._trail_upto.get(pid)
+        if up is None:                                                # after a restart: from the book
+            try:
+                up = dt.datetime.strptime(p["best_upto"], "%Y-%m-%d %H:%M")
+            except (KeyError, TypeError, ValueError):
+                up = dt.datetime.strptime(p["entered"][:16], "%Y-%m-%d %H:%M")
+        if last <= up:
+            self._trail_upto[pid] = up
+            return False
+        moved, k = False, up + _M1
+        while k <= last:
+            m = self._minute(k)
+            if m is not None:
+                moved = trail_stop(p, m[4]) or moved
+            k += _M1
+        self._trail_upto[pid] = last
+        p["best_upto"] = _key(last)
+        px = self.live_ltp(p["token"], today)
+        if px is not None:
+            p["mark"] = px
+        return moved
 
     def _judge(self, sig: dict, users: list, m3: list[dict], now: dt.datetime, today: dt.date, a: float, t0: float) -> bool:
         """The candle that just closed, for every waiting setup: a close outside its channel is the trade (rule 4)."""
@@ -1137,11 +1357,16 @@ class Runner:
                     f"{'above' if side == 'CALL' else 'below'} the channel -> {side}")
             late = (now - (br["t"] + _M3)).total_seconds()
             if late > FRESH_SECONDS:
-                s["state"] = s["sell_state"] = f"missed: seen {late:.0f} s after the candle closed"
+                s["state"] = s["sell_state"] = s["exp_state"] = f"missed: seen {late:.0f} s after the candle closed"
                 note(sig, f"{what}; not traded: seen {late:.0f} s late", now)
                 continue
             self._buy_entry(sig, s, br, what, users, now, today, late, t0)     # Option Buying first: its decision time is as before
             self._sell_entry(sig, s, br, what, users, now, today, t0)          # then Option Selling (rule 7), its own book
+            try:
+                self._exp_entry(sig, s, br, what, users, now, today, t0)       # then Expiry Break (rule 8), its own book
+            except Exception:                                                  # never stops the other setups / books
+                s["exp_state"] = "not taken: an error (see the server log)"
+                self._failed("expiry break entry")
         return changed
 
     def _buy_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, late: float, t0: float) -> None:
@@ -1200,6 +1425,43 @@ class Runner:
         self.stats["sell_last_us"] = us
         note(sig, f"{what}: option selling: BUY {sp['hedge']['symbol']} @ {sp['hedge']['entry']:,.2f} (hedge, first), then SELL "
                   f"{sp['sell']['symbol']} @ {sp['sell']['entry']:,.2f}; decided {us} µs after the tick that closed the candle", now)
+
+    def _exp_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, t0: float) -> None:
+        """Expiry Break (rule 8): the same break into everybody's expiry book (switched on, flat, served here), only on an expiry day and
+        only in the direction of the setup's run: BUY the option of today's expiry EXP_ITM points in the money."""
+        side = br["side"]
+        b0 = self._book0
+        if b0 is None or b0["day"] != today:
+            s["exp_state"] = "not an expiry day"
+            return
+        if not with_run(s["kind"], side):
+            s["exp_state"] = f"{side} break against the {s['kind']} run: not taken"
+            return
+        books = [(uid, expiry_book(u), u) for uid, u in users]
+        if any(b["position"] and b["position"].get("src", ANGEL) == self.source for _, b, _ in books):
+            s["exp_state"] = "not taken: a trade is open"
+            if any(b["enabled"] for _, b, _ in books):
+                note(sig, f"{what}; expiry break: not taken (a trade is open)", now)
+            return
+        want = [(b, u) for uid, b, u in books if b["enabled"] and not b["position"] and self._serves(uid)]
+        if not want:
+            s["exp_state"] = f"{side} break (nobody switched on)"
+            return
+        opt = self.option_itm(side, today)
+        if opt is None:
+            s["exp_state"] = f"{side} break: no live price of today's in-the-money {side}, not taken"
+            note(sig, f"{what}; expiry break not taken: no live price of today's {side} {EXP_ITM:g} points in the money on {self.src.label}", now)
+            return
+        opened = sum(self._open_exp(b, u, now, s, br, opt) for b, u in want)
+        if not opened:
+            s["exp_state"] = f"{side} break: entry skipped (the size, see the log)"
+            return
+        us = round((time.perf_counter() - t0) * 1e6)
+        s["exp_state"], s["exp_decide_us"] = f"{side} entry", us
+        self.stats["exp_entries"] += 1
+        self.stats["exp_last_us"] = us
+        note(sig, f"{what}: expiry break: BUY {opt['symbol']} @ {opt['ltp']:,.2f} ({EXP_ITM:g} points in the money, expires today); decided "
+                  f"{us} µs after the tick that closed the candle", now)
 
     def _new_setups(self, sig: dict, now: dt.datetime, today: dt.date, b3: dt.datetime, a: float) -> bool:
         """Setups on the newest closed 15-minute candle (also any the app has not seen yet today, e.g. after a restart)."""
@@ -1368,6 +1630,49 @@ class Runner:
         note(b, f"EXIT {why}: 1) BUY back {p['sell']['symbol']} @ {fs:,.2f}  2) SELL {p['hedge']['symbol']} @ {fh:,.2f} (hedge): {pts:+,.2f} a unit, "
                 f"Rs {tr['pnl']:+,.0f}" + (f"; future {fut:,.2f}" if fut else ""), now)
 
+    # ---- Expiry Break (rule 8)
+    def _open_exp(self, b: dict, u: dict, now: dt.datetime, s: dict, br: dict, opt: dict) -> int:
+        """One person's Expiry Break trade: BUY the in-the-money option of today's expiry (paper fill at its live price), sized by its own
+        delta (Black-76 at its implied vol) so that the future reaching the stop costs the risk %. Returns 1 when opened."""
+        today = now.date()
+        fut = self.live_ltp(self._fut_tok, today) or br["entry"]
+        pts = abs(br["entry"] - br["stop"])
+        call = br["side"] == "CALL"
+        t, fwd = self._years_fwd(now, fut, opt["spot"], dt.date.fromisoformat(opt["expiry"]))
+        dl = itm_delta(opt["ltp"], fwd, opt["strike"], t, "CE" if call else "PE")
+        z = sizing(u["capital"], u["risk_pct"], pts, opt["lot"], opt["ltp"], delta=dl)
+        if z["lots"] < 1:
+            note(b, f"entry skipped ({br['side']} break, {s['kind']} {s['t'][11:]}): a stop {pts:,.2f} future points away needs more than "
+                    f"{u['risk_pct']:g}% for 1 lot (delta {dl:.2f})", now)
+            return 0
+        e = br["entry"]
+        be = round(e + EXP_TRAIL_AT * pts if call else e - EXP_TRAIL_AT * pts, 2)
+        b["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "kind": s["kind"], "setup": s["t"],
+                         "side": br["side"], "fut_entry": round(fut, 2), "rule_entry": e, "r_pts": round(pts, 2), "stop": br["stop"],
+                         "stop0": br["stop"], "be_at": be, "best": 0.0, "best_upto": _key(br["t"] + 2 * _M1),
+                         "symbol": opt["symbol"], "token": opt["token"], "strike": opt["strike"], "atm": opt["atm"], "expiry": opt["expiry"],
+                         "entry": opt["ltp"], "delta": round(dl, 3), "lots": z["lots"], "lot_size": opt["lot"], "qty": z["qty"],
+                         "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"], "src": self.source}
+        note(b, f"BUY {opt['symbol']} {z['lots']} lots ({z['qty']}) @ {opt['ltp']:,.2f} ({br['side']}, {EXP_ITM:g} points in the money, expires "
+                f"today; {s['kind']} {s['t'][11:]}, {self.src.label}); future {fut:,.2f}, stop {br['stop']:,.2f}, delta {dl:.2f}, Rs "
+                f"{z['risk_rs']:,.0f} at risk; at {be:,.2f} the stop goes to the entry and then trails", now)
+        self.src.pin({opt["token"]})
+        return 1
+
+    def _close_exp(self, b: dict, now: dt.datetime, fill: float, why: str, fut: float | None) -> None:
+        p = b["position"]
+        pts = round(fill - p["entry"], 2)
+        tr = {**{k: p.get(k) for k in ("id", "entered", "kind", "setup", "side", "symbol", "strike", "atm", "expiry", "entry", "fut_entry",
+                                       "rule_entry", "r_pts", "stop0", "stop", "be_at", "best", "delta", "lots", "qty", "risk_rs", "premium_rs",
+                                       "src")},
+              "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "exit": round(fill, 2), "fut_exit": fut, "why": why, "pts": pts,
+              "pnl": round(pts * p["qty"], 2)}
+        b["trades"].insert(0, tr)
+        del b["trades"][500:]
+        b["position"] = None
+        self._trail_upto.pop(p.get("id", ""), None)
+        note(b, f"EXIT {why}: SELL {p['symbol']} @ {fill:,.2f} ({pts:+,.2f}), Rs {tr['pnl']:+,.0f}" + (f"; future {fut:,.2f}" if fut else ""), now)
+
     # ---- the loop
     def tick(self, now: dt.datetime) -> None:
         from app.paper_trading.engine import NSE, market_open
@@ -1426,7 +1731,8 @@ class Runner:
                 self._hist_for = today
 
     def _pin(self, today: dt.date) -> None:
-        """The strikes near the ATM (and this runner's open trades' options) stay subscribed, so their live price is in memory."""
+        """The strikes near the ATM, Option Selling's hedges, on an expiry day Expiry Break's in-the-money options of today's expiry, and this
+        runner's open trades' options stay subscribed, so their live price is in memory."""
         toks: set[str] = set()
         b = self._book
         spot = self._spot(today)
@@ -1441,15 +1747,37 @@ class Runner:
                     c = b["strikes"][k].get(ot)
                     if c is not None:
                         toks.add(str(c.token))
+        b0 = self._book0
+        if b0 is not None and b0["day"] == today and spot is not None and b0["keys"]:
+            # Expiry Break (rule 8): today's CALLs EXP_ITM under the price and PUTs EXP_ITM over it, EXP_PIN strikes each side
+            try:
+                k0 = b0["keys"]
+                for at, ot in ((spot - EXP_ITM, "CE"), (spot + EXP_ITM, "PE")):
+                    i = bisect.bisect_left(k0, at)
+                    for k in k0[max(0, i - EXP_PIN):i + EXP_PIN]:
+                        c = b0["strikes"][k].get(ot)
+                        if c is not None:
+                            toks.add(str(c.token))
+            except Exception:
+                self._failed("expiry break pins")
         for u in self.book.state().get("users", {}).values():
-            p = u.get("position")
-            if p and p.get("src", ANGEL) == self.source:
-                toks.add(str(p["token"]))
-            sp = (u.get("sell") or {}).get("position")
-            if sp and sp.get("src", ANGEL) == self.source:
-                toks.update((str(sp["sell"]["token"]), str(sp["hedge"]["token"])))
+            toks.update(self._held_tokens(u))
         if toks:
             self.src.pin(toks)
+
+    def _held_tokens(self, u: dict) -> set[str]:
+        """The options of a person's open trades on this runner, in all three books."""
+        out: set[str] = set()
+        p = u.get("position")
+        if p and p.get("src", ANGEL) == self.source:
+            out.add(str(p["token"]))
+        sp = (u.get("sell") or {}).get("position")
+        if sp and sp.get("src", ANGEL) == self.source:
+            out.update((str(sp["sell"]["token"]), str(sp["hedge"]["token"])))
+        ep = (u.get("expiry") or {}).get("position")
+        if ep and ep.get("src", ANGEL) == self.source and ep.get("token"):
+            out.add(str(ep["token"]))
+        return out
 
     async def loop(self) -> None:
         from app.paper_trading.engine import now_ist
@@ -1569,13 +1897,15 @@ class Runner:
                     c = b["strikes"].get(k, {}).get(ot)
                     if c is not None:
                         toks.add(str(c.token))
+            # Expiry Break (rule 8), on an expiry day: today's in-the-money CALL and PUT as its page shows them
+            b0 = self._book0
+            if b0 is not None and b0["day"] == today:
+                try:
+                    toks.update(c[1] for c in self._exp_chart_opts(b0, atm))
+                except Exception:
+                    self._failed("expiry break charts")
         for u in self.book.state().get("users", {}).values():
-            p = u.get("position")
-            if p and p.get("src", ANGEL) == self.source:
-                toks.add(str(p["token"]))
-            sp = (u.get("sell") or {}).get("position")
-            if sp and sp.get("src", ANGEL) == self.source:
-                toks.update((str(sp["sell"]["token"]), str(sp["hedge"]["token"])))
+            toks.update(self._held_tokens(u))
         for tok in sorted(toks):
             self._ensure_opt(tok, now, feed)
 
@@ -1621,14 +1951,66 @@ class Runner:
         ltp = self.ltp(tok)
         return json.dumps(ltp) if ltp is not None and math.isfinite(ltp) else "null"
 
+    def _exp_chart_opts(self, bk: dict, atm: float | None) -> list[tuple[str, str, str, float]]:
+        """Rule 8's charts: (side, token, symbol, strike) of the CALL EXP_ITM points under and the PUT EXP_ITM points over the strike of
+        `bk` nearest the charts' ATM."""
+        a0 = _near(bk["keys"], atm) if atm is not None else None
+        out = []
+        if a0 is None:
+            return out
+        for side, ot in (("CALL", "CE"), ("PUT", "PE")):
+            k = itm_strike(bk["keys"], a0, side)
+            c = bk["strikes"].get(k, {}).get(ot) if k is not None else None
+            if c is not None:
+                out.append((side, str(c.token), c.symbol, k))
+        return out
+
+    def _exp_charts_json(self, now: dt.datetime, feed) -> str:
+        """Expiry Break's option charts (rule 8): the CALL and the PUT it buys, EXP_ITM points in the money, of the expiry that ends today
+        (on another day: of the next expiry, the contracts its next expiry day trades); an open trade's own option for its side."""
+        today = now.date()
+        b0 = self._book0
+        bk = b0 if b0 is not None and b0["day"] == today else self._book
+        held = {}
+        for u in self.book.state().get("users", {}).values():
+            p = (u.get("expiry") or {}).get("position")
+            if p and p.get("src", ANGEL) == self.source:
+                held[p["side"]] = p
+        shown = {side: (tok, sym, k) for side, tok, sym, k in self._exp_chart_opts(bk, self._chart_atm(today))}
+        out = []
+        for side in ("CALL", "PUT"):
+            if side in held:
+                p = held[side]
+                tok, sym, k = str(p["token"]), p["symbol"], p.get("strike")
+            elif side in shown:
+                tok, sym, k = shown[side]
+            else:
+                continue
+            out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"strike":'
+                       + json.dumps(k) + ',"ltp":' + self._ltp_text(tok) + ',"held":' + ("true" if side in held else "false")
+                       + ',"candles":' + self._opt_json(tok, now, feed) + "}")
+        return "{" + ",".join(out) + "}"
+
+    def _trim_caches(self) -> None:
+        while len(self._opt_cache) > 20:
+            self._opt_cache.pop(next(iter(self._opt_cache)))
+        while len(self._pg_opt) > 20:
+            self._pg_opt.pop(next(iter(self._pg_opt)))
+        if len(self._pg_onew) > 50:
+            self._pg_onew.clear()
+
     def option_charts_json(self, now: dt.datetime, book: str = "buy") -> str:
         """The option charts of a tab, 3-minute premium candles as JSON text {CALL: {...}, PUT: {...}}. Option Buying: the ATM CALL and PUT
         (an open trade's own option for its side). Option Selling (rule 7): the CALL that a break down sells and the PUT that a break up
-        sells (an open trade's own legs for its side), each with its hedge (symbol, token, price)."""
+        sells (an open trade's own legs for its side), each with its hedge (symbol, token, price). Expiry Break (rule 8): _exp_charts_json."""
         today = now.date()
         ob, feed = self._book, self.feed
         if ob is None or feed is None:
             return "{}"
+        if book == "expiry":
+            text = self._exp_charts_json(now, feed)
+            self._trim_caches()
+            return text
         sell = book == "sell"
         held = {}
         for u in self.book.state().get("users", {}).values():
@@ -1667,12 +2049,7 @@ class Runner:
             arr = self._opt_json(tok, now, feed)
             out.append(json.dumps(side) + ':{"symbol":' + json.dumps(sym, ensure_ascii=False) + ',"token":' + json.dumps(tok) + ',"strike":' + json.dumps(k)
                        + ',"ltp":' + self._ltp_text(tok) + ',"held":' + ("true" if side in held else "false") + hedge + ',"candles":' + arr + "}")
-        while len(self._opt_cache) > 20:
-            self._opt_cache.pop(next(iter(self._opt_cache)))
-        while len(self._pg_opt) > 20:
-            self._pg_opt.pop(next(iter(self._pg_opt)))
-        if len(self._pg_onew) > 50:
-            self._pg_onew.clear()
+        self._trim_caches()
         return "{" + ",".join(out) + "}"
 
     def option_charts(self, now: dt.datetime, book: str = "buy") -> dict:
@@ -1746,11 +2123,12 @@ def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_h
     between polls, the 15-minute history / trade list / logs are JSON text written once per change, and the text is put together directly
     (no FastAPI walk of every value). A full day's poll: ~39 ms before, well under 1 ms now. `have_hist` / `have_trades`: the keys the
     browser already holds; an unchanged history or trade list is sent as null and the browser keeps its copy. `book`: "buy" (Option
-    Buying, the person's own book) or "sell" (Option Selling, rule 7): the same lines, setups and candles, that book's switch, position,
-    trades, P&L and log, and its option charts."""
+    Buying, the person's own book), "sell" (Option Selling, rule 7) or "expiry" (Expiry Break, rule 8, its own page): the same lines,
+    setups and candles, that book's switch, position, trades, P&L and log, and its option charts."""
     today = now.date()
+    book = book if book in ("sell", "expiry") else "buy"
     sell = book == "sell"
-    bk = sell_book(u) if sell else u
+    bk = sell_book(u) if sell else expiry_book(u) if book == "expiry" else u
     sig = st.get(runner.src.sig_key if runner is not None else "signal") or {}
     live = sig.get("day") == today.isoformat()
     fut = runner.ltp(runner._fut_tok) if runner is not None and runner._fut_tok else None
@@ -1768,7 +2146,7 @@ def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_h
             pos = {**p, "ltp": opt, "fut": fut, "open_pnl": round((opt - p["entry"]) * p["qty"], 2) if opt else None}
     tkey, ttext, booked, net, wins, count = _trades_part(bk)
     hkey, htext, c15, c3 = runner.page_charts(today) if runner is not None else ("", "[]", "[]", "[]")
-    head = {"book": "sell" if sell else "buy", "enabled": bk.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"],
+    head = {"book": book, "enabled": bk.get("enabled", False), "capital": u["capital"], "risk_pct": u["risk_pct"],
             "lot_size": runner.lot_size if runner else DEFAULT_LOT,
             "source": runner.src.label if runner is not None else "Angel One", "lines_from": runner.lines_from if runner is not None else "",
             "speed": dict(runner.stats) if runner is not None else {},
@@ -1777,12 +2155,15 @@ def page_json(st: dict, u: dict, runner: Runner | None, now: dt.datetime, have_h
             "live_channels": runner.live_channels() if runner is not None and live else [],
             "position": pos, "booked": booked, "net": net, "wins": wins, "count": count,
             "rules": {"run_greens": RUN_GREENS, "run_points": RUN_POINTS, "rr": RR, "last_break": LAST_BREAK.strftime("%H:%M"),
-                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA, "sell_otm": SELL_OTM, "hedge_gap": HEDGE_GAP},
+                      "exit_at": EXIT_AT.strftime("%H:%M"), "delta": DELTA, "sell_otm": SELL_OTM, "hedge_gap": HEDGE_GAP,
+                      "itm": EXP_ITM, "trail_at": EXP_TRAIL_AT, "trail_gap": EXP_TRAIL_GAP},
             "keys": {"hist": hkey, "trades": tkey}}
+    if book == "expiry":
+        head["expiry"] = runner.expiry_info(today) if runner is not None else {"date": None, "today": False}
     opt_text = "{}"
     if options and runner is not None:
         try:
-            opt_text = runner.option_charts_json(now, "sell" if sell else "buy")
+            opt_text = runner.option_charts_json(now, book)
         except Exception:
             log.exception("channel break option charts")
     return "".join((json.dumps(head, **_JSON)[:-1],

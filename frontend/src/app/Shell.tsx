@@ -26,6 +26,7 @@ const MAIN: Item[] = [
   { to: '/auto-stocks', label: 'Auto Stocks', icon: 'stack', tone: 'emerald' },
   { to: '/weekly-hedge', label: 'Weekly Hedge', icon: 'chain', tone: 'orange' },
   { to: '/channel-break', label: 'Channel Break', icon: 'chart', tone: 'violet' },
+  { to: '/expiry-break', label: 'Expiry Break', icon: 'flag', tone: 'teal' },
   { to: '/positions', label: 'Positions', icon: 'stack', tone: 'purple' },
   { to: '/simulator', label: 'Options Simulator', icon: 'sim', tone: 'sky' },
   { to: '/options-journal', label: 'Options Journal', icon: 'chain', tone: 'orange' },
