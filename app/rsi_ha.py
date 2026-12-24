@@ -2,6 +2,13 @@
 
 Rules (as the owner gave them, 24 Dec 2026: "heko achi candel lena hai 3 minute ke chart par or rsi rahega 30 and 70 or length rahega 28",
 "30 ke ass pass bhi ho or 70 ke ass pass tabh bhi", "candel me wicks ko htadena", "price bhi wahi rahegi")
+  CHANGED the same day (owner: "option ke chart me dikhna chahiye wah setup fir entry plan hogi", "dono deploy kro"): the rules below are
+  read on the ATM option's OWN 3-minute premium chart, not on NIFTY: the CALL setup on the ATM call's chart, the PUT setup on the ATM
+  put's chart, both the same way up (a put's premium rises when NIFTY falls): RSI(28) of the premium near 30 -> its LOW -> its HIGH -> the
+  premium trades above that HIGH = BUY that option; stop its LOW; 70% out at 1:1.15 in premium; lots = risk / (premium R x lot). The
+  watched option is the ATM one; it moves to the new ATM only while its setup is not started (no RSI watch on) and NIFTY is 40 points
+  from its strike. Its candles: the candle API's last days (asked once per option, the shared throttled queue) and the live ticks.
+  As first given (NIFTY's candles; kept as the pure functions mirror() / real()):
   * NIFTY's 3-minute candles as Heikin Ashi (HA), drawn without wicks: every level is read on the HA BODY (its open / close), not on a
     wick and not on the plain candle. RSI(28) of the HA close (an indicator on an HA chart reads the HA candles), levels 30 / 70; "near"
     counts too: 32 or below is oversold, 68 or above overbought (NEAR).
@@ -220,22 +227,33 @@ def note(lg: dict, msg: str, now: dt.datetime, keep: int = 300) -> None:
 
 
 def _fresh_signal(day: str) -> dict:
-    return {"day": day, "last_bar": None, "CE": {"phase": None}, "PE": {"phase": None}}
+    return {"day": day, "CE": {"phase": None}, "PE": {"phase": None}}
+
+
+def plan_prem(m: dict) -> dict | None:
+    """A waiting setup's levels on the option's premium: entry above the HIGH, stop the LOW, R, the 1:1.15 target."""
+    if m.get("phase") != "wait":
+        return None
+    r = m["high"] - m["low"]
+    return {"entry": round(m["high"], 2), "stop": round(m["low"], 2), "risk_pts": round(r, 2), "target": round(m["high"] + RR_BOOK * r, 2),
+            "high_t": m.get("high_t"), "low_t": m.get("low_t")}
+
+
+HIST_DAYS = 5                        # days of the option's 3-minute candles asked once (the RSI(28) warm-up)
+HIST_RETRY = 20.0
+SWITCH_POINTS = orl.SWITCH_POINTS
 
 
 # ------------------------------------------------------------------------------------------------------------------ the runner (paper)
 class Runner:
     def __init__(self, orr):
-        self.orr = orr                      # One Red's runner: its tick feed, its live NIFTY 3-minute candles and the candle API's (10★)
+        self.orr = orr                      # One Red's runner: its tick feed (NIFTY, the options' ticks and 1-minute bars), pins
         self.lock = asyncio.Lock()
         self.opts: dict | None = None
         self._opt_at = -1e9
-        self._at = 0.0
-        self._bk = None                     # the key of the candles last worked out (newest completed candle, API candles, live start)
-        self.bars: list[dict] = []
-        self.ha: list[dict] = []
-        self.rsi: list[float | None] = []
-        self.looked_day: str | None = None
+        self.hist: dict[str, dict] = {}     # option token -> {rows: {start: (o, h, l, c)}, ok, try, task}
+        self.calc: dict[str, dict] = {}     # side -> {key, token, bars, ha, rsi}
+        self.live_from: dict[str, dt.datetime] = {}
 
     @property
     def feed(self):
@@ -263,111 +281,142 @@ class Runner:
         self.orr.pin_many([v["token"] for side in got.values() for v in side.values()])
         self.opts = {"day": today.isoformat(), "expiry": ex.isoformat(), "lot": lot, **got}
 
-    def option(self, side: str, today: dt.date, spot: float) -> dict | None:
-        """The ATM option of a side (the strike nearest NIFTY) at its live tick price; None = no live price."""
-        o = self.opts
-        if not o or o["day"] != today.isoformat() or not o[side]:
+    def atm(self, side: str, today: dt.date) -> dict | None:
+        o, spot = self.opts, self.ltp()
+        if not o or o["day"] != today.isoformat() or not o[side] or not spot:
             return None
         k = min(o[side], key=lambda s: abs(s - spot))
-        if abs(k - spot) > 50:
-            return None
-        px = self.ltp(o[side][k]["token"])
-        if not px:
-            return None
-        return {"side": side, "strike": k, **o[side][k], "expiry": o["expiry"], "ltp": float(px), "lot": o["lot"]}
+        return {"side": side, "strike": k, **o[side][k], "expiry": o["expiry"], "lot": o["lot"]}
 
-    def candles_now(self, now: dt.datetime) -> bool:
-        """NIFTY's completed 3-minute candles (the candle API's days and today's ticks: One Red's 10★ store), their HA and RSI, worked out
-        again only when a candle completes or the API answers. True when they changed."""
-        orr, today = self.orr, now.date()
-        fx = orr._fx_for(today)
-        if not fx["idx"]:
-            orr._fx_fetch(fx, True, False)            # the shared, throttled candle queue; One Red's 10★ book asks the same
+    # ---- an option's 3-minute candles: the candle API's days (once) and today's live ticks
+    def _fetch(self, token: str) -> None:
+        h = self.hist.setdefault(token, {"rows": {}, "ok": False, "try": -1e9, "task": None})
+        if h["ok"] or (h["task"] is not None and not h["task"].done()) or time.monotonic() - h["try"] < HIST_RETRY:
+            return
+        h["try"] = time.monotonic()
+        eng = self.orr.engine
+
+        async def run():
+            try:
+                df = await eng._candles("NFO", token, orl.INTERVALS[TF], HIST_DAYS)
+                h["rows"].update({orl._naive(r[0]): (r[1], r[2], r[3], r[4]) for r in orl.frame_rows(df)})
+                h["ok"] = True
+            except Exception as exc:
+                h["why"] = str(exc)[:100]
+        h["task"] = asyncio.create_task(run())
+
+    def _live_from(self, token: str, today: dt.date) -> dt.datetime | None:
+        lf = self.live_from.get(token)
+        if lf is None or lf.date() != today:
+            first = next((orl._naive(m[0]) for m in self.feed.builder.minutes(token) if orl._naive(m[0]).date() == today), None)
+            if first is None:
+                return None
+            k = -(-((first.hour * 60 + first.minute + 1) - (9 * 60 + 15)) // TF)
+            lf = self.live_from[token] = dt.datetime.combine(today, orl.SESSION_OPEN) + dt.timedelta(minutes=TF * max(k, 0))
+        return lf
+
+    def side_bars(self, side: str, token: str, now: dt.datetime) -> dict:
+        """{bars, ha, rsi} of the watched option's completed 3-minute candles, worked out again only when a candle completes or the
+        candle API answers (the poll every second stays light)."""
+        today = now.date()
+        self._fetch(token)
+        h = self.hist[token]
         n_done = ((now.hour * 60 + now.minute) - (9 * 60 + 15)) // TF
         done = dt.datetime.combine(today, orl.SESSION_OPEN) + dt.timedelta(minutes=TF * (n_done - 1)) if n_done >= 1 else None
-        key = (done, len(fx["idx"]), orr._live_from(fx, today))
-        if key == self._bk and not (self.bars and done is not None and self.bars[-1]["t"] < done and time.monotonic() - self._at >= 5):
-            return False
-        bars = [b for b in orr._fresh_bars(fx, today, now) if done is None or b["t"] <= done]
-        self._bk, self._at = key, time.monotonic()
-        self.bars, self.ha = bars, heikin(bars)
-        self.rsi = rsi_series([h["close"] for h in self.ha])
-        return True
+        lf = self._live_from(token, today)
+        key = (token, done, len(h["rows"]), lf)
+        c = self.calc.get(side)
+        if c is not None and c["key"] == key:
+            return c
+        live = orl.tf_bars(self.feed.builder.minutes(token), today, now, TF)
+        bars = [b for b in orl.merge_index(h["rows"], live, lf) if done is None or b["t"] <= done][-300:]
+        ha = heikin(bars)
+        c = self.calc[side] = {"key": key, "token": token, "bars": bars, "ha": ha, "rsi": rsi_series([x["close"] for x in ha]), "ok": h["ok"], "done": done}
+        return c
 
     def tick(self, st: dict, now: dt.datetime) -> bool:
         today, day = now.date(), now.date().isoformat()
         sig = st.setdefault("signal", {})
         changed = False
-        if sig.get("day") != day:
+        if sig.get("day") != day or "basis" not in sig:
+            log_ = sig.get("log", [])
             st["signal"] = sig = _fresh_signal(day)
+            sig["basis"], sig["log"] = "premium", log_
             changed = True
         users = [user_state(st, uid) for uid in list(st.get("users", {}))]
         nifty = self.ltp()
-        # ---- open trades: 1:1.15 (70% out), the stop, 15:15, never overnight
-        for u in users:
+        for u in users:                                    # open trades: 1:1.15 (70% out), the stop, 15:15, never overnight (on the premium)
             p = u.get("position")
             if p:
                 self.orr.pin(p["token"])
-                changed |= self._manage(u, p, nifty, now)
-        # ---- the candles
-        self.candles_now(now)
-        bars, ha, rsi = self.bars, self.ha, self.rsi
-        today_i = [i for i in range(len(bars)) if bars[i]["t"].date() == today]
-        if self.looked_day != day:
-            if not today_i and now.time() < dt.time(9, 19):
-                return changed
+                changed |= self._manage(u, p, now)
+        for side in SIDES:
+            changed |= self._side(st, sig, side, users, nifty, now)
+        return changed
+
+    def _side(self, st: dict, sig: dict, side: str, users: list[dict], nifty: float | None, now: dt.datetime) -> bool:
+        m, n = sig[side], self._name(side)
+        today = now.date()
+        changed = False
+        # ---- the watched option: the ATM one; a new ATM only while this side's setup has not started
+        a = self.atm(side, today)
+        w = m.get("w")
+        if a is not None and (w is None or (w["token"] != a["token"] and m.get("phase") is None and nifty is not None
+                                            and abs(nifty - w["strike"]) >= SWITCH_POINTS)):
+            m.clear()
+            m.update(phase=None, w={k: a[k] for k in ("strike", "token", "symbol", "expiry", "lot")}, looked=False, last_bar=None)
+            note(sig, f"{n}: watching {a['symbol']} (the ATM {n.lower()} now): its own 3-minute Heikin Ashi premium chart makes the setup", now)
+            w = m["w"]
+            changed = True
+        if w is None:
+            return changed
+        self.orr.pin(w["token"])
+        c = self.side_bars(side, w["token"], now)
+        bars, ha, rsi = c["bars"], c["ha"], c["rsi"]
+        idx = [i for i in range(len(bars)) if bars[i]["t"].date() == today]
+        if not m.get("looked"):
+            if not c["ok"] and time.monotonic() - self.hist[w["token"]]["try"] < 90 and (now.time() > dt.time(9, 20)):
+                return changed                             # its earlier candles first (the RSI warm-up), up to 90 s
             if not bars:
                 return changed
-            self.looked_day = day                       # the first look today / after a restart: today's candles again, not traded
-            fresh = _fresh_signal(day)
-            for i in today_i:
-                for side in SIDES:
-                    swing_bar(fresh[side], mirror(side, ha[i], bars[i], rsi[i]))
-                fresh["last_bar"] = bars[i]["t"].strftime("%Y-%m-%d %H:%M")
-            fresh["log"] = sig.get("log", [])
-            st["signal"] = sig = fresh
+            for i in idx:
+                swing_bar(m, mirror("CE", ha[i], bars[i], rsi[i]))
+                m["last_bar"] = bars[i]["t"].strftime("%Y-%m-%d %H:%M")
+            m["looked"] = True
             r = rsi[-1]
-            note(sig, f"watching NIFTY's 3-minute Heikin Ashi candles from {(sig['last_bar'] or day)[11:] or 'the open'}: RSI({RSI_N}) "
-                      f"{'–' if r is None else format(r, '.1f')}; CALL setup {sig['CE']['phase'] or 'none'}, PUT setup {sig['PE']['phase'] or 'none'}"
+            note(sig, f"{n} {w['symbol']}: {len(bars)} candles read, RSI({RSI_N}) {'–' if r is None else format(r, '.1f')}, setup {m.get('phase') or 'none'}"
                       " (today's candles so far are read again, none of them is traded)", now)
             return True
-        last = sig.get("last_bar") or ""
-        for i in today_i:
+        last = m.get("last_bar") or ""
+        for i in idx:
             key = bars[i]["t"].strftime("%Y-%m-%d %H:%M")
             if key <= last:
                 continue
-            sig["last_bar"] = key
+            m["last_bar"] = key
             changed = True
-            for side in SIDES:
-                m = sig[side]
-                for e in swing_bar(m, mirror(side, ha[i], bars[i], rsi[i])):
-                    self._bar_note(sig, side, e, m, key, rsi[i], now)
-        # ---- the entry, the moment NIFTY trades through a waiting level
-        if nifty is not None:
-            for side in SIDES:
-                m = sig[side]
-                if m.get("phase") != "wait":
-                    continue
-                if now.time() > LAST_ENTRY:
-                    m.update(phase=None, low=None, high=None)
-                    note(sig, f"{self._name(side)} setup ended: no entry after {LAST_ENTRY.strftime('%H:%M')}", now)
-                    changed = True
-                    continue
-                pl = plan_of(side, m)
-                ev = tick_cross(m, SIGN[side] * nifty)
-                if ev == "cancel":
-                    note(sig, f"{self._name(side)} setup cancelled: NIFTY {nifty:,.2f} traded through the stop level {pl['stop']:,.2f} before the entry; "
-                              "a new swing is looked for from here", now)
-                    changed = True
-                elif ev == "entry":
-                    m.update(phase=None, low=None, high=None)
-                    busy = any(u.get("position") for u in users)
-                    want = [u for u in users if u.get("enabled") and not u.get("position")]
-                    for u in want:
-                        self._open(u, side, pl, nifty, now)
-                    note(sig, f"{self._name(side)} entry: NIFTY {nifty:,.2f} broke {pl['entry']:,.2f} (stop {pl['stop']:,.2f}, {pl['risk_pts']:,.2f} pts)"
-                              + ("" if want else " - not taken: a trade is already open" if busy else " - nobody switched on"), now)
-                    changed = True
+            for e in swing_bar(m, mirror("CE", ha[i], bars[i], rsi[i])):
+                self._bar_note(sig, side, e, m, key, rsi[i], now)
+        # ---- the entry, the moment the option's premium trades through its waiting HIGH
+        px = self.ltp(w["token"])
+        if m.get("phase") == "wait" and px is not None:
+            if now.time() > LAST_ENTRY:
+                m.update(phase=None, low=None, high=None)
+                note(sig, f"{n} setup ended: no entry after {LAST_ENTRY.strftime('%H:%M')}", now)
+                return True
+            pl = plan_prem(m)
+            ev = tick_cross(m, px)
+            if ev == "cancel":
+                note(sig, f"{n} setup cancelled: {w['symbol']} {px:,.2f} traded below its LOW {pl['stop']:,.2f} before the entry; a new swing is looked for", now)
+                changed = True
+            elif ev == "entry":
+                m.update(phase=None, low=None, high=None)
+                busy = any(u.get("position") for u in users)
+                want = [u for u in users if u.get("enabled") and not u.get("position")]
+                for u in want:
+                    self._open(u, side, w, pl, px, nifty, now)
+                note(sig, f"{n} entry: {w['symbol']} {px:,.2f} broke its HIGH {pl['entry']:,.2f} (stop {pl['stop']:,.2f}, {pl['risk_pts']:,.2f} pts)"
+                          + ("" if want else " - not taken: a trade is already open" if busy else " - nobody switched on"), now)
+                changed = True
         return changed
 
     @staticmethod
@@ -375,63 +424,60 @@ class Runner:
         return "CALL" if side == "CE" else "PUT"
 
     def _bar_note(self, sig: dict, side: str, e: str, m: dict, key: str, r: float | None, now: dt.datetime) -> None:
-        n, hhmm = self._name(side), key[11:]
-        lo, hi = ("LOW", "HIGH") if side == "CE" else ("HIGH", "LOW")
+        n, hhmm, sym = self._name(side), key[11:], (m.get("w") or {}).get("symbol", "")
         rs = "–" if r is None else f"{r:.1f}"
         if e == "armed":
-            note(sig, f"{hhmm} RSI({RSI_N}) {rs} {'oversold' if side == 'CE' else 'overbought'}: a {n} setup is watched; its {lo} so far {real(side, m['low']):,.2f}", now)
+            note(sig, f"{hhmm} {n} {sym}: RSI({RSI_N}) {rs} oversold: a setup is watched; its LOW so far {m['low']:,.2f}", now)
         elif e == "low_ok":
-            note(sig, f"{hhmm} {n}: {lo} {real(side, m['low']):,.2f} confirmed by a {'green' if side == 'CE' else 'red'} Heikin Ashi candle; now its {hi}", now)
+            note(sig, f"{hhmm} {n} {sym}: LOW {m['low']:,.2f} confirmed by a green Heikin Ashi candle; now its HIGH", now)
         elif e == "new_low":
-            note(sig, f"{hhmm} {n}: a new {lo} {real(side, m['low']):,.2f}; its {hi} is looked for again", now)
+            note(sig, f"{hhmm} {n} {sym}: a new LOW {m['low']:,.2f}; its HIGH is looked for again", now)
         elif e == "high_ok":
-            pl = plan_of(side, m)
-            note(sig, f"{hhmm} {n} setup ready: {hi} {pl['entry']:,.2f} confirmed by a {'red' if side == 'CE' else 'green'} Heikin Ashi candle. BUY the ATM "
-                      f"{'call' if side == 'CE' else 'put'} the moment NIFTY trades {'above' if side == 'CE' else 'below'} {pl['entry']:,.2f}; stop {pl['stop']:,.2f} "
-                      f"({pl['risk_pts']:,.2f} pts), 70% out at {pl['target']:,.2f}", now)
+            pl = plan_prem(m)
+            note(sig, f"{hhmm} {n} setup ready on {sym}: HIGH {pl['entry']:,.2f} confirmed by a red Heikin Ashi candle. BUY it the moment its premium "
+                      f"trades above {pl['entry']:,.2f}; stop {pl['stop']:,.2f} ({pl['risk_pts']:,.2f} pts), 70% out at {pl['target']:,.2f}", now)
         elif e == "cancel":
-            note(sig, f"{hhmm} {n} setup cancelled: the candle traded through the stop level; its {lo} is now {real(side, m['low']):,.2f}", now)
+            note(sig, f"{hhmm} {n} setup cancelled: the candle traded below the LOW; its LOW is now {m['low']:,.2f}", now)
         elif e == "missed":
-            note(sig, f"{hhmm} {n}: the level was crossed without a trade (no live price then); the setup starts again", now)
+            note(sig, f"{hhmm} {n}: the HIGH was crossed without a trade (no live price then); the setup starts again", now)
         elif e == "reset":
-            note(sig, f"{hhmm} {n} watch ended: RSI {rs} reached the other side", now)
+            note(sig, f"{hhmm} {n} watch ended: RSI {rs} reached {100 - NEAR:g}", now)
 
-    def _open(self, u: dict, side: str, pl: dict, nifty: float, now: dt.datetime) -> None:
-        opt = self.option(side, now.date(), nifty)
-        if opt is None:
-            note(u, f"{self._name(side)} entry skipped: no live price of the option nearest NIFTY {nifty:,.2f}", now)
-            return
-        s = SIGN[side]
-        z = orl.sizing(u["capital"], u["risk_pct"], s * pl["entry"], s * pl["stop"], opt["lot"], opt["ltp"], delta=DELTA)
+    def _open(self, u: dict, side: str, w: dict, pl: dict, px: float, nifty: float | None, now: dt.datetime) -> None:
+        z = orl.sizing(u["capital"], u["risk_pct"], pl["entry"], pl["stop"], w["lot"], px, delta=1.0)
         if z["lots"] < 1:
-            note(u, f"{self._name(side)} entry skipped: a stop {pl['risk_pts']:,.2f} points away needs more than {u['risk_pct']:g}% for even 1 lot", now)
+            note(u, f"{self._name(side)} entry skipped: a stop {pl['risk_pts']:,.2f} premium points away needs more than {u['risk_pct']:g}% for even 1 lot", now)
             return
-        self.orr.pin(opt["token"])
+        self.orr.pin(w["token"])
         b = book_lots(z["lots"])
-        u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "side": side, "symbol": opt["symbol"],
-                         "strike": opt["strike"], "token": opt["token"], "expiry": opt["expiry"], "entry": opt["ltp"], "lot_size": opt["lot"],
-                         "lots": z["lots"], "qty": z["qty"], "book_lots": b, "level": pl["entry"], "nifty_entry": round(nifty, 2),
-                         "stop": pl["stop"], "target": pl["target"], "risk_pts": pl["risk_pts"], "risk_rs": z["risk_rs"],
-                         "premium_rs": z["premium_rs"], "cash_capped": z["cash_capped"], "legs": [], "exit_due": None}
-        note(u, f"BUY {opt['symbol']} {z['lots']} lots ({z['qty']}) @ {opt['ltp']:,.2f} = Rs {z['premium_rs']:,.0f} premium; NIFTY {nifty:,.2f} "
-                f"broke {pl['entry']:,.2f}; stop NIFTY {pl['stop']:,.2f} ({pl['risk_pts']:,.2f} pts, about Rs {z['risk_rs']:,.0f} at risk); "
-                f"{b} lots out at {pl['target']:,.2f} (1:{RR_BOOK:g})" + (" - lots cut to what the capital pays for" if z["cash_capped"] else ""), now)
+        u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "side": side, "basis": "premium",
+                         "symbol": w["symbol"], "strike": w["strike"], "token": w["token"], "expiry": w["expiry"], "entry": round(px, 2),
+                         "lot_size": w["lot"], "lots": z["lots"], "qty": z["qty"], "book_lots": b, "level": pl["entry"],
+                         "nifty_entry": None if nifty is None else round(nifty, 2), "stop": pl["stop"], "target": pl["target"],
+                         "risk_pts": pl["risk_pts"], "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"], "cash_capped": z["cash_capped"],
+                         "legs": [], "exit_due": None}
+        note(u, f"BUY {w['symbol']} {z['lots']} lots ({z['qty']}) @ {px:,.2f} = Rs {z['premium_rs']:,.0f} premium; it broke its HIGH {pl['entry']:,.2f}; "
+                f"stop {pl['stop']:,.2f} ({pl['risk_pts']:,.2f} pts, about Rs {z['risk_rs']:,.0f} at risk); {b} lots out at {pl['target']:,.2f} (1:{RR_BOOK:g})"
+                + (" - lots cut to what the capital pays for" if z["cash_capped"] else ""), now)
 
-    def _manage(self, u: dict, p: dict, nifty: float | None, now: dt.datetime) -> bool:
-        s = SIGN[p["side"]]
+    def _manage(self, u: dict, p: dict, now: dt.datetime) -> bool:
+        """An open trade on its own premium (a trade of the first, NIFTY-read rules finishes on NIFTY)."""
+        prem = p.get("basis") == "premium"
+        s = 1.0 if prem else SIGN[p["side"]]
+        px = self.ltp(p["token"]) if prem else self.ltp()
         day = now.date().isoformat()
         why = p.get("exit_due")
-        if why is None and nifty is not None:
-            if s * nifty <= s * p["stop"]:
+        if why is None and px is not None:
+            if s * px <= s * p["stop"]:
                 why = "STOP"
-            elif not p["legs"] and s * nifty >= s * p["target"]:
+            elif not p["legs"] and s * px >= s * p["target"]:
                 fill = self.ltp(p["token"])
                 if fill is None:
-                    return False                          # the 70% waits for a live option price (the next second)
+                    return False
                 b = p["book_lots"]
-                self._leg(p, b, fill, "1:1.15", nifty, now)
-                note(u, f"1:{RR_BOOK:g} reached (NIFTY {nifty:,.2f}): SELL {b} lots ({b * p['lot_size']}) of {p['symbol']} @ {fill:,.2f} "
-                        f"({fill - p['entry']:+,.2f}); {p['lots'] - b} lots run with the stop at {p['stop']:,.2f} until 15:15", now)
+                self._leg(p, b, fill, "1:1.15", now)
+                note(u, f"1:{RR_BOOK:g} reached: SELL {b} lots ({b * p['lot_size']}) of {p['symbol']} @ {fill:,.2f} ({fill - p['entry']:+,.2f}); "
+                        f"{p['lots'] - b} lots run with the stop at {p['stop']:,.2f} until 15:15", now)
                 if p["lots"] - b <= 0:
                     self._finish(u, p, now)
                 return True
@@ -449,25 +495,24 @@ class Runner:
                 return True
             return False
         left = p["lots"] - sum(g["lots"] for g in p["legs"])
-        self._leg(p, left, fill, why, nifty, now)
-        note(u, f"EXIT {why}: SELL {left} lots of {p['symbol']} @ {fill:,.2f} ({fill - p['entry']:+,.2f})" + (f"; NIFTY {nifty:,.2f}" if nifty else ""), now)
+        self._leg(p, left, fill, why, now)
+        note(u, f"EXIT {why}: SELL {left} lots of {p['symbol']} @ {fill:,.2f} ({fill - p['entry']:+,.2f})", now)
         self._finish(u, p, now)
         return True
 
     @staticmethod
-    def _leg(p: dict, lots: int, fill: float, why: str, nifty: float | None, now: dt.datetime) -> None:
+    def _leg(p: dict, lots: int, fill: float, why: str, now: dt.datetime) -> None:
         qty = lots * p["lot_size"]
         p["legs"].append({"t": now.strftime("%Y-%m-%d %H:%M:%S"), "lots": lots, "qty": qty, "exit": round(fill, 2), "why": why,
-                          "nifty": None if nifty is None else round(nifty, 2), "pnl": round((fill - p["entry"]) * qty, 2)})
+                          "pnl": round((fill - p["entry"]) * qty, 2)})
 
     @staticmethod
     def _finish(u: dict, p: dict, now: dt.datetime) -> None:
         legs = p["legs"]
-        pnl = round(sum(g["pnl"] for g in legs), 2)
-        tr = {**{k: p[k] for k in ("id", "entered", "side", "symbol", "strike", "expiry", "entry", "nifty_entry", "level", "stop", "target",
-                                     "risk_pts", "lots", "qty", "risk_rs", "premium_rs")},
+        tr = {**{k: p.get(k) for k in ("id", "entered", "side", "basis", "symbol", "strike", "expiry", "entry", "nifty_entry", "level", "stop", "target",
+                                         "risk_pts", "lots", "qty", "risk_rs", "premium_rs")},
               "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "legs": legs, "why": legs[-1]["why"] if legs else "",
-              "booked": any(g["why"] == "1:1.15" for g in legs), "pnl": pnl}
+              "booked": any(g["why"] == "1:1.15" for g in legs), "pnl": round(sum(g["pnl"] for g in legs), 2)}
         u["trades"].insert(0, tr)
         del u["trades"][500:]
         u["position"] = None
@@ -514,14 +559,17 @@ def costs_of(tr: dict) -> tuple[float, float]:
 
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
     sig = st.get("signal") or {}
-    live = sig.get("day") == today.isoformat()
+    live = sig.get("day") == today.isoformat() and sig.get("basis") == "premium"
     nifty = runner.ltp() if runner is not None else None
-    r = runner.rsi[-1] if runner is not None and runner.rsi else None
     sides = {}
     for side in SIDES:
         m = (sig.get(side) or {}) if live else {}
-        sides[side] = {"phase": m.get("phase"), "low": real(side, m.get("low")), "high": real(side, m.get("high")),
-                       "low_t": m.get("low_t"), "high_t": m.get("high_t"), "plan": plan_of(side, m) if m else None}
+        c = runner.calc.get(side) if runner is not None else None
+        w = m.get("w")
+        r = c["rsi"][-1] if c and c["rsi"] and w and c["token"] == w["token"] else None
+        sides[side] = {"phase": m.get("phase"), "low": m.get("low"), "high": m.get("high"), "low_t": m.get("low_t"), "high_t": m.get("high_t"),
+                       "plan": plan_prem(m), "symbol": (w or {}).get("symbol"), "rsi": None if r is None else round(r, 2),
+                       "ltp": runner.ltp(w["token"]) if runner is not None and w else None}
     p = u.get("position")
     pos = None
     if p:
@@ -534,87 +582,76 @@ def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
     for t in u.get("trades", []):
         ch, sl = costs_of(t)
         trades.append({**t, "charges": ch, "slippage": sl, "net": round(t["pnl"] - ch - sl, 2)})
-    gross = round(sum(t["pnl"] for t in trades), 2)
-    net = round(sum(t["net"] for t in trades), 2)
-    return {"enabled": u["enabled"], "capital": u["capital"], "risk_pct": u["risk_pct"], "nifty": nifty,
-            "rsi": None if r is None else round(r, 2), "sides": sides, "position": pos, "trades": trades,
-            "count": len(trades), "wins": sum(1 for t in trades if t["net"] > 0), "gross": gross, "net": net,
+    return {"enabled": u["enabled"], "capital": u["capital"], "risk_pct": u["risk_pct"], "nifty": nifty, "sides": sides, "position": pos,
+            "trades": trades, "count": len(trades), "wins": sum(1 for t in trades if t["net"] > 0),
+            "gross": round(sum(t["pnl"] for t in trades), 2), "net": round(sum(t["net"] for t in trades), 2),
             "charges": round(sum(t["charges"] + t["slippage"] for t in trades), 2),
             "log": (sig.get("log") or [])[:40], "notes": u.get("log", [])[:40],
             "rules": {"tf": TF, "rsi": RSI_N, "oversold": OVERSOLD, "overbought": OVERBOUGHT, "near": NEAR, "near_ob": 100 - NEAR,
-                      "rr": RR_BOOK, "book_pct": int(BOOK_PART * 100), "delta": DELTA,
-                      "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M")}}
+                      "rr": RR_BOOK, "book_pct": int(BOOK_PART * 100), "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M")}}
 
 
 def ha_bodies(cs: list[dict]) -> list[dict]:
-    """Chart candles {time, open, high, low, close} as Heikin Ashi bodies (no wicks), as the NIFTY chart draws them."""
-    out = heikin([{"t": c["time"], **c} for c in cs])
-    return [{"time": h["t"], "open": round(h["open"], 2), "high": round(max(h["open"], h["close"]), 2),
+    """Candles {t | time, open, high, low, close} as Heikin Ashi bodies for a chart (no wicks)."""
+    out = heikin([{"t": c.get("t", c.get("time")), **c} for c in cs])
+    return [{"time": h["t"] if isinstance(h["t"], int) else _ts(h["t"]), "open": round(h["open"], 2), "high": round(max(h["open"], h["close"]), 2),
              "low": round(min(h["open"], h["close"]), 2), "close": round(h["close"], 2)} for h in out]
 
 
-def leg_of(u: dict, runner: Runner | None, side: str, today: dt.date) -> dict | None:
-    """The option a side's chart shows: the person's open option of that side, else the ATM one (the strike nearest NIFTY now)."""
-    p = u.get("position")
-    if p and p["side"] == side:
-        return {k: p[k] for k in ("symbol", "strike", "expiry", "token")} | {"held": True}
-    o = runner.opts if runner is not None else None
-    spot = runner.ltp() if runner is not None else None
-    if not o or o["day"] != today.isoformat() or not o[side] or not spot:
-        return None
-    k = min(o[side], key=lambda s: abs(s - spot))
-    return {"symbol": o[side][k]["symbol"], "strike": k, "expiry": o["expiry"], "token": o[side][k]["token"], "held": False}
-
-
-def option_lines(u: dict, side: str) -> list[dict]:
-    p = u.get("position")
-    if not p or p["side"] != side:
-        return []
-    left = p["lots"] - sum(g["lots"] for g in p["legs"])
-    out = [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({left} open)", "color": "#2563eb"}]
-    out += [{"price": g["exit"], "title": f"SOLD {g['lots']} ({g['why']})", "color": "#d97706"} for g in p["legs"]]
-    return out
-
-
-def chart(st: dict, u: dict, runner: Runner | None, today: dt.date, keep: int = 160) -> dict:
-    """NIFTY's 3-minute Heikin Ashi candles (the forming one included, from the live ticks), RSI(28) under them and the levels: a waiting
-    setup's entry / stop / 1:1.15, or the open trade's."""
-    if runner is None:
-        return {"candles": [], "rsi": [], "lines": []}
-    bars = list(runner.bars)
-    live = orl.candles(runner.feed.builder.minutes(orl.TOKEN), today, TF)
+def _with_forming(bars: list[dict], live: list[dict]) -> list[dict]:
+    out = list(bars)
     if live:
         f = live[-1]
         t = dt.datetime(1970, 1, 1) + dt.timedelta(seconds=f["time"])
-        if not bars or t > bars[-1]["t"]:
-            bars.append({"t": t, "open": f["open"], "high": f["high"], "low": f["low"], "close": f["close"]})
+        if not out or t > out[-1]["t"]:
+            out.append({"t": t, "open": f["open"], "high": f["high"], "low": f["low"], "close": f["close"]})
+    return out
+
+
+def option_chart(st: dict, u: dict, runner: Runner | None, side: str, today: dt.date, keep: int = 160) -> dict:
+    """The option a side's setup is read on (the person's open option of that side while it is held): its 3-minute Heikin Ashi premium
+    bodies (the signal's own candles, the forming one from the live ticks), RSI(28) of them, and the setup's or the trade's lines."""
+    sig = st.get("signal") or {}
+    m = (sig.get(side) or {}) if sig.get("day") == today.isoformat() and sig.get("basis") == "premium" else {}
+    p = u.get("position")
+    held = bool(p and p["side"] == side)
+    w = ({k: p[k] for k in ("symbol", "strike", "expiry", "token")} if held else m.get("w"))
+    if runner is None or not w:
+        return {"side": side, "option": None, "candles": [], "rsi": [], "lines": [], "ltp": None}
+    c = runner.calc.get(side)
+    bars = c["bars"] if c and c["token"] == w["token"] else []
+    bars = _with_forming(bars, orl.candles(runner.feed.builder.minutes(w["token"]), today, TF))
     ha = heikin(bars)
     rs = rsi_series([h["close"] for h in ha])
     cut = max(0, len(ha) - keep)
-    out_c = [{"time": _ts(h["t"]), "open": round(h["open"], 2), "high": round(max(h["open"], h["close"]), 2),
-              "low": round(min(h["open"], h["close"]), 2), "close": round(h["close"], 2)} for h in ha[cut:]]     # no wicks: the body only
-    out_r = [{"time": _ts(ha[i]["t"]), "value": round(rs[i], 2)} for i in range(cut, len(ha)) if rs[i] is not None]
-    lines = []
-    p = u.get("position")
-    if p:
-        lines += [{"price": p["level"], "title": f"BUY {p['side']} {p['lots']} lots", "color": "#2563eb"},
+    lines: list[dict] = []
+    if held:
+        left = p["lots"] - sum(g["lots"] for g in p["legs"])
+        lines += [{"price": p["entry"], "title": f"BOUGHT {p['lots']} lots ({left} open)", "color": "#2563eb"},
                   {"price": p["stop"], "title": "SL", "color": "#dc2626"}]
-        if not p["legs"]:
-            lines.append({"price": p["target"], "title": f"1:{RR_BOOK:g} · {p['book_lots']} lots out", "color": "#d97706"})
+        lines += ([{"price": p["target"], "title": f"1:{RR_BOOK:g} · {p['book_lots']} lots out", "color": "#d97706"}] if not p["legs"] else
+                  [{"price": g["exit"], "title": f"SOLD {g['lots']} lots", "color": "#d97706"} for g in p["legs"]])
     else:
-        sig = st.get("signal") or {}
-        if sig.get("day") == today.isoformat():
-            for side in SIDES:
-                m = sig.get(side) or {}
-                pl = plan_of(side, m)
-                n = "CALL" if side == "CE" else "PUT"
-                if pl:
-                    lines += [{"price": pl["entry"], "title": f"{n} entry", "color": "#2563eb"},
-                              {"price": pl["stop"], "title": f"{n} SL", "color": "#dc2626"},
-                              {"price": pl["target"], "title": f"{n} 1:{RR_BOOK:g}", "color": "#d97706"}]
-                elif m.get("phase") in ("low", "up"):
-                    lv = real(side, m.get("low"))
-                    lines.append({"price": lv, "title": f"{n} {'low' if side == 'CE' else 'high'}", "color": "#7c3aed"})
-                    if m.get("phase") == "up" and m.get("high") is not None:
-                        lines.append({"price": real(side, m["high"]), "title": f"{n} {'high' if side == 'CE' else 'low'} (forming)", "color": "#64748b"})
-    return {"candles": out_c, "rsi": out_r, "lines": lines, "ltp": runner.ltp()}
+        pl = plan_prem(m)
+        if pl:
+            lines += [{"price": pl["entry"], "title": "BUY above (HIGH)", "color": "#2563eb"}, {"price": pl["stop"], "title": "SL (LOW)", "color": "#dc2626"},
+                      {"price": pl["target"], "title": f"1:{RR_BOOK:g} · 70%", "color": "#d97706"}]
+        elif m.get("phase") in ("low", "up"):
+            lines.append({"price": round(m["low"], 2), "title": "LOW", "color": "#7c3aed"})
+            if m.get("phase") == "up" and m.get("high") is not None:
+                lines.append({"price": round(m["high"], 2), "title": "HIGH (forming)", "color": "#64748b"})
+    return {"side": side, "option": {**w, "held": held}, "candles": [
+                {"time": _ts(h["t"]), "open": round(h["open"], 2), "high": round(max(h["open"], h["close"]), 2),
+                 "low": round(min(h["open"], h["close"]), 2), "close": round(h["close"], 2)} for h in ha[cut:]],
+            "rsi": [{"time": _ts(ha[i]["t"]), "value": round(rs[i], 2)} for i in range(cut, len(ha)) if rs[i] is not None],
+            "lines": lines, "ltp": runner.ltp(w["token"]), "phase": m.get("phase")}
+
+
+def chart(st: dict, u: dict, runner: Runner | None, today: dt.date, keep: int = 160) -> dict:
+    """NIFTY's 3-minute Heikin Ashi bodies, to look at (the setups are read on the options' own charts)."""
+    if runner is None:
+        return {"candles": [], "lines": [], "ltp": None}
+    fx = runner.orr._fx_for(today)
+    now = dt.datetime.combine(today, dt.time(23, 59))       # every candle of today, the forming one too
+    bars = [b for b in runner.orr._fresh_bars(fx, today, now) if b["t"].date() == today]
+    return {"candles": ha_bodies(bars)[-keep:], "lines": [], "ltp": runner.ltp()}

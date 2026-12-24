@@ -101,8 +101,11 @@ class Tick:
 
 
 class Builder:
+    def __init__(self):
+        self.mins = {}
+
     def minutes(self, token):
-        return []
+        return self.mins.get(str(token), [])
 
 
 class Feed:
@@ -112,26 +115,15 @@ class Feed:
 
 
 class FakeOrr:
-    def __init__(self, bars):
+    engine = None
+
+    def __init__(self):
         self.feed = Feed()
-        self.bars = bars
         self.pinned = []
 
     def ltp(self, token="99926000"):
         t = self.feed.latest.get(str(token))
         return float(t.ltp) if t else None
-
-    def _fx_for(self, today):
-        return {"idx": {1: 1}}
-
-    def _fx_fetch(self, *a):
-        pass
-
-    def _live_from(self, fx, today):
-        return None
-
-    def _fresh_bars(self, fx, today, now):
-        return list(self.bars)
 
     def pin(self, t):
         self.pinned.append(t)
@@ -140,129 +132,121 @@ class FakeOrr:
         self.pinned += list(ts)
 
 
-def _hist():
-    """40 falling candles of the day before (RSI warm-up), then today's."""
-    out, p = [], 25600.0
-    y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
-    for k in range(40):
-        out.append(bar(y + dt.timedelta(minutes=3 * k), p, p + 2, p - 8, p - 6))
-        p -= 6
+OPTS = {"day": D.isoformat(), "expiry": "2026-12-30", "lot": 65,
+        "CE": {25300: {"token": "c1", "symbol": "NIFTY30DEC2625300CE"}, 25400: {"token": "c2", "symbol": "NIFTY30DEC2625400CE"}},
+        "PE": {25300: {"token": "p1", "symbol": "NIFTY30DEC2625300PE"}}}
+
+
+def _rows(start: dt.datetime, n: int, p: float, step: float) -> dict:
+    out = {}
+    for k in range(n):
+        out[start + dt.timedelta(minutes=3 * k)] = (p, p + 1, p - abs(step) - 1, p + step)
+        p += step
     return out
 
 
-def test_runner_call_trade_books_70_then_runs(monkeypatch):
-    bars = _hist()
-    orr = FakeOrr(bars)
+def runner_with(hist: dict) -> tuple:
+    orr = FakeOrr()
     run = r.Runner(orr)
-    run.opts = {"day": D.isoformat(), "expiry": "2026-12-30", "lot": 65, "CE": {25350: {"token": "c1", "symbol": "NIFTY30DEC25350CE"}}, "PE": {}}
-    st = {"users": {"u": {}}, "signal": {}}
+    run.opts = OPTS
+    for tok, rows in hist.items():
+        run.hist[tok] = {"rows": rows, "ok": True, "try": 0.0, "task": None}
+    orr.feed.latest["99926000"] = Tick(25310)
+    st = {"users": {}, "signal": {}}
     r.user_state(st, "u")
-    orr.feed.latest["99926000"] = Tick(25340)
-    run.tick(st, T("10:00"))                      # the first look: no candle of today yet -> nothing traded
-    # today: set the machine by hand at "wait" (the swing tests cover how it gets there)
-    st["signal"]["CE"] = {"phase": "wait", "low": 25300.0, "high": 25345.0, "low_t": "x", "high_t": "y"}
-    orr.feed.latest["c1"] = Tick(120.0)
-    orr.feed.latest["99926000"] = Tick(25345.5)
-    run.looked_day = D.isoformat()
-    assert run.tick(st, T("10:01"))
+    return orr, run, st
+
+
+def test_setup_read_on_the_call_premium_after_a_restart():
+    y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
+    falling = _rows(y, 40, 200.0, -2.0) | _rows(dt.datetime.combine(D, dt.time(9, 15)), 8, 120.0, -2.0)
+    orr, run, st = runner_with({"c1": falling, "p1": _rows(y, 40, 50.0, 1.0)})
+    assert run.tick(st, T("09:40"))
+    ce = st["signal"]["CE"]
+    assert ce["w"]["token"] == "c1" and ce["looked"] and ce["phase"] == "low"            # call premium oversold: its LOW is watched
+    assert st["users"]["u"]["position"] is None
+    assert any("none of them is traded" in x["msg"] for x in st["signal"]["log"])
+
+
+def _armed(run, st, side="CE", tok="c1", low=100.0, high=112.0):
+    run.tick(st, T("10:00"))
+    m = st["signal"][side]
+    m.update(phase="wait", low=low, high=high, looked=True, last_bar="2026-12-24 23:59")
+    return m
+
+
+def test_premium_trade_books_70_then_runs_to_1515():
+    orr, run, st = runner_with({"c1": {}, "p1": {}})
+    _armed(run, st)
+    orr.feed.latest["c1"] = Tick(112.5)
+    run.tick(st, T("10:01"))
     p = st["users"]["u"]["position"]
-    assert p["side"] == "CE" and p["entry"] == 120.0 and p["stop"] == 25300 and p["target"] == pytest.approx(25396.75)
-    assert p["lots"] == 68 and p["book_lots"] == 48              # 1 L / (0.5 x 45 x 65) = 68.4 -> 68
-    orr.feed.latest["99926000"] = Tick(25397)
-    orr.feed.latest["c1"] = Tick(146.0)
-    run.tick(st, T("10:30"))
-    p = st["users"]["u"]["position"]
-    assert len(p["legs"]) == 1 and p["legs"][0]["lots"] == 48 and p["legs"][0]["pnl"] == pytest.approx(26 * 48 * 65)
-    orr.feed.latest["99926000"] = Tick(25350)                    # back down: the 30% keeps the original stop 25,300, no exit
+    assert p["basis"] == "premium" and p["symbol"] == "NIFTY30DEC2625300CE" and p["entry"] == 112.5 and p["stop"] == 100
+    assert p["target"] == pytest.approx(125.8) and p["lots"] == 128 and p["book_lots"] == 90     # 1 L / (12 premium pts x 65) = 128; 70% = 90
+    orr.feed.latest["c1"] = Tick(126.0)
+    run.tick(st, T("10:20"))
+    assert len(p["legs"]) == 1 and p["legs"][0]["lots"] == 90
+    orr.feed.latest["c1"] = Tick(104.0)                          # back down, above the stop 100: the 30% run on
     run.tick(st, T("11:00"))
     assert st["users"]["u"]["position"] is not None
     orr.feed.latest["c1"] = Tick(130.0)
     run.tick(st, T("15:15"))
     tr = st["users"]["u"]["trades"][0]
-    assert st["users"]["u"]["position"] is None and tr["why"] == "15:15" and tr["booked"]
-    assert tr["pnl"] == pytest.approx(26 * 48 * 65 + 10 * 20 * 65)
-    v = r.view(st, st["users"]["u"], run, D)
-    assert v["count"] == 1 and v["net"] < v["gross"]
+    assert tr["why"] == "15:15" and tr["booked"] and tr["pnl"] == pytest.approx(13.5 * 90 * 65 + 17.5 * 38 * 65)
 
 
-def test_runner_put_stop_hits_all():
-    orr = FakeOrr(_hist())
-    run = r.Runner(orr)
-    run.opts = {"day": D.isoformat(), "expiry": "2026-12-30", "lot": 65, "CE": {}, "PE": {25350: {"token": "p1", "symbol": "NIFTY30DEC25350PE"}}}
-    st = {"users": {}, "signal": r._fresh_signal(D.isoformat())}
-    r.user_state(st, "u")
-    run.looked_day = D.isoformat()
-    st["signal"]["PE"] = {"phase": "wait", "low": -25400.0, "high": -25360.0}
-    orr.feed.latest["p1"] = Tick(100.0)
-    orr.feed.latest["99926000"] = Tick(25359)
+def test_put_setup_on_the_put_premium_and_its_stop():
+    orr, run, st = runner_with({"c1": {}, "p1": {}})
+    _armed(run, st, "PE", "p1", 40.0, 48.0)
+    orr.feed.latest["p1"] = Tick(48.2)
     run.tick(st, T("11:00"))
     p = st["users"]["u"]["position"]
-    assert p["side"] == "PE" and p["stop"] == 25400 and p["target"] == 25314 and p["lots"] == 76
-    orr.feed.latest["99926000"] = Tick(25400.5)
-    orr.feed.latest["p1"] = Tick(82.0)
-    run.tick(st, T("11:10"))
+    assert p["side"] == "PE" and p["symbol"] == "NIFTY30DEC2625300PE" and p["stop"] == 40
+    orr.feed.latest["p1"] = Tick(39.9)
+    run.tick(st, T("11:05"))
     tr = st["users"]["u"]["trades"][0]
-    assert tr["why"] == "STOP" and not tr["booked"] and tr["pnl"] == pytest.approx(-18 * 76 * 65)
+    assert tr["why"] == "STOP" and tr["pnl"] == pytest.approx((39.9 - 48.2) * p["qty"])
 
 
-def test_no_entry_after_15_and_one_trade_at_a_time():
-    orr = FakeOrr(_hist())
-    run = r.Runner(orr)
-    run.opts = {"day": D.isoformat(), "expiry": "2026-12-30", "lot": 65, "CE": {25350: {"token": "c1", "symbol": "C"}}, "PE": {}}
-    st = {"users": {}, "signal": r._fresh_signal(D.isoformat())}
-    u = r.user_state(st, "u")
-    run.looked_day = D.isoformat()
-    st["signal"]["CE"] = {"phase": "wait", "low": 25300.0, "high": 25345.0}
-    orr.feed.latest["c1"] = Tick(100.0)
-    orr.feed.latest["99926000"] = Tick(25346)
+def test_cancel_below_low_no_entry_after_15_one_trade_at_a_time():
+    orr, run, st = runner_with({"c1": {}, "p1": {}})
+    m = _armed(run, st)
+    orr.feed.latest["c1"] = Tick(99.0)
+    run.tick(st, T("10:05"))
+    assert m["phase"] == "low" and st["users"]["u"]["position"] is None
+    m.update(phase="wait", low=100.0, high=112.0)
+    orr.feed.latest["c1"] = Tick(113.0)
     run.tick(st, T("15:01"))
-    assert u["position"] is None and st["signal"]["CE"]["phase"] is None
-    u["position"] = {"side": "PE", "token": "x", "stop": 26000, "target": 25000, "legs": [], "entered": "2026-12-24 10:00:00", "lots": 1,
-                     "lot_size": 65, "book_lots": 1, "entry": 10, "symbol": "P", "exit_due": None}
-    st["signal"]["CE"] = {"phase": "wait", "low": 25300.0, "high": 25345.0}
+    assert st["users"]["u"]["position"] is None and m["phase"] is None
+    u = st["users"]["u"]
+    u["position"] = {"side": "PE", "basis": "premium", "token": "p1", "stop": 1.0, "target": 999.0, "legs": [], "entered": "2026-12-24 10:00:00",
+                     "lots": 1, "lot_size": 65, "book_lots": 1, "entry": 10.0, "symbol": "P", "exit_due": None}
+    orr.feed.latest["p1"] = Tick(12.0)
+    m.update(phase="wait", low=100.0, high=112.0)
     run.tick(st, T("11:00"))
-    assert u["position"]["side"] == "PE" and st["signal"]["CE"]["phase"] is None
+    assert u["position"]["side"] == "PE" and m["phase"] is None
 
 
-def test_restart_replay_does_not_trade():
-    hist = _hist()
-    today = []
-    p = hist[-1]["close"]
-    for k in range(10):                              # still falling today: RSI deep below 30 -> a CALL watch, no trade
-        t = dt.datetime.combine(D, dt.time(9, 15)) + dt.timedelta(minutes=3 * k)
-        today.append(bar(t, p, p + 1, p - 6, p - 5))
-        p -= 5
-    orr = FakeOrr(hist + today)
-    run = r.Runner(orr)
-    st = {"users": {}, "signal": {}}
-    r.user_state(st, "u")
-    orr.feed.latest["99926000"] = Tick(p)
-    assert run.tick(st, T("09:46"))
-    assert st["signal"]["CE"]["phase"] == "low" and st["users"]["u"]["position"] is None
-    assert "none of them is traded" in st["signal"]["log"][0]["msg"]
+def test_watch_moves_to_new_atm_only_before_its_setup_starts():
+    orr, run, st = runner_with({"c1": {}, "c2": {}, "p1": {}})
+    run.tick(st, T("10:00"))
+    ce = st["signal"]["CE"]
+    assert ce["w"]["token"] == "c1"
+    ce["phase"] = "low"
+    ce["low"] = 90.0
+    orr.feed.latest["99926000"] = Tick(25395)
+    run.tick(st, T("10:03"))
+    assert ce["w"]["token"] == "c1"                               # its setup started: kept
+    ce["phase"] = None
+    run.tick(st, T("10:04"))
+    assert st["signal"]["CE"]["w"]["token"] == "c2"
 
 
-def test_chart_has_no_wicks():
-    orr = FakeOrr(_hist())
-    run = r.Runner(orr)
-    run.candles_now(T("10:00"))
-    st = {"users": {}, "signal": {}}
-    out = r.chart(st, r.user_state(st, "u"), run, D)
-    assert out["candles"] and all(c["high"] == max(c["open"], c["close"]) and c["low"] == min(c["open"], c["close"]) for c in out["candles"])
-    assert out["rsi"]
-
-
-def test_option_chart_legs_and_bodies():
-    orr = FakeOrr(_hist())
-    run = r.Runner(orr)
-    run.opts = {"day": D.isoformat(), "expiry": "2026-12-30", "lot": 65, "CE": {25350: {"token": "c1", "symbol": "C"}, 25400: {"token": "c2", "symbol": "C2"}},
-                "PE": {25350: {"token": "p1", "symbol": "P"}}}
-    orr.feed.latest["99926000"] = Tick(25362)
-    st = {"users": {}, "signal": {}}
-    u = r.user_state(st, "u")
-    assert r.leg_of(u, run, "CE", D)["token"] == "c1" and r.leg_of(u, run, "PE", D)["token"] == "p1"
-    u["position"] = {"side": "CE", "symbol": "C2", "strike": 25400, "expiry": "x", "token": "c2", "entry": 100.0, "lots": 10, "legs": []}
-    assert r.leg_of(u, run, "CE", D) == {"symbol": "C2", "strike": 25400, "expiry": "x", "token": "c2", "held": True}
-    assert r.option_lines(u, "CE")[0]["price"] == 100.0 and r.option_lines(u, "PE") == []
-    b = r.ha_bodies([{"time": 1, "open": 100, "high": 110, "low": 90, "close": 104}, {"time": 2, "open": 104, "high": 108, "low": 100, "close": 106}])
-    assert b[1] == {"time": 2, "open": 101.5, "high": 104.5, "low": 101.5, "close": 104.5}
+def test_option_chart_has_no_wicks_and_the_lines():
+    y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
+    orr, run, st = runner_with({"c1": _rows(y, 40, 200.0, -2.0), "p1": {}})
+    _armed(run, st)
+    out = r.option_chart(st, st["users"]["u"], run, "CE", D)
+    assert out["option"]["token"] == "c1" and out["candles"] and out["rsi"]
+    assert all(c["high"] == max(c["open"], c["close"]) and c["low"] == min(c["open"], c["close"]) for c in out["candles"])
+    assert [l["price"] for l in out["lines"]] == [112.0, 100.0, pytest.approx(125.8)]
