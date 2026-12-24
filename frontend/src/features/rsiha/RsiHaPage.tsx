@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createChart, type AutoscaleInfo, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
-import { Candles, Countdown, Tag, type Candle, type Line } from '../onered/OneRedPage'
+import { Countdown, Tag, type Candle, type Line } from '../onered/OneRedPage'
 
 interface Plan { side?: string; entry: number; stop: number; risk_pts: number; target: number; high_t: string | null; low_t: string | null }
 interface Side { phase: 'low' | 'up' | 'wait' | null; low: number | null; high: number | null; low_t: string | null; high_t: string | null; plan: Plan | null
@@ -16,7 +16,7 @@ interface Trade { id: string; entered: string; exited: string; side: string; sym
 interface Note { t: string; msg: string }
 interface Rules { tf: number; rsi: number; oversold: number; overbought: number; near: number; near_ob: number; rr: number; book_pct: number
   last_entry: string; exit_at: string }
-export interface RsiHaData { enabled: boolean; capital: number; risk_pct: number; nifty: number | null; sides: Record<'CE' | 'PE', Side>
+export interface RsiHaData { enabled: boolean; capital: number; risk_pct: number; nifty: number | null; rsi: number | null; sides: Record<'CE' | 'PE', Side>
   position: Pos | null; trades: Trade[]; count: number; wins: number; gross: number; net: number; charges: number; log: Note[]; notes: Note[]; rules: Rules }
 interface ChartData { candles: Candle[]; rsi?: { time: number; value: number }[]; lines: Line[]; ltp: number | null }
 interface OptData extends ChartData { side: 'CE' | 'PE'; option: { symbol: string; strike: number; expiry: string; held: boolean } | null; phase?: string | null }
@@ -28,7 +28,7 @@ const why = (w: string) => (w === 'STOP' ? 'Stop-loss' : w === '15:15' ? '15:15 
 
 /** A 3-minute Heikin Ashi chart, bodies only (owner: "candel me wicks ko htadena"), with RSI(28) in its own pane under it, live, opened
  * zoomed in on the newest candles (again when `fitKey` changes: a new option). */
-function HaChart({ d, fitKey, height = 300 }: { d?: ChartData; fitKey: string; height?: number }) {
+function HaChart({ d, fitKey, height = 300, showRsi = true }: { d?: ChartData; fitKey: string; height?: number; showRsi?: boolean }) {
   const host = useRef<HTMLDivElement>(null)
   const rhost = useRef<HTMLDivElement>(null)
   const cs = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -76,12 +76,15 @@ function HaChart({ d, fitKey, height = 300 }: { d?: ChartData; fitKey: string; h
     if (fitted.current !== fitKey && d.candles.length) {
       fitted.current = fitKey
       const n = d.candles.length
-      charts.current[0]?.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 40), to: n + 3 })   // zoomed in (owner: "chart zoom in me hi rahna chahiy")
+      const zoom = () => charts.current[0]?.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 40), to: n + 3 })   // zoomed in (owner: "chart zoom in me hi rahna chahiy")
+      zoom()
+      requestAnimationFrame(zoom)                     // again once the chart has its width (an iPad lays the page out late)
     }
   }, [d, fitKey])
 
-  return <><div ref={host} style={{ height, marginTop: 8 }} /><div className="sub" style={{ margin: '6px 0 0' }}>RSI (28) · 30 / 70 · dashed: 32 / 68 ("near" counts)</div>
-    <div ref={rhost} style={{ height: 130 }} /></>
+  return <><div ref={host} style={{ height, marginTop: 8 }} />
+    <div className="sub" style={{ margin: '6px 0 0', display: showRsi ? undefined : 'none' }}>NIFTY RSI (28) · 30 / 70 · dashed: 32 / 68 ("near" counts) · it arms the CALL (≤ 32) and the PUT (≥ 68)</div>
+    <div ref={rhost} style={{ height: showRsi ? 150 : 0 }} /></>
 }
 
 /** The ATM call's or put's own 3-minute premium chart, Heikin Ashi bodies (the open option of that side while a trade is held), laid out
@@ -99,8 +102,8 @@ function OptChart({ side }: { side: 'CE' | 'PE' }) {
         </div>
         <b style={{ fontSize: 17, fontVariantNumeric: 'tabular-nums' }}>{d?.ltp != null ? `₹${d.ltp.toFixed(2)}` : '–'}</b>
       </div>
-      <div className="sub" style={{ marginTop: 4 }}>{o ? `${o.held ? 'the option bought' : 'ATM'} · ${o.symbol} · Heikin Ashi, no wicks · the ${call ? 'CALL' : 'PUT'} setup is read on this chart` : `the ATM ${call ? 'call' : 'put'} appears in market hours`}</div>
-      <HaChart d={d} fitKey={`${side}-${o?.symbol ?? ''}`} height={300} />
+      <div className="sub" style={{ marginTop: 4 }}>{o ? `${o.held ? 'the option bought' : 'ATM'} · ${o.symbol} · Heikin Ashi, no wicks · its LOW, HIGH and the entry are read on this chart` : `the ATM ${call ? 'call' : 'put'} appears in market hours`}</div>
+      <HaChart d={d} fitKey={`${side}-${o?.symbol ?? ''}`} height={300} showRsi={false} />
     </div>
   )
 }
@@ -108,9 +111,9 @@ function OptChart({ side }: { side: 'CE' | 'PE' }) {
 function phaseText(side: 'CE' | 'PE', s: Side, r: Rules) {
   const n = side === 'CE' ? 'CALL' : 'PUT'
   if (s.plan) return <>READY · BUY the ATM {n} the moment its premium trades above <b>{num(s.plan.entry)}</b> · SL <b style={{ color: 'var(--danger)' }}>{num(s.plan.stop)}</b> ({num(s.plan.risk_pts)} pts) · 70% at <b>{num(s.plan.target)}</b></>
-  if (s.phase === 'low') return <>RSI ≤ {r.near} seen on the {n} chart · its LOW so far <b>{num(s.low)}</b> · waiting for a green Heikin Ashi candle to confirm it</>
+  if (s.phase === 'low') return <>NIFTY RSI {side === 'CE' ? `≤ ${r.near}` : `≥ ${r.near_ob}`} seen · the {n}'s LOW so far <b>{num(s.low)}</b> · waiting for a green Heikin Ashi candle to confirm it</>
   if (s.phase === 'up') return <>LOW <b>{num(s.low)}</b> confirmed · HIGH forming <b>{num(s.high)}</b> · waiting for the first red Heikin Ashi candle</>
-  return <>Waiting for the {n} premium's RSI {r.oversold} or near (≤ {r.near})</>
+  return <>Waiting for NIFTY's RSI {side === 'CE' ? `${r.oversold} or near (≤ ${r.near})` : `${r.overbought} or near (≥ ${r.near_ob})`}</>
 }
 
 const GREEN = '#15803d', RED = '#b91c1c', SKY = '#0284c7'
@@ -134,12 +137,12 @@ function RuleCard({ title, color, steps }: { title: string; color: string; steps
 function Track({ side, s, r }: { side: 'CE' | 'PE'; s: Side; r: Rules }) {
   const call = side === 'CE', color = call ? GREEN : RED
   const at = s.phase === 'wait' ? 3 : s.phase === 'up' ? 2 : s.phase === 'low' ? 1 : 0
-  const steps = [`RSI ≤ ${r.near}`, `LOW ${s.low != null ? num(s.low) : ''}`, `HIGH ${s.high != null ? num(s.high) : ''}`, `BUY ${call ? 'CALL' : 'PUT'} above HIGH`]
+  const steps = [call ? `NIFTY RSI ≤ ${r.near}` : `NIFTY RSI ≥ ${r.near_ob}`, `LOW ${s.low != null ? num(s.low) : ''}`, `HIGH ${s.high != null ? num(s.high) : ''}`, `BUY ${call ? 'CALL' : 'PUT'} above HIGH`]
   return (
     <div style={{ ...tileBox, padding: '12px 16px' }}>
       <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         <Tag text={call ? 'CALL' : 'PUT'} bg={color} />
-        {s.symbol && <span className="sub">{s.symbol} · ₹{num(s.ltp)} · RSI {num(s.rsi)}</span>}
+        {s.symbol && <span className="sub">{s.symbol} · ₹{num(s.ltp)}</span>}
         {steps.map((t, i) => (
           <span key={i} className="row" style={{ alignItems: 'center', gap: 8 }}>
             <span style={{ padding: '4px 10px', borderRadius: 999, fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap',
@@ -168,7 +171,7 @@ export default function RsiHaPage() {
   if (q.isError) return <div className="page"><div className="card"><h2>RSI Reversal · Heikin Ashi</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const r = d.rules, p = d.position
-  const zone = (v: number | null) => (v == null ? undefined : v <= r.near ? GREEN : undefined)
+  const zone = d.rsi == null ? undefined : d.rsi <= r.near ? GREEN : d.rsi >= r.near_ob ? RED : undefined
   const grid = (min: number) => ({ display: 'grid', gridTemplateColumns: `repeat(auto-fit, minmax(${min}px, 1fr))`, gap: 12 })
   return (
     <div className="page">
@@ -176,15 +179,14 @@ export default function RsiHaPage() {
         <div className="row" style={{ alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
             <h2 style={{ margin: 0 }}>RSI Reversal · Heikin Ashi · NIFTY {r.tf}-min · PAPER</h2>
-            <div className="sub" style={{ marginTop: 4 }}>Read on the ATM CALL's and the ATM PUT's own {r.tf}-min premium charts, Heikin Ashi, no wicks: every level is the Heikin Ashi body · RSI({r.rsi}) near {r.oversold} (≤ {r.near})</div>
+            <div className="sub" style={{ marginTop: 4 }}>NIFTY's RSI({r.rsi}) arms it (≤ {r.near} CALL · ≥ {r.near_ob} PUT); the LOW, the HIGH and the entry are on the ATM CALL's / PUT's own {r.tf}-min premium chart · Heikin Ashi, no wicks: every level is the Heikin Ashi body</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
         <div style={{ ...grid(140), marginTop: 14 }}>
           <Tile label="NIFTY" value={num(d.nifty)} />
-          <Tile label={`CALL RSI (${r.rsi})`} value={num(d.sides.CE.rsi)} color={zone(d.sides.CE.rsi)} />
-          <Tile label={`PUT RSI (${r.rsi})`} value={num(d.sides.PE.rsi)} color={zone(d.sides.PE.rsi)} />
+          <Tile label={`NIFTY RSI (${r.rsi})`} value={<>{num(d.rsi)}{zone && <span style={{ fontSize: 12, marginLeft: 6 }}>{zone === GREEN ? 'OVERSOLD' : 'OVERBOUGHT'}</span>}</>} color={zone} />
           <Tile label="Trades / wins" value={`${d.count} / ${d.wins}`} />
           <Tile label="Net after costs" value={rs(d.net)} color={tone(d.net)} />
           <Tile label="Status" value={d.enabled ? 'ON' : 'OFF'} color={d.enabled ? 'var(--success)' : 'var(--danger)'} />
@@ -201,9 +203,9 @@ export default function RsiHaPage() {
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Rules</h3>
         <div style={grid(280)}>
-          <RuleCard title="CALL · ON THE ATM CALL'S CHART" color={GREEN} steps={[<>its premium's RSI ≤ {r.near} (near {r.oversold})</>, <>LOW · the first <b>green</b> HA confirms it</>,
+          <RuleCard title="CALL · NIFTY OVERSOLD" color={GREEN} steps={[<>NIFTY's RSI ≤ {r.near} (near {r.oversold})</>, <>then on the ATM <b>call's</b> own chart:</>, <>LOW · the first <b>green</b> HA confirms it</>,
             <>HIGH · the first <b>red</b> HA confirms it</>, <>a small pullback</>, <>premium above the HIGH → <b>BUY that call at once</b></>, <>SL = its LOW</>]} />
-          <RuleCard title="PUT · ON THE ATM PUT'S CHART" color={RED} steps={[<>its premium's RSI ≤ {r.near} (NIFTY overbought)</>, <>LOW · the first <b>green</b> HA confirms it</>,
+          <RuleCard title="PUT · NIFTY OVERBOUGHT" color={RED} steps={[<>NIFTY's RSI ≥ {r.near_ob} (near {r.overbought})</>, <>then on the ATM <b>put's</b> own chart:</>, <>LOW · the first <b>green</b> HA confirms it</>,
             <>HIGH · the first <b>red</b> HA confirms it</>, <>a small pullback</>, <>premium above the HIGH → <b>BUY that put at once</b></>, <>SL = its LOW</>]} />
           <RuleCard title="EXIT · SIZE · TIME" color={SKY} steps={[<>1:{r.rr} → sell <b>{r.book_pct}%</b></>, <>the rest: original SL, or {r.exit_at}</>,
             <>SL broken before the entry → that swing is cancelled</>, <>{d.risk_pct}% of capital ÷ (premium SL pts × lot)</>,
@@ -237,10 +239,10 @@ export default function RsiHaPage() {
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}><Tag text="INDEX · NIFTY · 3 MIN · HEIKIN ASHI" bg="#0369a1" />Only to look at · the setups are on the option charts below{ch.data?.ltp != null ? ` · ${num(ch.data.ltp)}` : ''}</h3>
+          <h3 style={{ margin: 0 }}><Tag text="INDEX · NIFTY · 3 MIN · HEIKIN ASHI" bg="#0369a1" />Its RSI arms the setups · the entry is on the option charts below{ch.data?.ltp != null ? ` · ${num(ch.data.ltp)}` : ''}</h3>
           <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown tf={3} /><span className="sub">3 min · live</span></span>
         </div>
-        <Candles candles={ch.data?.candles ?? []} lines={[]} fitKey="nifty" height={300} noWicks last={40} />
+        <HaChart d={ch.data} fitKey="nifty" height={320} />
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16, marginBottom: 16 }}>

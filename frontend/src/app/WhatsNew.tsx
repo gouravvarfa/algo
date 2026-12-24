@@ -9,7 +9,7 @@ export const NOTES: { id: string; title: string; items: string[] }[] = [
     id: '2026-12-24-rsi-ha-option-charts',
     title: "What's new",
     items: [
-      'RSI Heikin Ashi now reads its setups on the options themselves: the CALL setup on the ATM call\'s own 3-minute Heikin Ashi premium chart, the PUT setup on the ATM put\'s. RSI(28) near 30, then a LOW, a HIGH, and the premium breaking that HIGH buys that option; SL its LOW, 70% out at 1:1.15.',
+      'RSI Heikin Ashi: NIFTY\'s RSI(28) arms a setup (32 or below the CALL, 68 or above the PUT); the LOW, the HIGH and the entry are then read on the ATM call\'s or put\'s own 3-minute Heikin Ashi premium chart: the premium breaking that HIGH buys that option, SL its LOW, 70% out at 1:1.15.',
       'The CALL and PUT charts sit side by side under the NIFTY chart, each with its RSI and its setup lines, and open zoomed in.',
       'One Red now runs only 10★ Fresh trend: the 3, 5 and 15-minute books are stopped and off the page. Their old trades stay saved.',
     ],

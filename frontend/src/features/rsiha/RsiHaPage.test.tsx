@@ -10,7 +10,7 @@ vi.mock('lightweight-charts', () => {
 import RsiHaPage from './RsiHaPage'
 
 const DATA = {
-  enabled: true, capital: 10_000_000, risk_pct: 1, nifty: 25_352.4,
+  enabled: true, capital: 10_000_000, risk_pct: 1, nifty: 25_352.4, rsi: 66.1,
   sides: {
     CE: { phase: null, low: null, high: null, low_t: null, high_t: null, plan: null, symbol: 'NIFTY30DEC2625350CE', rsi: 45.2, ltp: 101.5 },
     PE: { phase: 'wait', low: 40, high: 48, low_t: '2026-12-24 10:51', high_t: '2026-12-24 10:39', symbol: 'NIFTY30DEC2625350PE', rsi: 38.5, ltp: 46.1,
@@ -33,7 +33,7 @@ describe('RSI Reversal · Heikin Ashi (owner, 24 Dec 2026)', () => {
     calls.length = 0
     vi.spyOn(globalThis, 'fetch').mockImplementation((u, init) => {
       calls.push({ url: String(u), method: init?.method ?? 'GET', body: init?.body as string | undefined })
-      return ok(String(u).includes('/api/rsi-ha/chart') ? { candles: [], lines: [], ltp: 25_352.4 } : String(u).includes('/api/rsi-ha/option') ? { side: 'CE', option: null, candles: [], rsi: [], lines: [], ltp: null } : DATA)
+      return ok(String(u).includes('/api/rsi-ha/chart') ? { candles: [], rsi: [], lines: [], ltp: 25_352.4 } : String(u).includes('/api/rsi-ha/option') ? { side: 'CE', option: null, candles: [], rsi: [], lines: [], ltp: null } : DATA)
     })
   })
   afterEach(() => vi.restoreAllMocks())

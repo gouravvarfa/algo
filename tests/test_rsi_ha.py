@@ -117,9 +117,22 @@ class Feed:
 class FakeOrr:
     engine = None
 
-    def __init__(self):
+    def __init__(self, nifty_bars=()):
         self.feed = Feed()
         self.pinned = []
+        self.nbars = list(nifty_bars)
+
+    def _fx_for(self, today):
+        return {"idx": {1: 1} if self.nbars else {}}
+
+    def _fx_fetch(self, *a):
+        pass
+
+    def _live_from(self, fx, today):
+        return None
+
+    def _fresh_bars(self, fx, today, now):
+        return list(self.nbars)
 
     def ltp(self, token="99926000"):
         t = self.feed.latest.get(str(token))
@@ -145,8 +158,8 @@ def _rows(start: dt.datetime, n: int, p: float, step: float) -> dict:
     return out
 
 
-def runner_with(hist: dict) -> tuple:
-    orr = FakeOrr()
+def runner_with(hist: dict, nifty_bars=()) -> tuple:
+    orr = FakeOrr(nifty_bars)
     run = r.Runner(orr)
     run.opts = OPTS
     for tok, rows in hist.items():
@@ -157,13 +170,22 @@ def runner_with(hist: dict) -> tuple:
     return orr, run, st
 
 
-def test_setup_read_on_the_call_premium_after_a_restart():
+def _nifty(rows: dict) -> list:
+    return [bar(t, *v) for t, v in sorted(rows.items())]
+
+
+def test_nifty_rsi_arms_the_call_on_the_call_premium_after_a_restart():
+    """NIFTY's RSI (owner: "rsi indices me hona chahiye") arms the CALL; its LOW / HIGH are on the call's own premium."""
     y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
-    falling = _rows(y, 40, 200.0, -2.0) | _rows(dt.datetime.combine(D, dt.time(9, 15)), 8, 120.0, -2.0)
-    orr, run, st = runner_with({"c1": falling, "p1": _rows(y, 40, 50.0, 1.0)})
+    td = dt.datetime.combine(D, dt.time(9, 15))
+    nifty = _nifty(_rows(y, 40, 25600.0, -6.0) | _rows(td, 8, 25360.0, -6.0))       # NIFTY falling: RSI deep under 32
+    prem = _rows(y, 40, 200.0, 1.0) | _rows(td, 8, 120.0, -2.0)                       # the call's own premium (its RSI would be high)
+    orr, run, st = runner_with({"c1": prem, "p1": _rows(y, 40, 50.0, 1.0) | _rows(td, 8, 60.0, 2.0)}, nifty)
     assert run.tick(st, T("09:40"))
-    ce = st["signal"]["CE"]
-    assert ce["w"]["token"] == "c1" and ce["looked"] and ce["phase"] == "low"            # call premium oversold: its LOW is watched
+    ce, pe = st["signal"]["CE"], st["signal"]["PE"]
+    assert ce["w"]["token"] == "c1" and ce["looked"] and ce["phase"] == "low"            # NIFTY oversold: the call's LOW is watched
+    assert ce["low"] < 120.0                                                             # a body of the call's premium, not NIFTY
+    assert pe["phase"] is None                                                           # NIFTY not overbought: no PUT watch
     assert st["users"]["u"]["position"] is None
     assert any("none of them is traded" in x["msg"] for x in st["signal"]["log"])
 
@@ -247,6 +269,13 @@ def test_option_chart_has_no_wicks_and_the_lines():
     orr, run, st = runner_with({"c1": _rows(y, 40, 200.0, -2.0), "p1": {}})
     _armed(run, st)
     out = r.option_chart(st, st["users"]["u"], run, "CE", D)
-    assert out["option"]["token"] == "c1" and out["candles"] and out["rsi"]
+    assert out["option"]["token"] == "c1" and out["candles"] and "rsi" not in out           # the RSI is NIFTY's (its own chart)
     assert all(c["high"] == max(c["open"], c["close"]) and c["low"] == min(c["open"], c["close"]) for c in out["candles"])
     assert [l["price"] for l in out["lines"]] == [112.0, 100.0, pytest.approx(125.8)]
+
+
+def test_nifty_chart_has_its_rsi():
+    y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
+    orr, run, st = runner_with({}, _nifty(_rows(y, 40, 25600.0, -6.0)))
+    out = r.chart(st, st["users"]["u"], run, D)
+    assert out["candles"] and out["rsi"] and all(c["high"] == max(c["open"], c["close"]) for c in out["candles"])
