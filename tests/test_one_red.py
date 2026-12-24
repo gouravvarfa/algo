@@ -351,8 +351,9 @@ def test_compare_counts_each_book_from_the_start_day_after_costs():
     u["trades"] = [t("2026-12-21", 100, 110, 650), t("2026-12-18", 100, 90, 650)]          # the 18th is before the start: left out
     R.book(st, "u1", 15)["trades"] = [t("2026-12-21", 100, 95, 1300)]
     out = R.compare(st, "u1", None, DAY)
-    r3, r5, r15 = out["rows"]
+    r3, r5, r15, r10 = out["rows"]                                                       # r10: the 10★ book (24 Dec 2026)
     assert (r3["tf"], r3["count"], r3["wins"], r3["gross"]) == (3, 1, 1, 6500.0) and r5["count"] == 0
+    assert r10["tf"] == R.FRESH and r10["count"] == 0 and r10["fresh"]["adx"] is None
     c = R.est_costs(100, 110, 650)
     assert r3["net"] == round(6500 - c["charges"] - c["slippage"], 2)
     assert r15["gross"] == -6500.0 and r15["net"] < r15["gross"] and r15["trades"][0]["slippage"] == 1300
@@ -516,3 +517,437 @@ def test_frame_rows_are_the_old_iterrows_rows():
     new = R.frame_rows(df)
     assert new == old and all(type(x) is float for row in new for x in row[1:])
     assert R.frame_rows(df.iloc[0:0]) == [] and R.frame_rows(None) == []
+
+
+# ---- 10★ "Fresh trend" (24 Dec 2026): NIFTY 3-minute candles, ADX(14) < 20, the future's volume 1.5x, a close above the red high, the 10 EMA
+import time as _time
+
+
+def test_ema_series_starts_at_the_first_value():
+    assert R.ema_series([10, 10, 10]) == [10.0, 10.0, 10.0]
+    e = R.ema_series([1, 2])
+    assert e[0] == 1.0 and abs(e[1] - (1 + 2 / 11)) < 1e-12
+
+
+def _b(k, o, h, lo, c):
+    return {"t": T(9, 15) + dt.timedelta(minutes=3 * k), "open": o, "high": h, "low": lo, "close": c}
+
+
+def test_adx_is_none_until_defined_high_in_a_trend_and_low_in_a_chop():
+    trend = [_b(k, 100 + k, 101 + k, 99 + k, 100.5 + k) for k in range(40)]
+    a = R.adx_series(trend)
+    assert all(x is None for x in a[:27]) and a[27] is not None            # 2 x 14 candles before ADX(14) is defined
+    assert a[-1] > 40
+    chop = [_b(k, 100, 101 + (k % 2), 99 + (k % 2), 100) for k in range(60)]
+    assert R.adx_series(chop)[-1] < R.ADX_MAX
+    assert R.adx_series(trend[:27]) == [None] * 27
+
+
+def test_vol_ratio_is_the_rally_against_the_20_candles_before_it():
+    bars = [_b(k, 100, 101, 99, 100) for k in range(24)]
+    run = [b["t"].strftime("%Y-%m-%d %H:%M") for b in bars[20:23]]
+    vols = {b["t"]: 100.0 for b in bars[:20]} | {b["t"]: 200.0 for b in bars[20:23]}
+    assert R.vol_ratio(bars, vols, run) == (2.0, None)
+    del vols[bars[22]["t"]]
+    assert R.vol_ratio(bars, vols, run) == (None, "no future volume yet for 1 of its candles")
+    assert R.vol_ratio(bars, vols, [bars[5]["t"].strftime("%Y-%m-%d %H:%M")]) == (None, "fewer than 20 candles before the rally")
+    assert R.vol_ratio(bars, vols, []) == (None, "no rally")
+
+
+def test_fresh_bar_three_greens_then_a_red_with_a_low_adx_is_a_candidate():
+    sig = {}
+    for m, c in ((15, 102), (18, 104), (21, 106)):
+        assert R.fresh_bar(sig, bar(9, m, c - 2, c + 1, c - 3, c), 15.0, True) == []
+    ev = R.fresh_bar(sig, bar(9, 24, 106, 108, 101, 103), 15.0, True)
+    assert [e["ev"] for e in ev] == ["candidate"] and sig["run"] == []
+    c = sig["pending"]
+    assert (c["t"], c["high"], c["low"], c["adx"]) == ("2026-12-21 09:24", 108, 101, 15.0) and len(c["run"]) == 3
+
+
+def test_fresh_bar_needs_three_greens_a_doji_does_not_break_them_and_adx_below_20():
+    sig = {}
+    for k, (o, c) in enumerate(((100, 102), (102, 104))):
+        R.fresh_bar(sig, _b(k, o, c + 1, o - 1, c), 15.0, True)
+    assert R.fresh_bar(sig, _b(2, 104, 105, 101, 103), 15.0, True) == [] and sig.get("pending") is None    # 2 greens only
+    for k, (o, c) in enumerate(((100, 102), (102, 102), (102, 104), (104, 106)), start=3):                 # the doji (102, 102) is skipped
+        R.fresh_bar(sig, _b(k, o, c + 1, o - 1, c), 15.0, True)
+    assert len(sig["run"]) == 3
+    ev = R.fresh_bar(sig, _b(7, 106, 107, 103, 104), 25.0, True)
+    assert ev[0]["ev"] == "not10" and ev[0]["why"] == "ADX(14) 25.0 is not below 20" and sig.get("pending") is None
+    for k in (8, 9, 10):
+        R.fresh_bar(sig, _b(k, 100, 103, 99, 102), None, True)
+    assert R.fresh_bar(sig, _b(11, 102, 103, 99, 100), None, True)[0]["why"] == "ADX(14) not known yet"
+    for k in (12, 13, 14):
+        R.fresh_bar(sig, _b(k, 100, 103, 99, 102), 15.0, False)
+    assert R.fresh_bar(sig, _b(15, 102, 103, 99, 100), 15.0, False) == []                                 # in a 10★ trade: no new one
+
+
+def test_fresh_bar_entry_on_a_close_above_the_red_high_not_a_touch():
+    sig = {"run": [], "setup": {"t": "2026-12-21 09:24", "high": 108, "low": 101, "run": [], "adx": 15.0, "vol_x": 2.0}}
+    assert R.fresh_bar(sig, bar(9, 27, 104, 110, 103, 107.5), 15.0, True) == [] and sig["setup"]           # high 110 touched, close 107.5
+    ev = R.fresh_bar(sig, bar(9, 30, 107.5, 109, 107, 108.5), 15.0, True)
+    assert ev[0]["ev"] == "entry" and ev[0]["close"] == 108.5 and sig["setup"] is None
+
+
+def test_fresh_bar_a_red_close_cancels_and_nothing_after_1500():
+    s = {"t": "2026-12-21 09:24", "high": 108, "low": 101, "run": [], "adx": 15.0}
+    sig = {"run": [], "setup": dict(s)}
+    assert R.fresh_bar(sig, bar(9, 27, 106, 107, 102, 103), 15.0, True)[0]["ev"] == "cancel" and sig["setup"] is None
+    sig = {"run": [], "pending": dict(s)}
+    assert R.fresh_bar(sig, bar(9, 27, 106, 107, 102, 103), 15.0, True)[0]["ev"] == "cancel" and sig["pending"] is None
+    sig = {"run": [], "setup": dict(s)}
+    assert R.fresh_bar(sig, bar(15, 0, 104, 110, 103, 109), 15.0, True)[0]["ev"] == "late"                 # ends 15:03
+    sig = {"run": [], "setup": dict(s)}
+    assert R.fresh_bar(sig, bar(15, 0, 104, 106, 103, 105), 15.0, True)[0]["ev"] == "expired" and sig["setup"] is None
+    sig = {"run": []}
+    for m in (48, 51, 54):
+        R.fresh_bar(sig, bar(14, m, 100, 103, 99, 102), 15.0, True)
+    assert R.fresh_bar(sig, bar(14, 57, 102, 103, 99, 100), 15.0, True)[0]["ev"] == "candidate"          # the red ends 15:00: still a setup
+    sig = {"run": []}
+    for m in (51, 54, 57):
+        R.fresh_bar(sig, bar(14, m, 100, 103, 99, 102), 15.0, True)
+    assert R.fresh_bar(sig, bar(15, 0, 102, 103, 99, 100), 15.0, True) == []                              # ends 15:03: no setup
+
+
+def test_merge_index_takes_the_api_before_the_ticks_and_the_ticks_after():
+    api = {T(9, 15): (1, 2, 0, 1.5), T(9, 18): (1.5, 3, 1, 2.5)}
+    live = [bar(9, 18, 9, 9, 9, 9), bar(9, 21, 7, 8, 6, 7)]
+    got = R.merge_index(api, live, T(9, 18))
+    assert [b["t"] for b in got] == [T(9, 15), T(9, 18), T(9, 21)] and got[1]["open"] == 9 and got[0]["close"] == 1.5
+    got = R.merge_index(api, live, T(9, 21))
+    assert got[1]["open"] == 1.5 and got[2]["open"] == 7                     # the API's 09:18 is kept; 09:21 only the ticks have
+
+
+# a day of NIFTY 3-minute candles: 20 dojis 09:15-10:12, three greens, the red 10:24 (high 26128, low 26112), a touch, the close above, a dip
+FRESH_DAY = [(9, 15 + 3 * k, 26100, 26102, 26098, 26100) for k in range(15)] + [(10, 3 * k, 26100, 26102, 26098, 26100) for k in range(5)] + [
+    (10, 15, 26100, 26110, 26099, 26108), (10, 18, 26108, 26118, 26106, 26116), (10, 21, 26116, 26126, 26114, 26124),
+    (10, 24, 26124, 26128, 26112, 26115), (10, 27, 26115, 26130, 26113, 26127), (10, 30, 26127, 26140, 26126, 26138),
+    (10, 33, 26138, 26140, 26113, 26114)]
+FUT = {"symbol": "NIFTY29DEC26FUT", "token": "FUT1", "expiry": "2026-12-29", "lot_size": 65}
+
+
+def _minutes(candles, first=T(9, 14)):
+    out = [(first, 26100, 26100, 26100, 26100)] if first else []           # a pre-open minute: the ticks hold the day from 09:15
+    for h, m, o, hi, lo, c in candles:
+        t = T(h, m)
+        out += [(t, o, hi, lo, c), (t + dt.timedelta(minutes=1), c, c, c, c), (t + dt.timedelta(minutes=2), c, c, c, c)]
+    return out
+
+
+class FreshRunner(R.Runner):
+    def __init__(self, minutes):
+        super().__init__(engine=NS(feed=NS(builder=NS(minutes=lambda tok: list(minutes) if tok == R.TOKEN else []), latest={})))
+        self.prices, self.asked = {}, []
+        self.calls = {"day": DAY.isoformat(), "at": _time.monotonic() + 1e6, "expiry": "2026-12-22", "lot": 65,
+                      "strikes": {float(k): {"token": f"C{k}", "symbol": f"NIFTY22DEC26{k}CE"} for k in range(25_900, 26_350, 50)}}
+
+    def ltp(self, token=R.TOKEN):
+        return self.prices.get(str(token))
+
+    def pin(self, token):
+        pass
+
+    def _fx_fetch(self, fx, idx, vol):                                       # the candle API is not asked in a test: the asks are kept
+        if idx or vol:
+            self.asked.append((idx, vol))
+
+
+def _fresh(monkeypatch, candles=FRESH_DAY, greens_vol=200.0, fut=FUT, first=T(9, 14)):
+    from app import channel_break
+    monkeypatch.setattr(channel_break, "future_contract", lambda today: fut)
+    monkeypatch.setattr(R, "adx_series", lambda bars, n=14: [15.0] * len(bars))       # the trend is only starting: ADX(14) 15
+    r, st = FreshRunner(_minutes(candles, first)), {"users": {}}
+    fx = r._fx_for(DAY)
+    fx["idx"] = {dt.datetime(2026, 12, 18, 15, 0) + dt.timedelta(minutes=3 * k): (26100, 26102, 26098, 26100) for k in range(10)}
+    fx["vol"] = {T(h, m): (greens_vol if (h, m) in ((10, 15), (10, 18), (10, 21)) else 100.0) for h, m, *_ in candles}
+    u = R.user_state(st, "u1")
+    u["enabled"] = True
+    return r, st, fx, R.book(st, "u1", R.FRESH)
+
+
+def _poll(r, st, t, nifty):
+    r.prices[R.TOKEN] = nifty
+    return r.fresh_tick(st, t)
+
+
+def _until(r, st, h, m, nifty=26105.0):
+    """A poll a second after each candle closes, from 09:18 to h:m."""
+    t = T(9, 18, 1)
+    while t <= T(h, m, 1):
+        _poll(r, st, t, nifty)
+        t += dt.timedelta(minutes=3)
+
+
+def test_10_star_full_trade_buy_on_the_close_above_out_below_the_10_ema(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    _until(r, st, 10, 27)                                                    # the red 10:24 closes at 10:27
+    sig = st["signals"]["10"]
+    s = sig["setup"]
+    assert (s["t"], s["high"], s["low"], s["adx"], s["vol_x"]) == ("2026-12-21 10:24", 26128, 26112, 15.0, 2.0) and sig["pending"] is None
+    assert any("10★ setup armed" in n["msg"] for n in sig["log"]) and r.asked == []
+    _poll(r, st, T(10, 30, 1), 26127)                                       # 10:27 traded 26130 but closed 26127: a touch is not an entry
+    assert b["position"] is None and sig["setup"]
+    r.prices["C26150"] = 80.0
+    _poll(r, st, T(10, 33, 1), 26138)                                       # 10:30 closed 26138 above 26128: BUY the call nearest NIFTY
+    p = b["position"]
+    assert (p["basis"], p["strike"], p["symbol"], p["entry"], p["stop"], p["nifty_entry"], p["bar"]) == (
+        "fresh", 26150.0, "NIFTY22DEC2626150CE", 80.0, 26112, 26138, "2026-12-21 10:30")
+    z = R.sizing(10_000_000, 1.0, 26138, 26112, 65, 80.0)                  # 1% of Rs 1 crore / (0.5 x 26 NIFTY points x 65)
+    assert p["lots"] == z["lots"] == 118 and p["qty"] == 118 * 65 and p["target"] is None and sig["setup"] is None
+    r.prices["C26150"] = 76.5
+    _poll(r, st, T(10, 34, 30), 26113)                                       # above the red low: still in
+    assert b["position"] is not None
+    _poll(r, st, T(10, 36, 1), 26114)                                       # 10:33 closed 26114, below its 10 EMA (26116.44): out now
+    t = b["trades"][0]
+    assert b["position"] is None and (t["why"], t["exit"], t["pnl"]) == ("EMA10", 76.5, round((76.5 - 80.0) * 118 * 65, 2))
+    assert any("below the 10 EMA" in n["msg"] for n in b["log"])
+
+
+def test_10_star_stop_when_nifty_trades_below_the_red_low(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    _until(r, st, 10, 30)
+    r.prices["C26150"] = 80.0
+    _poll(r, st, T(10, 33, 1), 26138)
+    assert b["position"]
+    r.prices["C26150"] = 71.0
+    _poll(r, st, T(10, 34, 10), 26111.5)
+    assert b["position"] is None and b["trades"][0]["why"] == "STOP" and b["trades"][0]["exit"] == 71.0
+
+
+def test_10_star_needs_the_rally_volume_1_5x(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch, greens_vol=120.0)
+    _until(r, st, 10, 33)
+    sig = st["signals"]["10"]
+    assert sig["setup"] is None and b["position"] is None
+    assert any(n["msg"] == "red 10:24 is not 10★: rally volume 1.20x, below 1.5x" for n in sig["log"])
+
+
+def test_10_star_asks_the_future_volume_ahead_and_judges_it_when_it_comes(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    late = {t: fx["vol"].pop(t) for t in (T(10, 18), T(10, 21))}
+    _until(r, st, 10, 24)
+    assert r.asked and r.asked[-1] == (False, True) and r._fx["want_vol"] == T(10, 21)       # a 3+ green run: asked before the red closes
+    _poll(r, st, T(10, 27, 1), 26115)
+    sig = st["signals"]["10"]
+    assert sig["pending"]["t"] == "2026-12-21 10:24" and sig["setup"] is None
+    n = len(r.asked)
+    _poll(r, st, T(10, 27, 5), 26115)                                       # nothing new: no work, the ask comes from the top of the poll
+    assert sig["pending"] and len(r.asked) == n + 1
+    fx["vol"].update(late)                                                  # the future's candles came in
+    _poll(r, st, T(10, 28), 26115)
+    assert sig["pending"] is None and sig["setup"]["vol_x"] == 2.0
+
+
+def test_10_star_a_candidate_whose_volume_is_not_in_by_the_next_close_is_dropped(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    del fx["vol"][T(10, 21)]
+    _until(r, st, 10, 27)
+    sig = st["signals"]["10"]
+    assert sig["pending"]
+    _poll(r, st, T(10, 30, 1), 26127)
+    assert sig["pending"] is None and sig["setup"] is None
+    assert any("dropped: the future's volume was not read before the next candle closed" in n["msg"] for n in sig["log"])
+
+
+def test_10_star_without_a_future_contract_no_candidate_is_taken(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch, fut=None)
+    _until(r, st, 10, 27)
+    sig = st["signals"]["10"]
+    assert sig["pending"] is None and sig["setup"] is None
+    assert any("dropped: no NIFTY future contract to read the volume from" in n["msg"] for n in sig["log"])
+
+
+def test_10_star_poll_is_light_between_candle_closes(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    n = {"bars": 0}
+    real = r._fresh_bars
+    monkeypatch.setattr(r, "_fresh_bars", lambda *a: n.__setitem__("bars", n["bars"] + 1) or real(*a))
+    _until(r, st, 10, 21)
+    k = n["bars"]
+    for s in (2, 10, 30, 59, 119, 178):
+        assert _poll(r, st, T(10, 21, 1) + dt.timedelta(seconds=s), 26120) is False
+    assert n["bars"] == k                                                   # the candles are worked out again only when one closes
+    _poll(r, st, T(10, 24, 1), 26120)
+    assert n["bars"] == k + 1
+
+
+def test_10_star_after_a_restart_the_run_counts_again_and_a_waiting_setup_is_dropped(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    st["signals"] = {"10": {"day": DAY.isoformat(), "run": [], "pending": None, "last_bar": "2026-12-21 10:24", "log": [],
+                            "setup": {"t": "2026-12-21 10:24", "high": 26128, "low": 26112, "run": [], "adx": 15.0, "vol_x": 2.0}}}
+    assert _poll(r, st, T(10, 30, 1), 26127) is True                        # the first look of this (new) runner
+    sig = st["signals"]["10"]
+    assert sig["setup"] is None and sig["last_bar"] == "2026-12-21 10:27" and sig["run"] == ["2026-12-21 10:27"]
+    assert "not carried over the app restart" in sig["log"][0]["msg"]
+    r.prices["C26150"] = 80.0
+    _poll(r, st, T(10, 33, 1), 26138)
+    assert b["position"] is None                                            # no setup: the close above is not an entry
+
+
+def test_10_star_waits_for_the_candle_api_to_cover_the_time_the_app_was_down(monkeypatch):
+    day = [c for c in FRESH_DAY if (c[0], c[1]) >= (10, 15)]
+    r, st, fx, b = _fresh(monkeypatch, candles=day, first=None)
+    r.engine.feed.builder.minutes = lambda tok: [m for m in _minutes(day, None) if m[0] >= T(10, 16)]   # up at 10:16:30
+    fx["idx"].update({T(9, 15) + dt.timedelta(minutes=3 * k): (26100, 26102, 26098, 26100) for k in range(20)})   # the API: up to 10:12
+    assert r._live_from(fx, DAY) == T(10, 18)                               # 10:16 may have begun before the app: whole from 10:18
+    _poll(r, st, T(10, 17, 0), 26110)
+    assert "looked" not in fx and r.asked == []                             # 10:15 is not closed yet: nothing to ask
+    _poll(r, st, T(10, 18, 2), 26110)
+    assert "looked" not in fx and r.asked[-1] == (True, False)              # the 10:15 candle is asked from the candle API
+    fx["idx"][T(10, 15)] = (26100, 26110, 26099, 26108)
+    assert _poll(r, st, T(10, 18, 20), 26110) is True and fx["looked"]
+    sig = st["signals"]["10"]
+    assert sig["last_bar"] == "2026-12-21 10:15" and sig["run"] == ["2026-12-21 10:15"]
+
+
+def test_10_star_out_at_1515_and_an_exit_waits_for_a_call_price(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    b["position"] = {"id": "x", "entered": "2026-12-21 14:00:00", "basis": "fresh", "bar": "2026-12-21 13:57", "nifty_entry": 26138, "stop": 26000,
+                     "target": None, "r_pts": 138, "level": 0, "lock": None, "next": "10 EMA", "red": {}, "strike": 26150.0, "token": "C26150",
+                     "symbol": "NIFTY22DEC2626150CE", "expiry": "2026-12-22", "entry": 80.0, "lots": 10, "lot_size": 65, "qty": 650,
+                     "risk_rs": 0, "premium_rs": 52_000, "cash_capped": False}
+    _poll(r, st, T(15, 15, 0), 26150)
+    assert b["position"]["exit_due"] == "15:15" and "waits for a live price" in b["log"][0]["msg"]
+    r.prices["C26150"] = 90.0
+    _poll(r, st, T(15, 15, 2), 26150)
+    assert b["position"] is None and b["trades"][0]["why"] == "15:15" and b["trades"][0]["pnl"] == 6500.0
+
+
+def test_fx_fetch_reads_the_index_candles_and_the_future_volume_in_the_background():
+    import pandas as pd
+    idx = pd.DatetimeIndex([dt.datetime(2026, 12, 21, 9, 15), dt.datetime(2026, 12, 21, 9, 18)]).tz_localize("Asia/Kolkata")
+    df = pd.DataFrame({"open": [1, 2], "high": [3, 4], "low": [0.5, 1], "close": [2, 3], "volume": [1000, 2000]}, index=idx)
+    asked = []
+
+    async def _candles(exch, tok, interval, days):
+        asked.append((exch, tok, interval, days))
+        return df
+
+    r = R.Runner(NS(feed=None, _candles=_candles))
+    fx = {"day": DAY, "fut": FUT, "idx": {}, "vol": {}, "idx_try": -1e9, "vol_try": -1e9, "task": None}
+
+    async def main():
+        r._fx_fetch(fx, True, True)
+        await fx["task"]
+        r._fx_fetch(fx, True, True)                                         # asked again within FRESH_RETRY: not sent
+        assert fx["task"].done()
+
+    asyncio.run(main())
+    assert asked == [("NSE", R.TOKEN, "THREE_MINUTE", 5), ("NFO", "FUT1", "THREE_MINUTE", 5)]
+    assert fx["idx"] == {T(9, 15): (1.0, 3.0, 0.5, 2.0), T(9, 18): (2.0, 4.0, 1.0, 3.0)}
+    assert fx["vol"] == {T(9, 15): 1000.0, T(9, 18): 2000.0}
+
+
+def test_fx_fetch_a_refused_index_request_still_asks_the_future():
+    async def _candles(exch, tok, interval, days):
+        if exch == "NSE":
+            raise RuntimeError("HTTP 403")
+        return None
+
+    r = R.Runner(NS(feed=None, _candles=_candles))
+    fx = {"day": DAY, "fut": FUT, "idx": {}, "vol": {}, "idx_try": -1e9, "vol_try": -1e9, "task": None}
+
+    async def main():
+        r._fx_fetch(fx, True, True)
+        await fx["task"]
+
+    asyncio.run(main())
+    assert fx["why"] == "NIFTY candles not read: HTTP 403" and fx["idx"] == {} and fx["vol_try"] > 0
+
+
+def test_10_star_lines_and_its_row_on_the_page(monkeypatch):
+    r, st, fx, b = _fresh(monkeypatch)
+    _until(r, st, 10, 27)
+    sig = R.signal_of(st, R.FRESH)
+    lines = R.fresh_nifty_lines(sig, b, r, DAY)
+    assert [(x["price"], x["title"]) for x in lines[:2]] == [(26128, "BUY on a close above"), (26112, "SL")]
+    assert lines[2]["title"] == "10 EMA" and lines[2]["price"] == fx["ema"]
+    row = R.compare(st, "u1", r, DAY)["rows"][-1]
+    assert row["tf"] == R.FRESH and row["greens"] == 0 and row["setup"] == {"t": "2026-12-21 10:24", "high": 26128, "low": 26112}
+    assert row["fresh"]["vol_x"] == 2.0 and row["fresh"]["red_adx"] == 15.0 and row["fresh"]["adx"] == 15.0 and row["fresh"]["log"]
+    r.prices["C26150"] = 80.0
+    _poll(r, st, T(10, 30, 1), 26127)
+    _poll(r, st, T(10, 33, 1), 26138)
+    lines = R.fresh_nifty_lines(sig, b, r, DAY)
+    assert [(x["price"], x["title"]) for x in lines] == [(26138, "BUY 118 lots (NIFTY then)"), (26112, "SL (red low)"), (fx["ema"], "10 EMA (exit below)")]
+    assert R.fresh_call_lines(b) == [{"price": 80.0, "title": "BUY 118 lots (7670)", "color": "#2563eb"},
+                                     {"price": 67.0, "title": "SL ~ (NIFTY red low)", "color": "#d02d3c"}]      # 80 - 0.5 x 26
+    assert R.fresh_call_lines({"position": None}) == []
+
+
+# ---- the candles of the old books, built without a datetime per minute and once per completed candle (24 Dec 2026): the same candles
+def _old_tf_bars(minutes, day, now, tf):
+    out = {}
+    for m in minutes:
+        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
+        if t.date() != day or not (R.SESSION_OPEN <= t.time() < R.SESSION_CLOSE):
+            continue
+        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // tf
+        start = dt.datetime.combine(day, R.SESSION_OPEN) + dt.timedelta(minutes=tf * k)
+        b = out.get(start)
+        if b is None:
+            out[start] = {"t": start, "open": m[1], "high": m[2], "low": m[3], "close": m[4]}
+        else:
+            b["high"], b["low"], b["close"] = max(b["high"], m[2]), min(b["low"], m[3]), m[4]
+    now = now.replace(tzinfo=None) if now.tzinfo else now
+    return [b for s, b in sorted(out.items()) if s + dt.timedelta(minutes=tf) <= now]
+
+
+def _old_candles(minutes, day, tf):
+    import calendar
+    out = {}
+    for m in minutes:
+        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
+        if t.date() != day or not (R.SESSION_OPEN <= t.time() < R.SESSION_CLOSE):
+            continue
+        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // tf
+        start = dt.datetime.combine(day, R.SESSION_OPEN) + dt.timedelta(minutes=tf * k)
+        b = out.get(start)
+        if b is None:
+            out[start] = [m[1], m[2], m[3], m[4]]
+        else:
+            b[1], b[2], b[3] = max(b[1], m[2]), min(b[2], m[3]), m[4]
+    return [{"time": calendar.timegm(s.timetuple()), "open": b[0], "high": b[1], "low": b[2], "close": b[3]} for s, b in sorted(out.items())]
+
+
+def _days_of_minutes(seed, tz):
+    import random
+    rnd, out, px = random.Random(seed), [], 25_000.0
+    for d in (dt.date(2026, 12, 18), dt.date(2026, 12, 21), dt.date(2026, 12, 22)):
+        t = dt.datetime.combine(d, dt.time(9, 7))                            # a few pre-open minutes and up to 15:35
+        while t < dt.datetime.combine(d, dt.time(15, 35)):
+            if rnd.random() > 0.05:                                          # a minute with no tick now and then
+                o = px
+                px += rnd.uniform(-5, 5)
+                out.append(((t.replace(tzinfo=tz) if tz else t), o, max(o, px) + rnd.uniform(0, 2), min(o, px) - rnd.uniform(0, 2), px))
+            t += dt.timedelta(minutes=1)
+    return out
+
+
+def test_tf_bars_and_chart_candles_are_the_same_as_before_on_several_days_of_minutes():
+    ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    for seed, tz in ((1, None), (2, ist)):
+        mins = _days_of_minutes(seed, tz)
+        for tf in (1, 3, 5, 15):
+            for now in (T(9, 14), T(9, 18), T(11, 7, 59), T(11, 9, 0), T(15, 29, 30), T(16, 0)):
+                assert R.tf_bars(mins, DAY, now, tf) == _old_tf_bars(mins, DAY, now, tf), (seed, tf, now)
+            assert R.candles(mins, DAY, tf) == _old_candles(mins, DAY, tf)
+        assert R.tf_bars(mins, dt.date(2026, 12, 19), T(12, 0), 3) == [] and R.candles(mins, dt.date(2026, 12, 23), 3) == []
+
+
+def test_bars_of_builds_the_candles_once_per_completed_candle():
+    mins = _days_of_minutes(3, None)
+    calls = []
+    r = R.Runner(NS(feed=NS(builder=NS(minutes=lambda tok: calls.append(tok) or mins))))
+    a = r.bars_of("111", T(10, 33, 1), 3)
+    assert a == R.tf_bars(mins, DAY, T(10, 33, 1), 3) and a[-1]["t"] == T(10, 30) and len(calls) == 1
+    assert r.bars_of("111", T(10, 35, 59), 3) is a and len(calls) == 1               # the same candles until the next one completes
+    b = r.bars_of("111", T(10, 36, 0), 3)
+    assert b[-1]["t"] == T(10, 33) and len(calls) == 2
+    assert r.bars_of("111", T(10, 36, 0), 5)[-1]["t"] == T(10, 30) and len(calls) == 3   # each candle size on its own
+    short = [m for m in mins if m[0] < T(10, 33)]                                     # the newest candle has no minute yet
+    r2 = R.Runner(NS(feed=NS(builder=NS(minutes=lambda tok: calls.append(tok) or short))))
+    n = len(calls)
+    assert r2.bars_of("111", T(10, 36, 1), 3)[-1]["t"] == T(10, 30)
+    r2.bars_of("111", T(10, 36, 2), 3)
+    assert len(calls) == n + 2                                                        # not kept: built again on every poll, as before

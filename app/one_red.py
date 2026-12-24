@@ -41,6 +41,23 @@ contract list and the live NIFTY tick, with only the calls within NEAR_POINTS of
 700 tokens, was built and subscribed every 30 seconds); the state file is parsed only when it changed; chart history is read
 without iterrows.
 
+ADDED 24 Dec 2026, the 10★ "Fresh trend" book (owner: "karo", for the rules a peer sent): a fourth paper book next to the 3 / 5 / 15-minute
+ones (key FRESH = 10: st["signals"]["10"] and the person's books["10"]; the same switch, capital and risk %), read on NIFTY's own 3-minute
+candles, not on the call's premium:
+  * Setup: 3+ green candles in a row (a doji neither counts nor breaks the run), then the first red. It is 10★ only if, at the red's close,
+    ADX(14) < 20 and the rally's greens averaged 1.5x the volume of the 20 candles before them (the current-month future's volume: the
+    index has none).
+  * Entry: a 3-minute candle CLOSES above the red high (a touch is not enough) -> BUY the ATM call (the strike nearest NIFTY, the nearest
+    weekly expiry; on the expiry day itself the next one, as above) at that moment. A red candle closing first cancels the setup.
+  * Stop: NIFTY trades below the red low -> the call is sold. Out: a 3-minute close below the 10 EMA -> sold at the next candle's open (the
+    moment that close is in). No fixed target. No setup or entry after 15:00, out at 15:15, fresh each day.
+  * Size: risk% of the capital / (DELTA x (NIFTY entry - red low) x lot), never more than the capital pays for in premium.
+  ADX and EMA run over the candle API's last FRESH_DAYS days and today's live candles (carried across days, as TradingView does). The
+  volumes come from the candle API (the live feed has none), asked while a 3+ green run is on and at the red's close: a candidate whose
+  volume is not in by the next candle's close is dropped. After an app restart the run counts again from the candles in hand and a waiting
+  setup is dropped (no missed candle is traded). The peer tested it on daily stocks only (2021-26: 719 trades, +0.33R), not on NIFTY
+  3-minute option premium: paper only.
+
 The signal is the market's (one for everybody); each person has their own switch, capital, risk % and paper trades.
 PAPER ONLY: fills are the call's live tick price; nothing here sends an order to any broker.
 Candles are built from the live tick feed: after an app restart the green run counts again from the restart (no candle is guessed).
@@ -48,6 +65,7 @@ Candles are built from the live tick feed: after an app restart the green run co
 from __future__ import annotations
 
 import asyncio
+import bisect
 import datetime as dt
 import json
 import logging
@@ -76,6 +94,15 @@ NFT_POINTS = 1.0                       # the next candle may dip at most this ma
 TIMEFRAMES = (3, 5, 15)                # candle sizes run side by side (owner, 19 Dec 2026); 3 is the original one
 INTERVALS = {1: "ONE_MINUTE", 3: "THREE_MINUTE", 5: "FIVE_MINUTE", 15: "FIFTEEN_MINUTE"}   # chart candles asked from Sahi / Angel One
 NEAR_POINTS = 500                      # the calls this close to the ATM stay subscribed all day: a new ATM's premium candles are already built
+FRESH = 10                             # the 10★ "Fresh trend" book (owner, 24 Dec 2026): its key next to the 3 / 5 / 15-minute books
+FRESH_TF = 3                           # 10★ reads NIFTY's own 3-minute candles (not the call's premium)
+FRESH_GREENS = 3                       # 3+ green candles in a row (a doji neither counts nor breaks the run), then the first red
+ADX_N, ADX_MAX = 14, 20.0              # ADX(14) below 20 at the red close: the trend is only starting
+VOL_MULT, VOL_BASE = 1.5, 20           # the rally's green candles average 1.5x the volume of the 20 candles before them (the future's volume)
+EMA_N = 10                             # out: a 3-minute close below the 10 EMA -> sold at the next candle's open
+FRESH_DAYS = 5                         # calendar days of 3-minute candles asked once a day: the ADX / EMA warm-up and the volume baseline
+FRESH_RETRY = 15.0                     # seconds between two candle requests while one is still needed (Angel One often refuses in market hours)
+FRESH_KEEP = 300                       # the newest candles ADX / EMA are worked out on: the older ones weigh under 1e-8 in Wilder's smoothing
 
 
 # ------------------------------------------------------------------------------------------------------------------ pure rules (tested)
@@ -83,23 +110,44 @@ def three_min_bars(minutes: list[tuple], day: dt.date, now: dt.datetime) -> list
     return tf_bars(minutes, day, now, 3)
 
 
-def tf_bars(minutes: list[tuple], day: dt.date, now: dt.datetime, tf: int) -> list[dict]:
-    """Completed tf-minute candles of `day` (09:15, 09:15 + tf, ...) from 1-minute bars (t, o, h, l, c). A candle counts only once its tf minutes
-    are over (its end <= now)."""
-    out: dict[dt.datetime, dict] = {}
-    for m in minutes:
-        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
-        if t.date() != day or not (SESSION_OPEN <= t.time() < SESSION_CLOSE):
+def _day_groups(minutes: list[tuple], day: dt.date, tf: int) -> dict[int, list]:
+    """{k: [open, high, low, close]} of the tf-minute candle k of `day` (09:15 + k x tf) from 1-minute bars (t, o, h, l, c), time-sorted as
+    MinuteBuilder.minutes gives them (it keeps several days: the days before are skipped by a binary search, not read). Whole-minute
+    arithmetic, no datetime per minute: the trading loop calls this every second (24 Dec 2026)."""
+    i = bisect.bisect_left(minutes, dt.datetime.combine(day, SESSION_OPEN), key=lambda m: _naive(m[0]))
+    base, close = 9 * 60 + 15, SESSION_CLOSE.hour * 60 + SESSION_CLOSE.minute
+    out: dict[int, list] = {}
+    for j in range(i, len(minutes)):
+        m = minutes[j]
+        t = m[0]
+        d = t.date() if t.tzinfo is None else t.replace(tzinfo=None).date()
+        if d != day:
+            if d > day:
+                break
             continue
-        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // tf
-        start = dt.datetime.combine(day, SESSION_OPEN) + dt.timedelta(minutes=tf * k)
-        b = out.get(start)
+        mm = t.hour * 60 + t.minute
+        if mm < base or mm >= close:
+            continue
+        b = out.get((mm - base) // tf)
         if b is None:
-            out[start] = {"t": start, "open": m[1], "high": m[2], "low": m[3], "close": m[4]}
+            out[(mm - base) // tf] = [m[1], m[2], m[3], m[4]]
         else:
-            b["high"], b["low"], b["close"] = max(b["high"], m[2]), min(b["low"], m[3]), m[4]
-    now = now.replace(tzinfo=None) if now.tzinfo else now
-    return [b for s, b in sorted(out.items()) if s + dt.timedelta(minutes=tf) <= now]
+            if m[2] > b[1]:
+                b[1] = m[2]
+            if m[3] < b[2]:
+                b[2] = m[3]
+            b[3] = m[4]
+    return out
+
+
+def tf_bars(minutes: list[tuple], day: dt.date, now: dt.datetime, tf: int) -> list[dict]:
+    """Completed tf-minute candles of `day` (09:15, 09:15 + tf, ...) from 1-minute bars (t, o, h, l, c), time-sorted. A candle counts only once
+    its tf minutes are over (its end <= now)."""
+    start = dt.datetime.combine(day, SESSION_OPEN)
+    secs = (_naive(now) - start).total_seconds()
+    out = _day_groups(minutes, day, tf)
+    return [{"t": start + dt.timedelta(minutes=tf * k), "open": b[0], "high": b[1], "low": b[2], "close": b[3]}
+            for k, b in sorted(out.items()) if (k + 1) * tf * 60 <= secs]
 
 
 def sizing(capital: float, risk_pct: float, entry: float, stop: float, lot: int, premium: float | None, delta: float = DELTA) -> dict:
@@ -164,21 +212,11 @@ def nft_check(setup: dict, price: float | None, now: dt.datetime) -> str | None:
 
 
 def candles(minutes: list[tuple], day: dt.date, tf: int) -> list[dict]:
-    """1- or 3-minute candles of `day` for the chart, the forming one included; time = IST wall clock encoded as UTC seconds (as every chart here)."""
+    """1- or 3-minute candles of `day` for the chart, the forming one included; time = IST wall clock encoded as UTC seconds (as every chart here).
+    `minutes` time-sorted (the live builder's and the candle APIs' rows are)."""
     import calendar
-    out: dict[dt.datetime, list] = {}
-    for m in minutes:
-        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
-        if t.date() != day or not (SESSION_OPEN <= t.time() < SESSION_CLOSE):
-            continue
-        k = (t.hour * 60 + t.minute - (9 * 60 + 15)) // tf
-        start = dt.datetime.combine(day, SESSION_OPEN) + dt.timedelta(minutes=tf * k)
-        b = out.get(start)
-        if b is None:
-            out[start] = [m[1], m[2], m[3], m[4]]
-        else:
-            b[1], b[2], b[3] = max(b[1], m[2]), min(b[2], m[3]), m[4]
-    return [{"time": calendar.timegm(s.timetuple()), "open": b[0], "high": b[1], "low": b[2], "close": b[3]} for s, b in sorted(out.items())]
+    base = calendar.timegm(dt.datetime.combine(day, SESSION_OPEN).timetuple())
+    return [{"time": base + tf * 60 * k, "open": b[0], "high": b[1], "low": b[2], "close": b[3]} for k, b in sorted(_day_groups(minutes, day, tf).items())]
 
 
 def level_mult(n: int) -> float:
@@ -224,6 +262,122 @@ def est_costs(entry: float, exit_: float, qty: int) -> dict:
     ex = 0.0003503 * (entry + exit_) * qty
     charges = 0.001 * exit_ * qty + ex + 40 + 0.18 * (ex + 40) + 0.00003 * entry * qty
     return {"charges": round(charges, 2), "slippage": round(1.0 * qty, 2)}
+
+
+# ---- 10★ Fresh trend (owner, 24 Dec 2026): the pure rules on NIFTY's 3-minute candles
+def ema_series(values: list[float], n: int = EMA_N) -> list[float]:
+    """EMA(n) of every value (alpha 2 / (n + 1), started at the first value; the history before today makes the start not matter)."""
+    out, e, k = [], None, 2.0 / (n + 1)
+    for v in values:
+        e = float(v) if e is None else e + k * (float(v) - e)
+        out.append(e)
+    return out
+
+
+def _rma(vals: list[float], n: int) -> list[float | None]:
+    """Wilder's moving average (as TradingView's ta.rma): the first value is the mean of the first n, then (prev x (n - 1) + x) / n."""
+    out, s, acc = [], None, []
+    for v in vals:
+        if s is None:
+            acc.append(v)
+            if len(acc) == n:
+                s = sum(acc) / n
+        else:
+            s = (s * (n - 1) + v) / n
+        out.append(s)
+    return out
+
+
+def adx_series(bars: list[dict], n: int = ADX_N) -> list[float | None]:
+    """Wilder's ADX(n) of candles [{high, low, close}] as TradingView's ta.dmi computes it; None until it is defined (2n candles)."""
+    out: list[float | None] = [None] * len(bars)
+    if len(bars) < 2:
+        return out
+    tr, pdm, mdm = [], [], []
+    for i in range(1, len(bars)):
+        h, lo, p = bars[i]["high"], bars[i]["low"], bars[i - 1]
+        up, dn = h - p["high"], p["low"] - lo
+        pdm.append(up if up > dn and up > 0 else 0.0)
+        mdm.append(dn if dn > up and dn > 0 else 0.0)
+        tr.append(max(h - lo, abs(h - p["close"]), abs(lo - p["close"])))
+    trs, ps, ms = _rma(tr, n), _rma(pdm, n), _rma(mdm, n)
+    dx, at = [], []
+    for k in range(len(tr)):
+        if trs[k] is None:
+            continue
+        plus, minus = (100 * ps[k] / trs[k], 100 * ms[k] / trs[k]) if trs[k] else (0.0, 0.0)
+        dx.append(abs(plus - minus) / ((plus + minus) or 1))
+        at.append(k + 1)                                   # the candle this DX belongs to
+    for k, a in zip(at, _rma(dx, n)):
+        out[k] = None if a is None else 100 * a
+    return out
+
+
+def vol_ratio(bars: list[dict], vols: dict, run: list[str], base: int = VOL_BASE) -> tuple[float | None, str | None]:
+    """(the rally's green candles' average volume / the average of the `base` candles before its first green, None) from the future's 3-minute
+    volumes {start: volume}; (None, why) when the candles or a volume are not there (yet)."""
+    if not run:
+        return None, "no rally"
+    ts = [dt.datetime.strptime(t, "%Y-%m-%d %H:%M") for t in run]
+    pos = {b["t"]: k for k, b in enumerate(bars)}
+    k0 = pos.get(ts[0])
+    if k0 is None or k0 < base:
+        return None, f"fewer than {base} candles before the rally"
+    before = [bars[k]["t"] for k in range(k0 - base, k0)]
+    miss = sum(1 for t in ts + before if vols.get(t) is None)
+    if miss:
+        return None, f"no future volume yet for {miss} of its candles"
+    b = sum(vols[t] for t in before) / base
+    return (sum(vols[t] for t in ts) / len(ts) / b if b > 0 else None), (None if b > 0 else "no volume before the rally")
+
+
+def fresh_bar(sig: dict, b: dict, adx: float | None, flat: bool) -> list[dict]:
+    """One completed 3-minute NIFTY candle of today through the 10★ setup machine. sig: {run (the green run's candle starts), setup (armed,
+    the volume passed), pending (the volume not judged yet)}. Returns its events, in order: entry / late / cancel / expired, then
+    candidate / not10.
+      * A green candle adds to the run, a doji does nothing, a red one ends the run: after FRESH_GREENS+ greens (nobody in a 10★ trade, the
+        red closing by 15:00) the red is a candidate if ADX(14) at its close is below 20 (its volume is judged next, see vol_ratio).
+      * An armed setup: the first candle that CLOSES above the red high is the entry (a touch is not); a red candle closing before that
+        cancels it (and may itself be the next candidate, after a new 3+ green run). A candle ending after 15:00 ends any setup."""
+    ev: list[dict] = []
+    green, red = b["close"] > b["open"], b["close"] < b["open"]
+    end_ok = (b["t"] + dt.timedelta(minutes=FRESH_TF)).time() <= LAST_ENTRY
+    s, w = sig.get("setup"), sig.get("pending")
+    if s and b["close"] > s["high"]:
+        sig["setup"] = None
+        ev.append({"ev": "entry" if end_ok and flat else "late", "setup": s, "close": b["close"]})
+    elif (s or w) and red:
+        ev.append({"ev": "cancel", "setup": s or w})
+        sig["setup"] = sig["pending"] = None
+    elif (s or w) and not end_ok:
+        ev.append({"ev": "expired", "setup": s or w})
+        sig["setup"] = sig["pending"] = None
+    if green:
+        sig.setdefault("run", []).append(b["t"].strftime("%Y-%m-%d %H:%M"))
+    elif red:
+        run, sig["run"] = sig.get("run") or [], []
+        if len(run) >= FRESH_GREENS and flat and end_ok and b["high"] > b["low"] and not sig.get("setup") and not sig.get("pending"):
+            c = {"t": b["t"].strftime("%Y-%m-%d %H:%M"), "high": b["high"], "low": b["low"], "run": run, "adx": None if adx is None else round(adx, 2)}
+            if adx is None or adx >= ADX_MAX:
+                ev.append({"ev": "not10", "setup": c, "why": "ADX(14) not known yet" if adx is None else f"ADX(14) {adx:.1f} is not below {ADX_MAX:g}"})
+            else:
+                sig["pending"] = c
+                ev.append({"ev": "candidate", "setup": c})
+    return ev
+
+
+def merge_index(api: dict, live: list[dict], live_from: dt.datetime | None) -> list[dict]:
+    """NIFTY's 3-minute candles of every day in hand, oldest first: the candle API's {start: (o, h, l, c)}, and today's candles built from the
+    live ticks where the ticks cover the whole candle (it starts at or after the first live minute) or the API has none yet."""
+    out = {t: {"t": t, "open": o, "high": h, "low": lo, "close": c} for t, (o, h, lo, c) in api.items()}
+    for b in live:
+        if b["t"] not in out or (live_from is not None and b["t"] >= live_from):
+            out[b["t"]] = b
+    return [out[t] for t in sorted(out)]
+
+
+def _naive(t) -> dt.datetime:
+    return t.replace(tzinfo=None) if getattr(t, "tzinfo", None) else t
 
 
 def near_calls(contracts, expiry: dt.date, spot: float, width: float = NEAR_POINTS) -> tuple[float, dict, int] | None:
@@ -333,6 +487,7 @@ class Runner:
         self.atm_now: dict | None = None    # the ATM call last read (for the page's premium estimate and chart)
         self.watch_now: dict | None = None  # the call whose premium candles make the setups (see watch())
         self._atm_at = 0.0
+        self._bars_kept: dict[tuple, tuple] = {}   # (token, tf) -> (the newest completed candle then, its candles): see bars_of()
 
     @property
     def feed(self):
@@ -341,6 +496,24 @@ class Runner:
     def ltp(self, token: str = TOKEN) -> float | None:
         t = self.feed.latest.get(str(token))
         return float(t.ltp) if t is not None and t.ltp else None
+
+    def bars_of(self, token: str, now: dt.datetime, tf: int) -> list[dict]:
+        """tf_bars of a token's live minutes, built once per completed candle: the poll asks every second, and the list of COMPLETED candles
+        changes only when the next one completes (24 Dec 2026: the old books built them from every minute kept, three times a second).
+        Kept only once it holds the newest completed candle; until then it is built again on every poll, as before."""
+        today = now.date()
+        n = ((now.hour * 60 + now.minute) - (9 * 60 + 15)) // tf
+        newest = dt.datetime.combine(today, SESSION_OPEN) + dt.timedelta(minutes=tf * (n - 1))
+        k = (str(token), tf)
+        hit = self._bars_kept.get(k)
+        if hit is not None and hit[0] == newest:
+            return hit[1]
+        bars = tf_bars(self.feed.builder.minutes(token), today, now, tf)
+        if bars and bars[-1]["t"] == newest:
+            if len(self._bars_kept) > 40:
+                self._bars_kept.clear()
+            self._bars_kept[k] = (newest, bars)
+        return bars
 
     def pin(self, token: str) -> None:
         self.pin_many([token])
@@ -477,10 +650,12 @@ class Runner:
                 changed = True
         # ---- newly completed 3-minute candles
         flat = not any(u.get("position") for u in users)
+        last = sig.get("last_bar")
+        last_t = dt.datetime.strptime(last, "%Y-%m-%d %H:%M") if last else None     # compared as times: no text made for every candle, every second
         for b in bars:
-            key = b["t"].strftime("%Y-%m-%d %H:%M")
-            if sig.get("last_bar") and key <= sig["last_bar"]:
+            if last_t is not None and b["t"] <= last_t:
                 continue
+            key = b["t"].strftime("%Y-%m-%d %H:%M")
             had = sig.get("setup")
             ev = on_bar(sig, b, flat, tf)
             sig["last_bar"] = key
@@ -526,6 +701,255 @@ class Runner:
         u["position"] = None
         note(u, f"EXIT {why}: SELL {p['symbol']} @ {fill:,.2f} ({pts:+,.2f}), Rs {tr['pnl']:+,.0f}" + (f"; NIFTY {nifty:,.2f}" if nifty else ""), now)
 
+    # ---- 10★ Fresh trend (owner, 24 Dec 2026): NIFTY's 3-minute candles, ADX / EMA / the future's volume, the ATM call bought at a close
+    def _fx_for(self, today: dt.date) -> dict:
+        fx = getattr(self, "_fx", None)
+        if fx is None or fx["day"] != today:
+            fut = None
+            try:
+                from app import channel_break
+                fut = channel_break.future_contract(today)          # the current-month NIFTY future: its volume stands in for the index's
+            except Exception as exc:
+                log.warning("one red 10★: no NIFTY future contract: %s", exc)
+            fx = self._fx = {"day": today, "fut": fut, "idx": {}, "vol": {}, "idx_try": -1e9, "vol_try": -1e9, "task": None, "ema": None,
+                             "adx": None, "why": None}
+        return fx
+
+    def _fx_fetch(self, fx: dict, idx: bool, vol: bool) -> None:
+        """Ask the candle API (the engine's shared, throttled queue; closed candles only) in the background: the poll never waits for it.
+        idx: NIFTY's 3-minute candles of the last FRESH_DAYS days; vol: the future's (for their volume). Each at most every FRESH_RETRY s."""
+        t = fx.get("task")
+        if t is not None and not t.done():
+            return
+        now = time.monotonic()
+        idx = idx and now - fx["idx_try"] >= FRESH_RETRY
+        vol = vol and fx.get("fut") is not None and now - fx["vol_try"] >= FRESH_RETRY
+        if not (idx or vol):
+            return
+        if idx:
+            fx["idx_try"] = now
+        if vol:
+            fx["vol_try"] = now
+
+        async def run():
+            for kind, exch, tok in (("idx", "NSE", TOKEN), ("vol", "NFO", str((fx.get("fut") or {}).get("token")))):
+                if not (idx if kind == "idx" else vol):
+                    continue
+                try:
+                    df = await self.engine._candles(exch, tok, INTERVALS[FRESH_TF], FRESH_DAYS)
+                    if kind == "idx":
+                        fx["idx"].update({_naive(r[0]): (r[1], r[2], r[3], r[4]) for r in frame_rows(df)})
+                    elif df is not None and len(df) and "volume" in df:
+                        fx["vol"].update(zip((_naive(x) for x in df.index.to_pydatetime()), df["volume"].astype(float).tolist()))
+                except Exception as exc:
+                    fx["why"] = f"{'NIFTY' if kind == 'idx' else 'future'} candles not read: {str(exc)[:100]}"
+                    if time.monotonic() - fx.get("why_at", -1e9) > 300:          # at most once in 5 minutes in the log
+                        fx["why_at"] = time.monotonic()
+                        log.info("one red 10★: %s; asked again in %.0f s", fx["why"], FRESH_RETRY)
+        fx["task"] = asyncio.create_task(run())
+
+    def _live_from(self, fx: dict, today: dt.date) -> dt.datetime | None:
+        """The first 3-minute candle of today the live ticks hold whole: the first that starts after the first live minute (that minute may
+        have begun before the app did). Found once a day; today's candles before it come from the candle API."""
+        lf = fx.get("live_from")
+        if lf is None:
+            first = next((_naive(m[0]) for m in self.feed.builder.minutes(TOKEN) if _naive(m[0]).date() == today), None)
+            if first is not None:
+                k = -(-((first.hour * 60 + first.minute + 1) - (9 * 60 + 15)) // FRESH_TF)
+                lf = fx["live_from"] = dt.datetime.combine(today, SESSION_OPEN) + dt.timedelta(minutes=FRESH_TF * max(k, 0))
+        return lf
+
+    def _fresh_bars(self, fx: dict, today: dt.date, now: dt.datetime) -> list[dict]:
+        """The candle API's and the live ticks' 3-minute NIFTY candles, the newest FRESH_KEEP of them."""
+        return merge_index(fx["idx"], tf_bars(self.feed.builder.minutes(TOKEN), today, now, FRESH_TF), self._live_from(fx, today))[-FRESH_KEEP:]
+
+    def fresh_tick(self, st: dict, now: dt.datetime) -> bool:
+        """One poll of the 10★ book: the stop on the live NIFTY price, 15:15; then each newly completed 3-minute candle: the 10 EMA exit,
+        the setup machine (fresh_bar), a candidate's volume, the entry. The candles and their ADX / EMA are worked out again only when a
+        candle completes or the candle API answers, so the poll every second stays light. Returns True when the state changed."""
+        today, day = now.date(), now.date().isoformat()
+        fx = self._fx_for(today)
+        sig = signal_of(st, FRESH)
+        changed = False
+        if sig.get("day") != day:
+            sig.update({"day": day, "run": [], "setup": None, "pending": None, "last_bar": None})
+            changed = True
+        a = self.atm_now
+        if a and (sig.get("watch") or {}).get("token") != a["token"]:
+            sig["watch"] = {k: a[k] for k in ("strike", "token", "symbol", "expiry", "lot")}
+            changed = True
+        users = [book(st, uid, FRESH) for uid in list(st.get("users", {}))]
+        nifty = self.ltp()
+        # ---- exits on the tick: the red low broken on NIFTY, 15:15, never overnight
+        for u in users:
+            p = u.get("position")
+            if not p:
+                continue
+            self.pin(p["token"])
+            why = p.get("exit_due")
+            if why is None and nifty is not None and nifty < p["stop"]:
+                why = "STOP"
+            if why is None and now.time() >= EXIT_AT:
+                why = "15:15"
+            if why is None and p["entered"][:10] != day:
+                why = "NEXT DAY"
+            if why:
+                changed |= self._fresh_out(u, now, why, nifty)
+        # ---- the candle API: the days before today once (the ADX / EMA warm-up, the volume baseline), today's candles from before the
+        #      ticks (after an app restart), the future's volumes while a 3+ green run or a candidate needs them
+        open_ = dt.datetime.combine(today, SESSION_OPEN)
+        n_done = ((now.hour * 60 + now.minute) - (9 * 60 + 15)) // FRESH_TF
+        done = open_ + dt.timedelta(minutes=FRESH_TF * (n_done - 1)) if n_done >= 1 else None     # the newest completed candle
+        lf = self._live_from(fx, today)
+        want = None if done is None else (lf if lf is not None else done + dt.timedelta(minutes=FRESH_TF)) - dt.timedelta(minutes=FRESH_TF)
+        gap = (want is not None and want >= open_ and want not in fx["idx"]
+               and now < want + dt.timedelta(minutes=FRESH_TF + 10))                  # given up 10 minutes after that candle closed
+        wv = fx.get("want_vol")
+        self._fx_fetch(fx, not fx["idx"] or (gap and now >= want + dt.timedelta(minutes=FRESH_TF)), wv is not None and wv not in fx["vol"])
+        if done is None:
+            return changed
+        last_done = done.strftime("%Y-%m-%d %H:%M")
+        vkey = (len(fx["vol"]), len(fx["idx"]))
+        if fx.get("looked") and last_done <= (sig.get("last_bar") or "") and not (sig.get("pending") and fx.get("vkey") != vkey):
+            return changed
+        bkey = (last_done, len(fx["idx"]), lf)
+        if fx.get("bkey") != bkey or (fx.get("short") and time.monotonic() - fx.get("bars_at", 0.0) >= 5):
+            bars = self._fresh_bars(fx, today, now)
+            adx, ema = adx_series(bars), ema_series([b["close"] for b in bars])
+            fx.update(bkey=bkey, bars=bars, adxs=adx, emas=ema, bars_at=time.monotonic(), short=not bars or bars[-1]["t"] < done)
+            if bars:
+                fx["ema"], fx["adx"] = round(ema[-1], 2), (None if adx[-1] is None else round(adx[-1], 2))
+        bars, adx, ema = fx["bars"], fx["adxs"], fx["emas"]
+        if not bars:
+            return changed
+        if not fx.get("looked"):                              # the first look today, or after an app restart: the run so far, no candle traded
+            if gap and now < want + dt.timedelta(minutes=FRESH_TF, seconds=90):
+                return changed                                # today's candles from before the ticks are asked from the candle API first
+            fx["looked"] = True
+            run: list[str] = []
+            for b in bars:
+                if b["t"].date() == today and b["t"] <= done:
+                    if b["close"] < b["open"]:
+                        run = []
+                    elif b["close"] > b["open"]:
+                        run.append(b["t"].strftime("%Y-%m-%d %H:%M"))
+            old = sig.get("setup") or sig.get("pending")
+            sig.update(run=run, setup=None, pending=None, last_bar=last_done)
+            signal_note(sig, f"10★ watching NIFTY's 3-minute candles from {last_done[11:]}: green run {len(run)}, ADX(14) "
+                             f"{'–' if fx['adx'] is None else format(fx['adx'], '.1f')}, 10 EMA {fx['ema']:,.2f}"
+                             + (f"; the setup of {old['t'][11:]} is not carried over the app restart" if old else ""), now)
+            return True
+        changed |= self._fresh_volume(sig, fx, bars, now)    # a verdict that came in counts for the candles below
+        last = sig.get("last_bar") or ""
+        new = []
+        for i in range(len(bars) - 1, -1, -1):
+            if bars[i]["t"].date() != today or bars[i]["t"].strftime("%Y-%m-%d %H:%M") <= last:
+                break
+            new.append(i)
+        for i in reversed(new):
+            b = bars[i]
+            key = b["t"].strftime("%Y-%m-%d %H:%M")
+            sig["last_bar"] = key
+            changed = True
+            for u in users:                                   # the 10 EMA exit: a close below it, out at the next candle's open (now)
+                p = u.get("position")
+                if p and not p.get("exit_due") and key > p.get("bar", "") and b["close"] < ema[i]:
+                    self._fresh_out(u, now, "EMA10", nifty, note_px=f"NIFTY 3-min close {b['close']:,.2f} below the 10 EMA {ema[i]:,.2f}")
+            w = sig.get("pending")
+            if w:                                             # its volume was not in before this candle closed: not taken
+                sig["pending"] = None
+                signal_note(sig, f"10★ candidate {w['t'][11:]} dropped: the future's volume was not read before the next candle closed"
+                                 + (f" ({fx['why']})" if fx.get("why") else ""), now)
+            flat = not any(u.get("position") for u in users)
+            for e in fresh_bar(sig, b, adx[i], flat):
+                s = e["setup"]
+                if e["ev"] == "candidate":
+                    signal_note(sig, f"10★ candidate: red {s['t'][11:]} high {s['high']:,.2f} low {s['low']:,.2f} after {len(s['run'])} greens, "
+                                     f"ADX(14) {s['adx']:.1f} below {ADX_MAX:g}: the future's volume is checked next", now)
+                elif e["ev"] == "not10":
+                    signal_note(sig, f"red {s['t'][11:]} after {len(s['run'])} greens is not 10★: {e['why']}", now)
+                elif e["ev"] == "cancel":
+                    signal_note(sig, f"10★ setup {s['t'][11:]} cancelled: a red candle closed at {key[11:]} before a close above {s['high']:,.2f}", now)
+                elif e["ev"] == "expired":
+                    signal_note(sig, f"10★ setup {s['t'][11:]} ended: no entry after {LAST_ENTRY.strftime('%H:%M')}", now)
+                elif e["ev"] == "late":
+                    signal_note(sig, f"10★ setup {s['t'][11:]}: closed above its high at {key[11:]}, after {LAST_ENTRY.strftime('%H:%M')}: not taken", now)
+                elif e["ev"] == "entry":
+                    want_in = [u for u in users if u.get("enabled") and not u.get("position")]
+                    for u in want_in:
+                        self._fresh_in(u, now, s, b, key, nifty)
+                    signal_note(sig, f"10★ entry: NIFTY's {key[11:]} candle closed {b['close']:,.2f} above the red high {s['high']:,.2f} "
+                                     f"(red {s['t'][11:]})" + ("" if want_in else " (nobody switched on)"), now)
+        changed |= self._fresh_volume(sig, fx, bars, now)    # a candidate made just now: judged at once when its volumes are in
+        # ---- the future's volumes asked ahead: a 3+ green run (nobody in a trade) or a candidate waiting needs its rally and the 20 before
+        flat = not any(u.get("position") for u in users)
+        w, run = sig.get("pending"), sig.get("run") or []
+        need = w["run"][-1] if w else (run[-1] if len(run) >= FRESH_GREENS and flat and not sig.get("setup") else None)
+        fx["want_vol"] = dt.datetime.strptime(need, "%Y-%m-%d %H:%M") if need and fx.get("fut") is not None else None
+        if fx["want_vol"] is not None and fx["want_vol"] not in fx["vol"]:
+            self._fx_fetch(fx, False, True)                   # asked now; again every FRESH_RETRY s from the top of the poll
+        fx["vkey"] = (len(fx["vol"]), len(fx["idx"]))
+        return changed
+
+    def _fresh_volume(self, sig: dict, fx: dict, bars: list[dict], now: dt.datetime) -> bool:
+        """A waiting candidate's volume: the rally's greens against the 20 candles before them, on the future. Armed at VOL_MULT or more,
+        else dropped. Nothing yet while the volumes are still being read (the next candle's close is its deadline)."""
+        w = sig.get("pending")
+        if not w:
+            return False
+        if fx.get("fut") is None:
+            r, why = None, "no NIFTY future contract to read the volume from"
+        else:
+            r, why = vol_ratio(bars, fx["vol"], w["run"])
+            if r is None and why and (why.startswith("no future volume") or (why.startswith("fewer than") and not fx["idx"])):
+                return False
+        if r is None:
+            sig["pending"] = None
+            signal_note(sig, f"10★ candidate {w['t'][11:]} dropped: {why}", now)
+        elif r >= VOL_MULT:
+            sig["setup"], sig["pending"] = {**w, "vol_x": round(r, 2)}, None
+            signal_note(sig, f"10★ setup armed: red {w['t'][11:]}, ADX(14) {w['adx']:.1f}, rally volume {r:.2f}x the 20 candles before it: BUY the "
+                             f"ATM call when a 3-minute candle CLOSES above {w['high']:,.2f}, stop NIFTY {w['low']:,.2f}", now)
+        else:
+            sig["pending"] = None
+            signal_note(sig, f"red {w['t'][11:]} is not 10★: rally volume {r:.2f}x, below {VOL_MULT:g}x", now)
+        return True
+
+    def _fresh_in(self, u: dict, now: dt.datetime, s: dict, b: dict, key: str, nifty: float | None) -> None:
+        spot = nifty or b["close"]
+        call = self.quick_call(now.date(), spot)                 # the strike nearest NIFTY now, priced from its live tick
+        if call is None:
+            note(u, f"10★ entry skipped at {key[11:]}: no live price of the call nearest NIFTY {spot:,.2f}", now)
+            return
+        z = sizing(u["capital"], u["risk_pct"], spot, s["low"], call["lot"], call["ltp"], delta=DELTA)
+        if z["lots"] < 1:
+            note(u, f"10★ entry skipped: a stop {z['risk_pts']:,.2f} NIFTY points away needs more than {u['risk_pct']:g}% for even 1 lot", now)
+            return
+        self.pin(call["token"])
+        u["position"] = {"id": uuid.uuid4().hex[:8], "entered": now.strftime("%Y-%m-%d %H:%M:%S"), "basis": "fresh", "bar": key,
+                         "nifty_entry": round(spot, 2), "stop": s["low"], "target": None, "r_pts": z["risk_pts"], "level": 0, "lock": None,
+                         "next": "10 EMA", "red": {k: s[k] for k in ("t", "high", "low", "adx") if k in s} | {"vol_x": s.get("vol_x")},
+                         "strike": call["strike"], "token": call["token"], "symbol": call["symbol"], "expiry": call["expiry"], "entry": call["ltp"],
+                         "lots": z["lots"], "lot_size": call["lot"], "qty": z["qty"], "risk_rs": z["risk_rs"], "premium_rs": z["premium_rs"],
+                         "cash_capped": z["cash_capped"]}
+        note(u, f"10★ BUY {call['symbol']} {z['lots']} lots ({z['qty']}) @ {call['ltp']:,.2f} = Rs {z['premium_rs']:,.0f} premium; NIFTY {spot:,.2f}, "
+                f"stop NIFTY {s['low']:,.2f} ({z['risk_pts']:,.2f} pts, about Rs {z['risk_rs']:,.0f} at risk); out below the 10 EMA"
+                + (" - lots cut to what the capital pays for" if z["cash_capped"] else ""), now)
+
+    def _fresh_out(self, u: dict, now: dt.datetime, why: str, nifty: float | None, note_px: str = "") -> bool:
+        p = u["position"]
+        fill = self.ltp(p["token"])
+        if fill is None:
+            if p.get("exit_due") != why:
+                p["exit_due"] = why
+                note(u, f"10★ exit ({why}) waits for a live price of {p['symbol']}", now)
+                return True
+            return False
+        self._close(u, now, fill, why, nifty)
+        if note_px:
+            note(u, f"10★ {why}: {note_px}", now)
+        return True
+
     async def tick(self, now: dt.datetime) -> None:
         from app.paper_trading.engine import NSE, market_open
         if not market_open(now, NSE):
@@ -548,9 +972,13 @@ class Runner:
             moved = ((w or {}).get("token"), sig.get("day")) != before
             if w is not None:
                 self.pin(w["token"])
-            bars = tf_bars(self.feed.builder.minutes(w["token"]), now.date(), now, tf) if w else []
+            bars = self.bars_of(w["token"], now, tf) if w else []
             if await self.step(st, now, self.ltp(w["token"]) if w else None, bars, tf) or moved:
                 dirty = True
+        try:
+            dirty |= self.fresh_tick(st, now)                 # the 10★ book (owner, 24 Dec 2026): a failure there never stops the other three
+        except Exception:
+            log.exception("one red 10★ step failed")
         if dirty:
             save_state(st)
 
@@ -800,7 +1228,7 @@ def compare(st: dict, uid: str, runner: Runner | None, today: dt.date) -> dict:
     the setup waiting and the open trade now, and each one's trades (owner, 19 Dec 2026: "end of the month pata chalega kaise result deta hai")."""
     since = st.get("compare_from") or today.isoformat()
     rows = []
-    for tf in TIMEFRAMES:
+    for tf in TIMEFRAMES + (FRESH,):                       # FRESH: the 10★ book (24 Dec 2026), its own row
         sig, b = signal_of(st, tf), book(st, uid, tf)
         live = sig.get("day") == today.isoformat()
         tr = [t for t in b.get("trades", []) if t["entered"][:10] >= since]
@@ -810,14 +1238,53 @@ def compare(st: dict, uid: str, runner: Runner | None, today: dt.date) -> dict:
         p = b.get("position")
         ltp = runner.ltp(p["token"]) if (p and runner is not None) else None
         s = sig.get("setup") if live else None
-        rows.append({"tf": tf, "count": len(tr), "wins": sum(1 for t in tr if t["pnl"] > 0), "gross": round(gross, 2), "charges": round(ch, 2),
-                     "slippage": round(sl, 2), "net": round(gross - ch - sl, 2), "greens": sig.get("greens", 0) if live else 0,
-                     "watch": (sig.get("watch") or {}).get("symbol") if live else None,
-                     "setup": {"t": s["t"], "high": s["high"], "low": s["low"]} if s else None,
-                     "position": ({**{k: p.get(k) for k in ("entered", "symbol", "entry", "stop", "target", "lots", "qty", "lock", "next")}, "ltp": ltp,
-                                   "open_pnl": round((ltp - p["entry"]) * p["qty"], 2) if ltp else None} if p else None),
-                     "trades": [{**t, **est_costs(t["entry"], t["exit"], t["qty"])} for t in tr[:200]]})
+        greens = (len(sig.get("run") or []) if tf == FRESH else sig.get("greens", 0)) if live else 0
+        row = {"tf": tf, "count": len(tr), "wins": sum(1 for t in tr if t["pnl"] > 0), "gross": round(gross, 2), "charges": round(ch, 2),
+               "slippage": round(sl, 2), "net": round(gross - ch - sl, 2), "greens": greens,
+               "watch": (sig.get("watch") or {}).get("symbol") if live else None,
+               "setup": {"t": s["t"], "high": s["high"], "low": s["low"]} if s else None,
+               "position": ({**{k: p.get(k) for k in ("entered", "symbol", "entry", "stop", "target", "lots", "qty", "lock", "next")}, "ltp": ltp,
+                             "open_pnl": round((ltp - p["entry"]) * p["qty"], 2) if ltp else None} if p else None),
+               "trades": [{**t, **est_costs(t["entry"], t["exit"], t["qty"])} for t in tr[:200]]}
+        if tf == FRESH:                                    # what the 10★ rules read now: ADX, the 10 EMA, a candidate whose volume is checked
+            fx = getattr(runner, "_fx", None) if runner is not None else None
+            fx = fx if fx and fx.get("day") == today else {}
+            w = sig.get("pending") if live else None
+            row["fresh"] = {"adx": fx.get("adx"), "ema": fx.get("ema"), "vol_x": s.get("vol_x") if s else None, "red_adx": s.get("adx") if s else None,
+                            "pending": {k: w[k] for k in ("t", "high", "low", "adx")} if w else None,
+                            "nifty_entry": p.get("nifty_entry") if p else None, "why": fx.get("why"),
+                            "log": (sig.get("log") or [])[:30], "book_log": (b.get("log") or [])[:30]}
+        rows.append(row)
     return {"since": since, "rows": rows}
+
+
+def fresh_nifty_lines(sig: dict, u: dict, runner: Runner | None, today: dt.date) -> list[dict]:
+    """The 10★ lines on NIFTY's 3-minute chart: the open trade's NIFTY entry and its stop (the red low), else the armed setup's close-above
+    level and stop (or a candidate's, while its volume is checked); and the 10 EMA, the exit line."""
+    fx = getattr(runner, "_fx", None) if runner is not None else None
+    ema = fx.get("ema") if fx and fx.get("day") == today else None
+    p = u.get("position")
+    out: list[dict] = []
+    if p:
+        out += [{"price": p["nifty_entry"], "title": f"BUY {p['lots']} lots (NIFTY then)", "color": "#2563eb"},
+                {"price": p["stop"], "title": "SL (red low)", "color": "#d02d3c"}]
+    elif sig.get("day") == today.isoformat() and (sig.get("setup") or sig.get("pending")):
+        s = sig.get("setup") or sig.get("pending")
+        out += [{"price": s["high"], "title": "BUY on a close above" if sig.get("setup") else "red high (volume check)", "color": "#2563eb"},
+                {"price": s["low"], "title": "SL", "color": "#d02d3c"}]
+    if ema:
+        out.append({"price": ema, "title": "10 EMA (exit below)" if p else "10 EMA", "color": "#b45309"})
+    return out
+
+
+def fresh_call_lines(u: dict) -> list[dict]:
+    """The 10★ trade on its call's chart: the buy, and the stop estimated in premium (entry - DELTA x the NIFTY points to the red low, ~)."""
+    p = u.get("position")
+    if not p:
+        return []
+    sl = round(max(p["entry"] - DELTA * ((p.get("nifty_entry") or p["stop"]) - p["stop"]), 0.05), 2)
+    return [{"price": p["entry"], "title": f"BUY {p['lots']} lots ({p['qty']})", "color": "#2563eb"},
+            {"price": sl, "title": "SL ~ (NIFTY red low)", "color": "#d02d3c"}]
 
 
 def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
@@ -839,5 +1306,7 @@ def view(st: dict, u: dict, runner: Runner | None, today: dt.date) -> dict:
             "greens": sig.get("greens", 0) if sig.get("day") == today.isoformat() else 0, "setup": plan, "position": pos,
             "trades": trades[:200], "booked": round(sum(t["pnl"] for t in trades), 2), "wins": sum(1 for t in trades if t["pnl"] > 0), "count": len(trades),
             "signal_log": (sig.get("log") or [])[:60], "log": u.get("log", [])[:100],
-            "rules": {"min_greens": MIN_GREENS, "rr": RR, "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M"), "delta": 1.0},
+            "rules": {"min_greens": MIN_GREENS, "rr": RR, "last_entry": LAST_ENTRY.strftime("%H:%M"), "exit_at": EXIT_AT.strftime("%H:%M"), "delta": 1.0,
+                      "fresh": {"tf": FRESH_TF, "greens": FRESH_GREENS, "adx_n": ADX_N, "adx_max": ADX_MAX, "vol_mult": VOL_MULT, "vol_base": VOL_BASE,
+                                "ema": EMA_N, "delta": DELTA}},
             "watch": (sig.get("watch") or {}).get("symbol") if sig.get("day") == today.isoformat() else None}

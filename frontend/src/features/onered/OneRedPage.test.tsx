@@ -20,7 +20,10 @@ const DATA = {
     nifty_exit: 25_409.2, lots: 129, qty: 8_385, why: 'STOP', pnl: -101_458, premium_rs: 1_747_015, risk_rs: 99_362, stop: 196.5, level: 0 }],
   booked: -101_458, wins: 0, count: 1, signal_log: [{ t: '2026-12-24 10:06:00', msg: 'setup: NIFTY29DEC2625400CE red candle 10:03' }], log: [],
   rules: { min_greens: 1, rr: 1.5, last_entry: '15:00', exit_at: '15:15', delta: 1 }, watch: 'NIFTY29DEC2625400CE',
-  compare: { since: '2026-12-21', rows: [row(3), row(5), row(15)] },
+  compare: { since: '2026-12-21', rows: [row(3), row(5), row(15), { ...row(10), greens: 0,
+    setup: { t: '2026-12-24 11:24', high: 25_431.5, low: 25_402 },
+    fresh: { adx: 16.4, ema: 25_418.2, vol_x: 1.8, red_adx: 15.2, pending: null, nifty_entry: null, why: null,
+      log: [{ t: '2026-12-24 11:27:01', msg: '10★ setup armed: red 11:24, ADX(14) 15.2, rally volume 1.80x the 20 candles before it' }], book_log: [] } }] },
 }
 const CHART = { call: { symbol: 'NIFTY29DEC2625400CE', strike: 25_400, expiry: '2026-12-29' }, candles: [], entry: null, ltp: 201.5, held: false, source: 'Angel One',
   lines: [{ price: 205, title: 'BUY above', color: '#2563eb' }], nifty: { candles: [], lines: [] }, tf: 3 }
@@ -47,5 +50,17 @@ describe('One Red, back in the menu with its old rules (owner, 24 Dec 2026: "sid
     await waitFor(() => expect(calls.some((c) => c.url.includes('/api/one-red/chart?tf=3'))).toBe(true))
     fireEvent.click(screen.getByRole('button', { name: 'Switch OFF' }))
     await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.includes('/api/one-red/settings') && c.body === JSON.stringify({ enabled: false }))).toBe(true))
+  })
+
+  it('the 10★ tab shows its rules, what they read now and its own 3-minute charts (owner, 24 Dec 2026)', async () => {
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><OneRedPage /></QueryClientProvider>)
+    await screen.findByRole('heading', { name: 'One Red · NIFTY ATM Call · PAPER' })
+    expect(screen.queryByRole('heading', { name: /10★ Fresh trend/ })).toBeNull()
+    fireEvent.click(screen.getAllByRole('button', { name: '10★' })[0])
+    expect(await screen.findByRole('heading', { name: '10★ Fresh trend · NIFTY 3-min · PAPER' })).toBeInTheDocument()
+    expect(screen.getByText(/ADX\(14\) below 20/)).toBeInTheDocument()
+    expect(screen.getByText(/ARMED · red 11:24 · BUY on a 3-min close above 25,431.5 · SL NIFTY 25,402/)).toBeInTheDocument()
+    expect(screen.getByText('History (paper) · 10★')).toBeInTheDocument()
+    await waitFor(() => expect(calls.some((c) => c.url.includes('/api/one-red/chart?tf=10'))).toBe(true))
   })
 })

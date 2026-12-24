@@ -601,18 +601,21 @@ async def one_red_view(request: Request):
 @app.get("/api/one-red/chart")
 async def one_red_chart(request: Request, tf: int = 3):
     """One Red: the ATM call's chart (the person's open call, else today's watched ATM call) and NIFTY's, in 1, 3, 5 or 15-minute candles. 5 and 15
-    show that timeframe's own book: its call, its trade's lines or its setup (owner, 19 Dec 2026: "5 minute rahe toh waha par uska atm ka chart or index")."""
+    show that timeframe's own book: its call, its trade's lines or its setup (owner, 19 Dec 2026: "5 minute rahe toh waha par uska atm ka chart or index").
+    tf 10 is the 10★ book (24 Dec 2026): 3-minute charts, its own trade, and its lines on NIFTY (where its rules are read) with the 10 EMA."""
     from app import data_source, one_red
     from app.paper_trading.engine import now_ist
     me = _logged_in(request)
     async with _one_red_lock():
         st = one_red.load_state()
         u = one_red.user_state(st, me["id"])
-        tf = tf if tf in (1, 3, 5, 15) else 3
+        tf = tf if tf in (1, 3, 5, 15, one_red.FRESH) else 3
+        fresh = tf == one_red.FRESH
+        book_tf, tf = tf, (one_red.FRESH_TF if fresh else tf)          # tf from here on: the candle size of the charts
         today = now_ist().date()
-        if tf in (5, 15):
-            sig = one_red.signal_of(st, tf)
-            u = one_red.book(st, me["id"], tf)                # that timeframe's own trade and setup
+        if book_tf in (5, 15, one_red.FRESH):
+            sig = one_red.signal_of(st, book_tf)
+            u = one_red.book(st, me["id"], book_tf)           # that book's own trade and setup
             watch = sig.get("watch") if sig.get("day") == today.isoformat() else None
         else:
             sig, watch = None, None
@@ -632,9 +635,9 @@ async def one_red_chart(request: Request, tf: int = 3):
         hist = one_red.history_now(("nifty", sahi, tf, today), (lambda: one_red.sahi_index_candles(engine, tf, today)) if sahi
                                    else (lambda: one_red.angel_candles(getattr(engine, "angel", None), one_red.TOKEN, tf, today, exch="NSE")))
         out["nifty"] = {"candles": one_red.merge_live(hist or [], live_n, one_red_runner.ltp() if one_red_runner is not None else None),
-                        "lines": one_red.nifty_lines(st, u, today)}
-        out["lines"] = one_red.call_lines(st, u, out.get("ltp"), today, sig)
-        out["tf"] = tf
+                        "lines": one_red.fresh_nifty_lines(sig, u, one_red_runner, today) if fresh else one_red.nifty_lines(st, u, today)}
+        out["lines"] = one_red.fresh_call_lines(u) if fresh else one_red.call_lines(st, u, out.get("ltp"), today, sig)
+        out["tf"] = book_tf
         return fast_json.response(out)
 
 
