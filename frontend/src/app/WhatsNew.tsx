@@ -6,6 +6,15 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-24-rsi-heikin-ashi',
+    title: "What's new",
+    items: [
+      'New in the menu: "RSI Heikin Ashi", a NIFTY 3-minute paper algo. The candles are Heikin Ashi without wicks, and every level is read on the candle body. RSI(28) with 30 / 70; near counts too (32 / 68).',
+      'CALL: RSI oversold, then a LOW, then a HIGH, a small pullback, and NIFTY trading above that HIGH buys the ATM call at once. Stop = the LOW. PUT is the mirror: overbought, HIGH, LOW, a bounce, a break of the LOW buys the ATM put. Stop = the HIGH.',
+      '70% is sold at 1:1.15; the rest keeps the original stop until the stop or 15:15. 1% risk of Rs 1 crore, one trade at a time, no entry after 15:00. Paper only.',
+    ],
+  },
+  {
     id: '2026-12-24-one-red-10-star',
     title: "What's new",
     items: [
