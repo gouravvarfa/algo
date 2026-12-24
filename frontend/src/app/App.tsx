@@ -20,6 +20,7 @@ const AutoStocksPage = lazy(() => import('../features/autostocks/AutoStocksPage'
 const HedgePage = lazy(() => import('../features/hedge/HedgePage'))
 const ChannelPage = lazy(() => import('../features/channel/ChannelPage'))
 const ExpiryBreakPage = lazy(() => import('../features/channel/ExpiryBreakPage'))
+const OneRedPage = lazy(() => import('../features/onered/OneRedPage'))
 const UsersPage = lazy(() => import('../features/admin/UsersPage'))
 const ViewAsPage = lazy(() => import('../features/admin/ViewAsPage'))
 const AuditPage = lazy(() => import('../features/admin/AuditPage'))
@@ -82,6 +83,7 @@ export function App() {
         <Route path="/weekly-hedge" element={<Guard><HedgePage /></Guard>} />
         <Route path="/channel-break" element={<Guard><ChannelPage /></Guard>} />
         <Route path="/expiry-break" element={<Guard><ExpiryBreakPage /></Guard>} />
+        <Route path="/one-red" element={<Guard><OneRedPage /></Guard>} />
         <Route path="/account" element={<Guard><AccountPage /></Guard>} />
         <Route path="*" element={<Navigate to="/top-bottom" replace />} />
       </Route>

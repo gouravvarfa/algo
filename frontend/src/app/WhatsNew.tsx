@@ -6,6 +6,15 @@ import { useEffect, useRef, useState } from 'react'
  * put its note at the TOP of NOTES with a new id; the older ones stay as the record. */
 export const NOTES: { id: string; title: string; items: string[] }[] = [
   {
+    id: '2026-12-24-one-red-back',
+    title: "What's new",
+    items: [
+      'One Red is back in the menu, with its old rules: on the NIFTY ATM call\'s own premium chart, 1+ green candles, then one red: BUY that call when its premium trades above the red high.',
+      'Stop = the red low. Trailing: at 1:1.5 the stop locks at 1:1.5, then 1:2, 1:3 and on. No-follow rule kept. No entry after 15:00, out at 15:15.',
+      'The 3, 5 and 15-minute books run side by side, 1% risk of Rs 1 crore. Its old trades are kept. Channel Break and Expiry Break stay as they are. Paper only.',
+    ],
+  },
+  {
     id: '2026-12-23-expiry-break',
     title: "What's new",
     items: [
