@@ -82,19 +82,23 @@ function HaChart({ d }: { d?: ChartData }) {
     <div ref={rhost} style={{ height: 170 }} /></>
 }
 
-/** The ATM call's or put's own 3-minute premium chart, Heikin Ashi bodies (the open option of that side while a trade is held). */
+/** The ATM call's or put's own 3-minute premium chart, Heikin Ashi bodies (the open option of that side while a trade is held), laid out
+ * as Channel Break's option charts (owner, 24 Dec 2026: "option chart esa dikhna chahiye", under the NIFTY chart). */
 function OptChart({ side }: { side: 'CE' | 'PE' }) {
   const q = useQuery({ queryKey: ['rsi-ha-opt', side], queryFn: () => get<OptData>(`/api/rsi-ha/option?side=${side}`), refetchInterval: 2_000, retry: 1 })
-  const d = q.data, call = side === 'CE'
+  const d = q.data, call = side === 'CE', o = d?.option
   return (
-    <div className="card">
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <h3 style={{ margin: 0 }}><Tag text={`OPTION · ${call ? 'CALL' : 'PUT'} · 3 MIN · HEIKIN ASHI`} bg={call ? '#15803d' : '#b91c1c'} />
-          {d?.option ? `${d.option.held ? 'Open' : 'ATM'} ${d.option.symbol}` : `ATM ${call ? 'call' : 'put'}`}{d?.ltp != null ? ` · ${num(d.ltp)}` : ''}</h3>
-        <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown tf={3} /><span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span></span>
+    <div className="card" style={{ margin: 0 }}>
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div className="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Tag text={`${call ? 'CALL' : 'PUT'} · 3 MIN`} bg={call ? '#15803d' : '#b91c1c'} />
+          <b style={{ fontSize: 17 }}>{o ? `${call ? 'CALL' : 'PUT'} ${num(o.strike)}` : `ATM ${call ? 'CALL' : 'PUT'}`}</b>
+          {o?.held && <span style={{ background: '#fef3c7', color: '#92400e', borderRadius: 999, padding: '2px 10px', fontSize: 12, fontWeight: 700 }}>open trade</span>}
+        </div>
+        <b style={{ fontSize: 17, fontVariantNumeric: 'tabular-nums' }}>{d?.ltp != null ? `₹${d.ltp.toFixed(2)}` : '–'}</b>
       </div>
-      {d && !d.option && <p className="sub">The ATM {call ? 'call' : 'put'} appears in market hours.</p>}
-      <Candles candles={d?.candles ?? []} lines={d?.lines ?? []} fitKey={`${side}-${d?.option?.symbol ?? ''}`} height={300} noWicks last={40} />
+      <div className="sub" style={{ marginTop: 4 }}>{o ? `${o.held ? 'the option bought' : 'ATM'} · ${o.symbol} · Heikin Ashi, no wicks` : `the ATM ${call ? 'call' : 'put'} appears in market hours`}{d?.source ? ` · ${d.source}` : ''}</div>
+      <Candles candles={d?.candles ?? []} lines={d?.lines ?? []} fitKey={`${side}-${o?.symbol ?? ''}`} height={300} noWicks last={40} />
     </div>
   )
 }
@@ -236,8 +240,10 @@ export default function RsiHaPage() {
         <HaChart d={ch.data} />
       </div>
 
-      <OptChart side="CE" />
-      <OptChart side="PE" />
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16, marginBottom: 16 }}>
+        <OptChart side="CE" />
+        <OptChart side="PE" />
+      </div>
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>History (paper)</h3>
