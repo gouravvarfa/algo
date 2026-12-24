@@ -74,7 +74,7 @@ function HaChart({ d }: { d?: ChartData }) {
     if (!fitted.current && d.candles.length) {
       fitted.current = true
       const n = d.candles.length
-      charts.current[0]?.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 110), to: n + 4 })
+      charts.current[0]?.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 40), to: n + 3 })   // zoomed in (owner: "chart zoom in me hi rahna chahiy")
     }
   }, [d])
 
@@ -94,7 +94,7 @@ function OptChart({ side }: { side: 'CE' | 'PE' }) {
         <span className="row" style={{ gap: 8, alignItems: 'center' }}><Countdown tf={3} /><span className="sub">3 min · live{d?.source ? ` · ${d.source}` : ''}</span></span>
       </div>
       {d && !d.option && <p className="sub">The ATM {call ? 'call' : 'put'} appears in market hours.</p>}
-      <Candles candles={d?.candles ?? []} lines={d?.lines ?? []} fitKey={`${side}-${d?.option?.symbol ?? ''}`} height={300} noWicks />
+      <Candles candles={d?.candles ?? []} lines={d?.lines ?? []} fitKey={`${side}-${d?.option?.symbol ?? ''}`} height={300} noWicks last={40} />
     </div>
   )
 }

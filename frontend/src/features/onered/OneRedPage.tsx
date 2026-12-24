@@ -54,7 +54,7 @@ export function Tag({ text, bg }: { text: string; bg: string }) {
 }
 
 /** One live candle chart with price lines (the lines are redrawn on every refresh; the view is fitted when `fitKey` changes). */
-export function Candles({ candles, lines, fitKey, height, noWicks = false }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number; noWicks?: boolean }) {
+export function Candles({ candles, lines, fitKey, height, noWicks = false, last }: { candles: Candle[]; lines: Line[]; fitKey: string; height: number; noWicks?: boolean; last?: number }) {
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -88,7 +88,11 @@ export function Candles({ candles, lines, fitKey, height, noWicks = false }: { c
     const s = series.current
     if (!s) return
     s.setData(candles.map((x) => ({ ...x, time: x.time as UTCTimestamp })))
-    if (fitKey !== key.current && candles.length) { key.current = fitKey; chart.current?.timeScale().fitContent() }
+    if (fitKey !== key.current && candles.length) {
+      key.current = fitKey
+      if (last) chart.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, candles.length - last), to: candles.length + 3 })   // zoomed in on the newest candles
+      else chart.current?.timeScale().fitContent()
+    }
     prices.current = lines.map((l) => l.price)
     pls.current.forEach((pl) => s.removePriceLine(pl))
     pls.current = lines.map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: l.title }))
