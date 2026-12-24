@@ -28,7 +28,7 @@ interface Compare { since: string; rows: CmpRow[] }
 
 /** The books on the page: 3 / 5 / 15-minute One Red and the 10★ Fresh trend book (key 10, on NIFTY's 3-minute candles). */
 export const FRESH = 10
-const BOOKS = [3, 5, 15, FRESH]
+const BOOKS = [3, 5, 15]                 // the One Red tab's books; 10★ has its own tab (owner, 24 Dec 2026: "10 * ko alag tab me kardo")
 const label = (x: number) => (x === FRESH ? '10★' : `${x} min`)
 const candleOf = (x: number) => (x === FRESH ? 3 : x)
 
@@ -99,7 +99,7 @@ export function Candles({ candles, lines, fitKey, height }: { candles: Candle[];
 
 /** The ATM call (the open call while a trade is held) and NIFTY, 3-minute, live: the day's candles from the person's data source (Sahi or
  * Angel One) with the ticks moving the newest candle every 2 seconds; the lots, the buy price, the stop and the next level drawn as lines. */
-function Charts({ tf, setTf, compare, rules, riskPct }: { tf: number; setTf: (x: number) => void; compare?: Compare; rules?: FreshRules; riskPct: number }) {
+function Charts({ tf, setTf, compare, books }: { tf: number; setTf: (x: number) => void; compare?: Compare; books: number[] }) {
   const q = useQuery({ queryKey: ['one-red-chart', tf], queryFn: () => get<ChartData>(`/api/one-red/chart?tf=${tf}`), refetchInterval: 2_000, retry: 1 })
   const d = q.data
   const row = compare?.rows.find((r) => r.tf === tf)
@@ -111,7 +111,7 @@ function Charts({ tf, setTf, compare, rules, riskPct }: { tf: number; setTf: (x:
       <div className="card" style={{ paddingBottom: 10 }}>
         <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <b>Charts of:</b>
-          {BOOKS.map((x) => <button key={x} className={x === tf ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{label(x)}</button>)}
+          {books.length > 1 ? books.map((x) => <button key={x} className={x === tf ? 'btn primary' : 'btn'} onClick={() => setTf(x)}>{label(x)}</button>) : <b>{label(tf)}</b>}
           {row && <span className="sub">
             {row.position ? <>OPEN {row.position.symbol} {row.position.lots} lots @ {num(row.position.entry)} · SL {fresh ? 'NIFTY ' : ''}{num(row.position.stop)}{row.position.lock ? ` (${row.position.lock} locked)` : ''}{fresh ? ` · out below the 10 EMA ${num(row.fresh?.ema)}` : ''} · <b style={{ color: tone(row.position.open_pnl) }}>{rs(row.position.open_pnl)}</b></>
               : row.setup ? <>Setup {row.setup.t.slice(11)}: BUY {fresh ? 'on a 3-min close above' : 'above'} {num(row.setup.high)}, SL {fresh ? 'NIFTY ' : ''}{num(row.setup.low)}</>
@@ -120,7 +120,6 @@ function Charts({ tf, setTf, compare, rules, riskPct }: { tf: number; setTf: (x:
             {` · ${row.count} trades · net ${rs(row.net)}`}</span>}
         </div>
       </div>
-      {fresh && <FreshCard row={row} rules={rules} riskPct={riskPct} />}
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <h3 style={{ margin: 0 }}><Tag text={`OPTION · CALL PREMIUM · ${ctf} MIN${fresh ? ' · 10★' : ''}`} bg="#7c3aed" />{d?.call ? `Trade chart (entry, SL${fresh ? '' : ', levels'}) · ${d.held ? 'open call' : 'ATM call'} ${d.call.symbol}` : 'Option chart · ATM call'}{d?.ltp != null ? ` · ${d.ltp.toFixed(2)}` : ''}
@@ -224,13 +223,57 @@ export default function OneRedPage() {
   const [cap, setCap] = useState('')
   const [risk, setRisk] = useState('')
   const [tf, setTf] = useState(3)
+  const [tab, setTab] = useState<'one' | 'fresh'>('one')
   const d = q.data
   if (q.isError) return <div className="page"><div className="card"><h2>One Red</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const s = d.setup, p = d.position
+  const tabs = (
+    <div className="row" style={{ gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+      <button className={tab === 'one' ? 'btn primary' : 'btn'} onClick={() => setTab('one')}>One Red · 3 / 5 / 15 min</button>
+      <button className={tab === 'fresh' ? 'btn primary' : 'btn'} onClick={() => setTab('fresh')}>10★ Fresh trend</button>
+    </div>
+  )
+  if (tab === 'fresh') {
+    const row = d.compare?.rows.find((r) => r.tf === FRESH)
+    const fp = row?.position
+    return (
+      <div className="page">
+        {tabs}
+        <div className="row" style={{ gap: 24, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
+          <div><div className="sub">NIFTY</div><b style={{ fontSize: 20 }}>{num(d.nifty)}</b></div>
+          <div><div className="sub">10★ trades / wins</div><b>{row?.count ?? 0} / {row?.wins ?? 0}</b></div>
+          <div><div className="sub">10★ net (after est. costs)</div><b style={{ color: tone(row?.net) }}>{rs(row?.net ?? 0)}</b></div>
+          <div><div className="sub">Status (one switch for all One Red books)</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
+          <div><div className="sub">Capital · risk</div><b>{rs(d.capital)} · {d.risk_pct}%</b></div>
+        </div>
+        <FreshCard row={row} rules={d.rules.fresh} riskPct={d.risk_pct} />
+        <Charts tf={FRESH} setTf={setTf} compare={d.compare} books={[]} />
+        {fp && (
+          <div className="card">
+            <h3 style={{ marginTop: 0 }}>Open 10★ trade (paper)</h3>
+            <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
+              <div><div className="sub">Call</div><b>{fp.symbol}</b></div>
+              <div><div className="sub">Bought</div><b>{fp.entered.slice(11, 16)} @ {num(fp.entry)}</b></div>
+              <div><div className="sub">Now</div><b>{num(fp.ltp)}</b></div>
+              <div><div className="sub">Lots (qty)</div><b>{fp.lots} ({fp.qty})</b></div>
+              <div><div className="sub">Stop (NIFTY red low)</div><b style={{ color: 'var(--danger)' }}>{num(fp.stop)}</b></div>
+              <div><div className="sub">Out below the 10 EMA</div><b>{num(row?.fresh?.ema)}</b></div>
+              <div><div className="sub">Open P&amp;L</div><b style={{ fontSize: 20, color: tone(fp.open_pnl) }}>{rs(fp.open_pnl)}</b></div>
+            </div>
+          </div>
+        )}
+        <div className="card">
+          <h3 style={{ margin: 0 }}>History (paper) · 10★</h3>
+          <BookHistory row={row} tf={FRESH} />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="page">
+      {tabs}
       <div className="card" style={{ borderLeft: '4px solid var(--danger)' }}>
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
@@ -239,7 +282,7 @@ export default function OneRedPage() {
               stop = red low (premium) · trailing: at 1:1.5 the stop locks at 1:1.5, then 1:2, 1:3, 1:4 … · no follow-through: only the candle right after the red may enter, and it must open above the red low and not go more than 1 point below it · no entry after {d.rules.last_entry}, exit {d.rules.exit_at} ·
               lots = {d.risk_pct}% of capital ÷ (stop premium points × lot) · only the ATM call is bought, never a future</div>
             <div className="sub" style={{ marginTop: 4 }}>Also running, each with its own paper book: the same rules on 5 and 15-min candles, and <b>10★ Fresh trend</b> on NIFTY's
-              3-min candles (3+ greens then a red, ADX below 20, rally volume 1.5×, entry on a close above, out below the 10 EMA): pick it in the chart tabs below.</div>
+              3-min candles (3+ greens then a red, ADX below 20, rally volume 1.5×, entry on a close above, out below the 10 EMA): its own tab "10★ Fresh trend" above.</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
@@ -280,7 +323,7 @@ export default function OneRedPage() {
         )}
       </div>
 
-      <Charts tf={tf} setTf={setTf} compare={d.compare} rules={d.rules.fresh} riskPct={d.risk_pct} />
+      <Charts tf={tf} setTf={setTf} compare={d.compare} books={BOOKS} />
 
       {p && (
         <div className="card">

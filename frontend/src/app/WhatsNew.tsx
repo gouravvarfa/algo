@@ -9,7 +9,7 @@ export const NOTES: { id: string; title: string; items: string[] }[] = [
     id: '2026-12-24-one-red-10-star',
     title: "What's new",
     items: [
-      'One Red has a new paper book: 10★ Fresh trend (the "10★" tab). It reads NIFTY\'s 3-minute candles: 3+ greens, then a red, with ADX below 20 and the rally\'s volume 1.5× the 20 candles before it.',
+      'One Red has a new paper book with its own tab on the One Red page: "10★ Fresh trend", with its own trades and result. It reads NIFTY\'s 3-minute candles: 3+ greens, then a red, with ADX below 20 and the rally\'s volume 1.5× the 20 candles before it.',
       'Entry when a 3-minute candle closes above the red high: it buys the ATM call. Stop: NIFTY below the red low. Exit: a 3-minute close below the 10 EMA. No entry after 15:00, out at 15:15.',
       'It has its own trades and P&L, at 1% risk of Rs 1 crore. The 3, 5 and 15-minute books stay as they are. Paper only.',
     ],
