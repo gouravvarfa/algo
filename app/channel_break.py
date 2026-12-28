@@ -1548,6 +1548,56 @@ class Runner:
         u["position"] = None
         note(u, f"EXIT {why}: SELL {p['symbol']} @ {fill:,.2f} ({pts:+,.2f}), Rs {tr['pnl']:+,.0f}" + (f"; future {fut:,.2f}" if fut else ""), now)
 
+    # ---- manual entry (owner, 28 Dec 2026: "paper par order lo trend ke break se ... manually"): one paper order at the live price,
+    #      as if a break to `side` just happened, into THIS person's Option Buying and Option Selling books. No auto-rule changes.
+    def _manual_stop(self, side: str, fut: float) -> float:
+        lv = [x["price"] for x in levels(self.hist15)] if self.hist15 else []
+        pad = max(atr(self.hist15) if self.hist15 else 0.0, 20.0)
+        if side == "PUT":
+            above = [p for p in lv if p > fut + 2]
+            return round((min(above) if above else fut + pad) + 1, 2)
+        below = [p for p in lv if p < fut - 2]
+        return round((max(below) if below else fut - pad) - 1, 2)
+
+    def manual_break(self, u: dict, now: dt.datetime, side: str) -> dict:
+        """Place one manual paper trade for person `u` at the live future price, both books. Returns a small summary for the caller."""
+        today = now.date()
+        if self._day != today:
+            return {"ok": False, "why": "today's contracts are not loaded yet"}
+        fut = self.live_ltp(self._fut_tok, today)
+        if fut is None:
+            return {"ok": False, "why": f"no live future price on {self.src.label}"}
+        fut = round(fut, 2)
+        stop = self._manual_stop(side, fut)
+        r = abs(fut - stop)
+        target = round(fut - RR * r if side == "PUT" else fut + RR * r, 2)
+        br = {"t": now, "side": side, "entry": fut, "stop": stop, "target": target,
+              "upper": fut, "lower": fut, "start": now, "slope": 0.0}
+        s = {"kind": "MANUAL", "t": _key(now), "mirror": False, "state": "watching"}
+        out = {"ok": True, "side": side, "entry": fut, "stop": stop, "target": target, "buy": None, "sell": None}
+        if u.get("position") and u["position"].get("src", ANGEL) == self.source:
+            out["buy"] = "a trade is already open"
+        else:
+            opt = self.option_now(side, today)
+            if opt is None:
+                out["buy"] = "no live ATM option price"
+            else:
+                before = u.get("position")
+                self._open(u, now, s, br, opt)
+                out["buy"] = f"BUY {opt['symbol']} @ {opt['ltp']:,.2f}" if u.get("position") is not before else "size < 1 lot"
+        sb = sell_book(u)
+        if sb.get("position") and sb["position"].get("src", ANGEL) == self.source:
+            out["sell"] = "a trade is already open"
+        else:
+            sp = self.spread_now(side, today)
+            if sp is None:
+                out["sell"] = "no live price of the option to sell or its hedge"
+            else:
+                out["sell"] = "opened" if self._open_sell(sb, u, now, s, br, sp) else "size < 1 lot"
+        note(self.book.state().setdefault("signal", {}), f"MANUAL {side} at {fut:,.2f} (owner): buy={out['buy']}, sell={out['sell']}", now)
+        self.book.save()
+        return out
+
     # ---- Option Selling (rule 7)
     def spread_now(self, side: str, today: dt.date) -> dict | None:
         """The directional hedge for a break to `side` at live prices, from memory: CALL (up) -> SELL the PUT one strike under the ATM + BUY

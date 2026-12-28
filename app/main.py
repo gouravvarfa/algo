@@ -577,6 +577,22 @@ async def channel_settings(body: ChannelSettings, request: Request):
     return cb.view(st, u, cb.runner_for(me["id"]), now, book=book)
 
 
+@app.get("/api/channel-break/manual")
+@app.post("/api/channel-break/manual")
+async def channel_manual(request: Request, side: str = "PUT"):
+    """Owner's one-off manual paper entry at the live price (both books), on the person's own runner. No auto-rule change.
+    GET too, so the owner can fire it from a tapped link in their logged-in browser."""
+    me = _logged_in(request)
+    from app import channel_break as cb
+    from app.paper_trading.engine import now_ist
+    side = "PUT" if str(side).upper() not in ("CALL", "CE") else "CALL"
+    r = cb.runner_for(me["id"])
+    if r is None:
+        return {"ok": False, "why": "no runner for this person"}
+    u = cb.user_state(cb.BOOK.state(), me["id"])
+    return r.manual_break(u, now_ist(), side)
+
+
 class OneRedSettings(BaseModel):
     enabled: bool | None = None
     capital: float | None = None

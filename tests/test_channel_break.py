@@ -865,3 +865,18 @@ def test_a_failure_in_expiry_break_never_stops_channel_breaks_own_books(tmp_path
     assert a["position"] is None and a["trades"][0]["why"] == "STOP"        # ... Option Buying's trade still leaves at its stop
     r._pin(D)                                                               # and the strikes are still kept live
     assert "C200" in r.src.pinned
+
+
+def test_manual_break_opens_a_paper_trade_at_the_live_price(tmp_path):
+    r, feed = _runner(tmp_path)                                              # fut 25xx-like here: strikes are 100..300, spot from F
+    r.hist15 = [{"t": T(9, 30), "open": 240.0, "high": 260.0, "low": 230.0, "close": 250.0}]
+    feed.push("F", 226.0, T(10, 0))                                          # live future price = the entry
+    feed.push("P250", 42.5, T(10, 0))                                        # nearest PE to the spot has a price
+    st = _state()
+    u = cb.user_state(st, "a")
+    out = r.manual_break(u, T(10, 0, s=1), "PUT")
+    assert out["ok"] and out["side"] == "PUT" and out["entry"] == 226.0
+    assert out["stop"] > 226.0 and out["target"] < 226.0                    # PUT: stop above, target below (1:1.5)
+    assert abs((226.0 - out["target"]) - 1.5 * (out["stop"] - 226.0)) < 0.1
+    assert u["position"] is not None and u["position"]["symbol"] == "NIFTY 250 PE" and u["position"]["side"] == "PUT"
+    assert u["position"]["entry"] == 42.5 and u["position"]["stop"] == out["stop"]
