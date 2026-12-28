@@ -392,11 +392,8 @@ export function Content({ book }: { book: Book }) {
     : p.target != null ? { price: p.target, title: `target 1:${d.rules.rr}`, color: '#0a8a58', dash: true } : null
   const tradeLines: Line[] = p ? [{ price: p.fut_entry, title: sp ? `SELL ${sp.type === 'PE' ? 'PUT' : 'CALL'} ${p.lots} lots` : `${p.side} ${p.lots} lots`, color: '#2563eb', dash: true },
     { price: p.stop, title: ep?.trailing ? 'SL (trailing)' : 'SL', color: '#6b7280', dash: true }, ...(goal ? [goal] : [])] : []
-  for (const c of d.live_channels ?? []) {
-    const from = ts(c.start), to = ts(c.t) + 180 * 6, m = (to - from) / 180
-    const atEnd = (v: number) => v + c.slope * 6
-    segs.push({ from, to, a: c.upper - c.slope * (m - 6), b: atEnd(c.upper), color: '#f59e0b' }, { from, to, a: c.lower - c.slope * (m - 6), b: atEnd(c.lower), color: '#f59e0b' })
-  }
+  // the watching setup's projected orange channel is no longer drawn (owner, 28 Dec 2026: "yah yellow trend line jo bdi bani thi usse hatao"):
+  // only each break's own channel on its real candles (purple / grey, below) stays
   // every break of the day with its own channel (owner, 23 Dec 2026: "trend channel ke andar hi liya usne": only the newest break's channel
   // was drawn, a later setup's, and the trade sat inside it): the channel the trade came from purple, the others grey, an arrow on each
   // break candle (ENTRY where this tab traded)
@@ -512,7 +509,7 @@ export function Content({ book }: { book: Book }) {
       </div>
 
       <div className="card">
-        <h3 style={{ margin: 0 }}>3 minute · today · {(d.live_channels ?? []).length ? `watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')} (orange)` : 'a channel appears when a setup is watched'}{shown?.break ? ` · ${took(shown) ? 'the trade\'s channel' : 'break'} ${shown.kind} ${shown.break.t.slice(11)} (purple)${brks.length > 1 ? ', other breaks grey' : ''}` : ''}</h3>
+        <h3 style={{ margin: 0 }}>3 minute · today{(d.live_channels ?? []).length ? ` · watching ${(d.live_channels ?? []).map((c) => c.kind).join(', ')}` : ''}{shown?.break ? ` · ${took(shown) ? 'the trade\'s channel' : 'break'} ${shown.kind} ${shown.break.t.slice(11)} (purple)${brks.length > 1 ? ', other breaks grey' : ''}` : ''}</h3>
         <p className="sub" style={{ margin: '4px 0 0' }}>15-minute support (green) / resistance (red) lines drawn here too{above || below ? `: nearest ${below ? `S1 ${num(below.price)}` : ''}${above && below ? ' · ' : ''}${above ? `R1 ${num(above.price)}` : ''}` : ''}</p>
         <Chart candles={d.candles3} lines={[...srLines, ...tradeLines]} fit={[...tradeLines.map((l) => l.price), ...(above ? [above.price] : []), ...(below ? [below.price] : [])]} segs={segs} marks={marks} fitKey="c3" height={360} spec={futSpec} step={180} start="sameDay" bars={125} right={8} />
       </div>

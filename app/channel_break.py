@@ -77,6 +77,7 @@ SESSION_OPEN, LAST_BREAK, EXIT_AT, SESSION_CLOSE = dt.time(9, 15), dt.time(14, 3
 ANGEL, SAHI = "angel", "sahi"
 POLL_SECONDS = 1.0             # the loop wakes on every tick of the future; with no tick, once a second (exits at 15:15 etc.)
 FRESH_SECONDS = 10.0           # a break is traded only when seen within this many seconds of its candle's close
+HEADROOM = 12.0                # fake-breakout guard (owner, 28 Dec 2026): skip a break with a 15-minute S/R line this few points ahead of it
 ENTRY_TICK_AGE = 15.0          # the option price an entry is filled at is at most this old
 EXIT_TICK_AGE = 60.0           # the future / option price an exit is read or filled at is at most this old
 GAP_SECONDS = 10.0             # no tick of the future for this long inside the session = the live minutes may have a hole
@@ -1360,6 +1361,11 @@ class Runner:
                 s["state"] = s["sell_state"] = s["exp_state"] = f"missed: seen {late:.0f} s after the candle closed"
                 note(sig, f"{what}; not traded: seen {late:.0f} s late", now)
                 continue
+            room = self._headroom(br)                                          # fake-breakout guard: no room to a 15-minute S/R just ahead
+            if room is not None:
+                s["state"] = s["sell_state"] = s["exp_state"] = f"{side} break skipped: a 15-min level only {room:.1f} pts ahead"
+                note(sig, f"{what}; not taken: a 15-minute S/R is only {room:.1f} points ahead (needs {HEADROOM:g}) -> likely a fake breakout", now)
+                continue
             self._buy_entry(sig, s, br, what, users, now, today, late, t0)     # Option Buying first: its decision time is as before
             self._sell_entry(sig, s, br, what, users, now, today, t0)          # then Option Selling (rule 7), its own book
             try:
@@ -1368,6 +1374,19 @@ class Runner:
                 s["exp_state"] = "not taken: an error (see the server log)"
                 self._failed("expiry break entry")
         return changed
+
+    def _headroom(self, br: dict) -> float | None:
+        """Fake-breakout guard (owner, 28 Dec 2026: "esa kuch system karo ki fake breakout mile hi na"): the points to the nearest 15-minute
+        S/R line ahead of the break (above a CALL, below a PUT), or None when there is room. A break with a level right in front of it (e.g.
+        28 Dec's up-break into R2, 3 points away) tends to be rejected there -> not taken."""
+        entry = br["entry"]
+        if br["side"] == "CALL":
+            ahead = [x["price"] for x in self.lines if x["price"] > entry + 0.5]
+            room = (min(ahead) - entry) if ahead else None
+        else:
+            ahead = [x["price"] for x in self.lines if x["price"] < entry - 0.5]
+            room = (entry - max(ahead)) if ahead else None
+        return round(room, 2) if room is not None and room < HEADROOM else None
 
     def _buy_entry(self, sig: dict, s: dict, br: dict, what: str, users: list, now: dt.datetime, today: dt.date, late: float, t0: float) -> None:
         """Option Buying: the ATM CALL / PUT for everybody switched on (rules 4-6)."""

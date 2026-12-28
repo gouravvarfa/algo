@@ -880,3 +880,18 @@ def test_manual_break_opens_a_paper_trade_at_the_live_price(tmp_path):
     assert abs((226.0 - out["target"]) - 1.5 * (out["stop"] - 226.0)) < 0.1
     assert u["position"] is not None and u["position"]["symbol"] == "NIFTY 250 PE" and u["position"]["side"] == "PUT"
     assert u["position"]["entry"] == 42.5 and u["position"]["stop"] == out["stop"]
+
+
+def test_headroom_guard_skips_a_break_with_a_level_just_ahead(tmp_path):
+    r, _feed = _runner(tmp_path)
+    # a CALL break at 25,409.90 with R2 only ~3 pts above (28 Dec's fake) -> blocked; with room -> taken
+    br = {"side": "CALL", "entry": 25_409.9}
+    r.lines = [{"price": 25_413.0, "touches": 6}, {"price": 25_300.0, "touches": 4}]
+    assert r._headroom(br) == round(25_413.0 - 25_409.9, 2)                  # 3.1 pts ahead, < HEADROOM -> blocked
+    r.lines = [{"price": 25_450.0, "touches": 6}]                            # 40 pts of room
+    assert r._headroom(br) is None
+    pbr = {"side": "PUT", "entry": 25_320.0}                                 # a down break with S1 just below -> blocked
+    r.lines = [{"price": 25_312.0, "touches": 4}]
+    assert r._headroom(pbr) == 8.0
+    r.lines = []                                                            # no lines -> never blocks
+    assert r._headroom(pbr) is None
