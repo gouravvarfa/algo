@@ -29,6 +29,7 @@ const MAIN: Item[] = [
   { to: '/expiry-break', label: 'Expiry Break', icon: 'flag', tone: 'teal' },
   { to: '/one-red', label: 'One Red', icon: 'chart', tone: 'violet' },
   { to: '/rsi-ha', label: 'RSI Heikin Ashi', icon: 'chart', tone: 'sky' },
+  { to: '/rsi-ha2', label: 'RSI HA v2', icon: 'chart', tone: 'sky' },
   { to: '/positions', label: 'Positions', icon: 'stack', tone: 'purple' },
   { to: '/simulator', label: 'Options Simulator', icon: 'sim', tone: 'sky' },
   { to: '/options-journal', label: 'Options Journal', icon: 'chain', tone: 'orange' },

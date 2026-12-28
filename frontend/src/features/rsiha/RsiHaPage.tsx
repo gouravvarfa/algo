@@ -89,8 +89,8 @@ function HaChart({ d, fitKey, height = 300, showRsi = true }: { d?: ChartData; f
 
 /** The ATM call's or put's own 3-minute premium chart, Heikin Ashi bodies (the open option of that side while a trade is held), laid out
  * as Channel Break's option charts (owner, 24 Dec 2026: "option chart esa dikhna chahiye", under the NIFTY chart). */
-function OptChart({ side }: { side: 'CE' | 'PE' }) {
-  const q = useQuery({ queryKey: ['rsi-ha-opt', side], queryFn: () => get<OptData>(`/api/rsi-ha/option?side=${side}`), refetchInterval: 2_000, retry: 1 })
+function OptChart({ side, base, kp }: { side: 'CE' | 'PE'; base: string; kp: string }) {
+  const q = useQuery({ queryKey: [kp + '-opt', side], queryFn: () => get<OptData>(`${base}/option?side=${side}`), refetchInterval: 2_000, retry: 1 })
   const d = q.data, call = side === 'CE', o = d?.option
   return (
     <div className="card" style={{ margin: 0 }}>
@@ -159,16 +159,16 @@ function Track({ side, s, r }: { side: 'CE' | 'PE'; s: Side; r: Rules }) {
 
 /** RSI Reversal · Heikin Ashi (owner, 24 Dec 2026): NIFTY 3-minute HA + RSI(28); oversold -> LOW -> HIGH -> its break = BUY the ATM call,
  * overbought -> the mirror with the ATM put; 70% out at 1:1.15, the rest on the original stop until 15:15. PAPER only. */
-export default function RsiHaPage() {
+export default function RsiHaPage({ base = '/api/rsi-ha', kp = 'rsi-ha', title = 'RSI Reversal · Heikin Ashi' }: { base?: string; kp?: string; title?: string } = {}) {
   const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['rsi-ha'], queryFn: () => get<RsiHaData>('/api/rsi-ha'), refetchInterval: 3_000, retry: false })
-  const ch = useQuery({ queryKey: ['rsi-ha-chart'], queryFn: () => get<ChartData>('/api/rsi-ha/chart'), refetchInterval: 2_000, retry: 1 })
-  const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post('/api/rsi-ha/settings', b),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['rsi-ha'] }) })
+  const q = useQuery({ queryKey: [kp], queryFn: () => get<RsiHaData>(base), refetchInterval: 3_000, retry: false })
+  const ch = useQuery({ queryKey: [kp + '-chart'], queryFn: () => get<ChartData>(base + '/chart'), refetchInterval: 2_000, retry: 1 })
+  const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number; risk_pct?: number }) => post(base + '/settings', b),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [kp] }) })
   const [cap, setCap] = useState('')
   const [risk, setRisk] = useState('')
   const d = q.data
-  if (q.isError) return <div className="page"><div className="card"><h2>RSI Reversal · Heikin Ashi</h2><p className="sub">Could not load. Please refresh.</p></div></div>
+  if (q.isError) return <div className="page"><div className="card"><h2>{title}</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const r = d.rules, p = d.position
   const zone = d.rsi == null ? undefined : d.rsi <= r.near ? GREEN : d.rsi >= r.near_ob ? RED : undefined
@@ -178,7 +178,7 @@ export default function RsiHaPage() {
       <div className="card" style={{ borderTop: `4px solid ${SKY}` }}>
         <div className="row" style={{ alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
-            <h2 style={{ margin: 0 }}>RSI Reversal · Heikin Ashi · NIFTY {r.tf}-min · PAPER</h2>
+            <h2 style={{ margin: 0 }}>{title} · NIFTY {r.tf}-min · PAPER</h2>
             <div className="sub" style={{ marginTop: 4 }}>NIFTY's RSI({r.rsi}) arms it (≤ {r.near} CALL · ≥ {r.near_ob} PUT); the LOW, the HIGH and the entry are on the ATM CALL's / PUT's own {r.tf}-min premium chart · Heikin Ashi, no wicks: every level is the Heikin Ashi body</div>
           </div>
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
@@ -246,8 +246,8 @@ export default function RsiHaPage() {
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16, marginBottom: 16 }}>
-        <OptChart side="CE" />
-        <OptChart side="PE" />
+        <OptChart side="CE" base={base} kp={kp} />
+        <OptChart side="PE" base={base} kp={kp} />
       </div>
 
       <div className="card">

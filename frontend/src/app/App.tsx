@@ -22,6 +22,7 @@ const ChannelPage = lazy(() => import('../features/channel/ChannelPage'))
 const ExpiryBreakPage = lazy(() => import('../features/channel/ExpiryBreakPage'))
 const OneRedPage = lazy(() => import('../features/onered/OneRedPage'))
 const RsiHaPage = lazy(() => import('../features/rsiha/RsiHaPage'))
+const RsiHa2Page = lazy(() => import('../features/rsiha/RsiHa2Page'))
 const UsersPage = lazy(() => import('../features/admin/UsersPage'))
 const ViewAsPage = lazy(() => import('../features/admin/ViewAsPage'))
 const AuditPage = lazy(() => import('../features/admin/AuditPage'))
@@ -86,6 +87,7 @@ export function App() {
         <Route path="/expiry-break" element={<Guard><ExpiryBreakPage /></Guard>} />
         <Route path="/one-red" element={<Guard><OneRedPage /></Guard>} />
         <Route path="/rsi-ha" element={<Guard><RsiHaPage /></Guard>} />
+        <Route path="/rsi-ha2" element={<Guard><RsiHa2Page /></Guard>} />
         <Route path="/account" element={<Guard><AccountPage /></Guard>} />
         <Route path="*" element={<Navigate to="/top-bottom" replace />} />
       </Route>

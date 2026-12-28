@@ -279,3 +279,14 @@ def test_nifty_chart_has_its_rsi():
     orr, run, st = runner_with({}, _nifty(_rows(y, 40, 25600.0, -6.0)))
     out = r.chart(st, st["users"]["u"], run, D)
     assert out["candles"] and out["rsi"] and all(c["high"] == max(c["open"], c["close"]) for c in out["candles"])
+
+
+def test_rsi_ha2_is_the_v2_profile():
+    import app.rsi_ha2 as r2
+    assert r2.RSI_N == 14 and r2.NEAR == 35.0 and r2.MIN_R == 4.0
+    assert r2.BASIS == "nifty-rsi2"
+    assert str(r2.STATE_PATH).replace("\\", "/").endswith("data/rsi_ha2/state.json")
+    # the min-stop filter is wired into the entry path
+    import inspect
+    src = inspect.getsource(r2.Runner._side if hasattr(r2.Runner, "_side") else r2.Runner)
+    assert "MIN_R" in src
