@@ -16,7 +16,6 @@ const CODE: Record<string, () => Promise<unknown>> = {
   '/expiry-break': () => import('../features/channel/ExpiryBreakPage'),
   '/one-red': () => import('../features/onered/OneRedPage'),
   '/rsi-ha': () => import('../features/rsiha/RsiHaPage'),
-  '/rsi-ha2': () => import('../features/rsiha/RsiHa2Page'),
   '/top-bottom': () => import('../features/topbottom/TopBottomPage'),
   '/auto-stocks': () => import('../features/autostocks/AutoStocksPage'),
 }
@@ -48,12 +47,6 @@ const DATA: Record<string, (qc: QueryClient) => Promise<unknown>> = {
     qc.prefetchQuery({ queryKey: ['rsi-ha-chart'], queryFn: () => get('/api/rsi-ha/chart'), staleTime: 1_000, gcTime: KEEP }),
     qc.prefetchQuery({ queryKey: ['rsi-ha-opt', 'CE'], queryFn: () => get('/api/rsi-ha/option?side=CE'), staleTime: 1_000, gcTime: KEEP }),
     qc.prefetchQuery({ queryKey: ['rsi-ha-opt', 'PE'], queryFn: () => get('/api/rsi-ha/option?side=PE'), staleTime: 1_000, gcTime: KEEP }),
-  ]),
-  '/rsi-ha2': (qc) => Promise.all([
-    qc.prefetchQuery({ queryKey: ['rsi-ha2'], queryFn: () => get('/api/rsi-ha2'), staleTime: 2_000, gcTime: KEEP }),
-    qc.prefetchQuery({ queryKey: ['rsi-ha2-chart'], queryFn: () => get('/api/rsi-ha2/chart'), staleTime: 1_000, gcTime: KEEP }),
-    qc.prefetchQuery({ queryKey: ['rsi-ha2-opt', 'CE'], queryFn: () => get('/api/rsi-ha2/option?side=CE'), staleTime: 1_000, gcTime: KEEP }),
-    qc.prefetchQuery({ queryKey: ['rsi-ha2-opt', 'PE'], queryFn: () => get('/api/rsi-ha2/option?side=PE'), staleTime: 1_000, gcTime: KEEP }),
   ]),
   '/top-bottom': (qc) => topBottom(qc, ownDataSource),
   '/auto-stocks': async (qc) => {

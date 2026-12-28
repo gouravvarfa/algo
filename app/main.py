@@ -35,12 +35,11 @@ hub: live_stream.StreamHub | None = None
 hedge_runner = None                                   # Weekly Hedge (app/hedge.py): paper only
 one_red_runner = None                                 # One Red (app/one_red.py): NIFTY ATM call, 3 / 5 / 15-minute books, paper only
 rsi_ha_runner = None                                  # RSI Reversal · Heikin Ashi (app/rsi_ha.py): NIFTY ATM call / put, paper only
-rsi_ha2_runner = None                                 # RSI HA v2 (app/rsi_ha2.py): RSI 14, arm 35/65, min-stop filter (28 Dec 2026), paper only
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine, hub, hedge_runner, one_red_runner, rsi_ha_runner, rsi_ha2_runner
+    global engine, hub, hedge_runner, one_red_runner, rsi_ha_runner
     from app.ops import logbuffer
     logbuffer.install()                   # the developer's Live logs page reads this copy (the server's logs go to the journal)
     provider = AngelOneProvider()
@@ -91,9 +90,6 @@ async def lifespan(_: FastAPI):
     from app import rsi_ha
     rsi_ha_runner = rsi_ha.Runner(one_red_runner)            # RSI Reversal · Heikin Ashi (24 Dec 2026): reads One Red's NIFTY 3-minute candles (paper only)
     asyncio.create_task(rsi_ha_runner.loop())
-    from app import rsi_ha2
-    rsi_ha2_runner = rsi_ha2.Runner(one_red_runner)          # RSI HA v2 (28 Dec 2026): RSI 14, arm 35/65, min-stop filter (paper only)
-    asyncio.create_task(rsi_ha2_runner.loop())
     yield
     await angel.real.stop()
     await engine.stop_sahi()
@@ -761,69 +757,6 @@ async def rsi_ha_settings(body: OneRedSettings, request: Request):
             rsi_ha.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
         rsi_ha.save_state(st)
         return fast_json.response(rsi_ha.view(st, u, rsi_ha_runner, now.date()))
-
-
-# ---- RSI HA v2 (app/rsi_ha2.py): RSI 14, arm 35/65, min-stop filter; its own paper book, same page layout (28 Dec 2026)
-def _rsi_ha2_lock():
-    return rsi_ha2_runner.lock if rsi_ha2_runner is not None else asyncio.Lock()
-
-
-@app.get("/api/rsi-ha2")
-async def rsi_ha2_view(request: Request):
-    me = _logged_in(request)
-    from app import rsi_ha2
-    from app.paper_trading.engine import now_ist
-    async with _rsi_ha2_lock():
-        st = rsi_ha2.load_state()
-        now = now_ist()
-        u = rsi_ha2.user_state(st, me["id"])
-        if u.get("enabled"):
-            rsi_ha2.save_state(st)
-        return fast_json.response(rsi_ha2.view(st, u, rsi_ha2_runner, now.date()))
-
-
-@app.get("/api/rsi-ha2/chart")
-async def rsi_ha2_chart(request: Request):
-    me = _logged_in(request)
-    from app import rsi_ha2
-    from app.paper_trading.engine import now_ist
-    async with _rsi_ha2_lock():
-        st = rsi_ha2.load_state()
-        u = rsi_ha2.user_state(st, me["id"])
-        return fast_json.response(rsi_ha2.chart(st, u, rsi_ha2_runner, now_ist().date()))
-
-
-@app.get("/api/rsi-ha2/option")
-async def rsi_ha2_option(request: Request, side: str = "CE"):
-    me = _logged_in(request)
-    from app import rsi_ha2
-    from app.paper_trading.engine import now_ist
-    async with _rsi_ha2_lock():
-        st = rsi_ha2.load_state()
-        u = rsi_ha2.user_state(st, me["id"])
-        return fast_json.response(rsi_ha2.option_chart(st, u, rsi_ha2_runner, side, now_ist().date()))
-
-
-@app.post("/api/rsi-ha2/settings")
-async def rsi_ha2_settings(body: OneRedSettings, request: Request):
-    me = _logged_in(request)
-    from app import rsi_ha2
-    from app.paper_trading.engine import now_ist
-    now = now_ist()
-    async with _rsi_ha2_lock():
-        st = rsi_ha2.load_state()
-        u = rsi_ha2.user_state(st, me["id"])
-        if body.capital is not None and body.capital >= 10_000:
-            u["capital"] = float(body.capital)
-            rsi_ha2.note(u, f"capital set to Rs {u['capital']:,.0f}", now)
-        if body.risk_pct is not None and 0 < body.risk_pct <= 10:
-            u["risk_pct"] = float(body.risk_pct)
-            rsi_ha2.note(u, f"risk set to {u['risk_pct']:g}% of the capital", now)
-        if body.enabled is not None and body.enabled != u["enabled"]:
-            u["enabled"] = body.enabled
-            rsi_ha2.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open trade is still managed", now)
-        rsi_ha2.save_state(st)
-        return fast_json.response(rsi_ha2.view(st, u, rsi_ha2_runner, now.date()))
 
 
 @app.get("/api/auto-picks")
