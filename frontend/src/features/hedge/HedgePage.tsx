@@ -21,6 +21,8 @@ interface Candle { time: number; open: number; high: number; low: number; close:
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
 const newId = () => Math.random().toString(36).slice(2, 10)
+/** Premium points = rupee P&L / quantity (lots × lot size). "How many points were covered." */
+const ptsStr = (v: number | null | undefined, qty: number | null | undefined) => (v == null || !qty ? '–' : `${(v / qty).toFixed(1)} pts`)
 
 /** The rules, step by step, with the values the server runs (owner, 19 Dec 2026: "weekly hedge ke rules bhi show karo ki kaise kya kam karenge"). */
 function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
@@ -108,7 +110,8 @@ export default function HedgePage() {
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
         <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div><div className="sub">This week (paper)</div><b style={{ fontSize: 22, color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b></div>
+          <div><div className="sub">This week (paper)</div><b style={{ fontSize: 22, color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b>
+            {p && <div className="sub">{ptsStr(p.total, p.lots * p.lot_size)} covered</div>}</div>
           <div><div className="sub">All weeks booked</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
           <div><div className="sub">Weeks done</div><b>{d.cycles.length}</b></div>
           <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
@@ -122,8 +125,6 @@ export default function HedgePage() {
           </div>
         </div>
       </div>
-
-      <Rules r={d.rules} capital={d.capital} />
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
@@ -165,6 +166,8 @@ export default function HedgePage() {
         </div>}
       </div>
 
+      <Rules r={d.rules} capital={d.capital} />
+
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Position</h3>
         {!p ? <p className="sub">No open position. {d.enabled ? 'The next entry is at 09:30 on the weekly expiry day (Tuesday).' : 'Switch ON to start (paper).'}</p> : (
@@ -178,15 +181,17 @@ export default function HedgePage() {
               <div><div className="sub">Opened</div><b>{p.opened}</b></div>
               <div><div className="sub">Open P&L</div><b style={{ color: tone(p.open_pnl) }}>{rs(p.open_pnl)}</b></div>
               <div><div className="sub">Booked this week</div><b style={{ color: tone(p.realized) }}>{rs(p.realized)}</b></div>
+              <div><div className="sub">Points covered</div><b style={{ color: tone(p.total) }}>{ptsStr(p.total, p.lots * p.lot_size)}</b></div>
               <div><div className="sub">Line breaks · rolls</div><b>{p.breaks.length} · {p.rolls}</b></div>
             </div>
             <table className="table" style={{ marginTop: 10 }}>
-              <thead><tr><th>Side</th><th>Sold</th><th>Entry</th><th>Now</th><th>Hedge</th><th>Entry</th><th>Now</th><th>Qty</th><th>P&L</th></tr></thead>
+              <thead><tr><th>Side</th><th>Sold</th><th>Entry</th><th>Now</th><th>Hedge</th><th>Entry</th><th>Now</th><th>Qty</th><th>P&L</th><th>Points</th></tr></thead>
               <tbody>{p.sides.map((s) => (
                 <tr key={s.opt}><td>{s.opt === 'CE' ? 'Call' : 'Put'}</td><td>{s.sell.strike}</td><td>{s.sell.price.toFixed(2)}</td><td>{s.sell.ltp?.toFixed(2) ?? '–'}</td>
                   <td>{s.hedge.strike}</td><td>{s.hedge.price.toFixed(2)}</td><td>{s.hedge.ltp?.toFixed(2) ?? '–'}</td><td>{s.qty}</td>
-                  <td style={{ color: tone(s.pnl) }}>{rs(s.pnl)}</td></tr>))}
-                {!p.sides.length && <tr><td colSpan={9} className="sub">No side open right now.</td></tr>}</tbody>
+                  <td style={{ color: tone(s.pnl) }}>{rs(s.pnl)}</td>
+                  <td style={{ color: tone(s.pnl) }}>{ptsStr(s.pnl, s.qty)}</td></tr>))}
+                {!p.sides.length && <tr><td colSpan={10} className="sub">No side open right now.</td></tr>}</tbody>
             </table>
           </>)}
       </div>
