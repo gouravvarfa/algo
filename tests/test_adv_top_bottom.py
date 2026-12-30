@@ -25,7 +25,7 @@ def test_evaluate_series_runs_the_engine_on_the_ha_close_line():
     v = adv.evaluate_series("TEST", dates, o, h, l, c)
     assert v["symbol"] == "TEST"
     assert len(v["candles"]) == len(path)
-    assert set(v["candles"][0].keys()) == {"date", "open", "close"}          # bodies only: no high / low
+    assert set(v["candles"][0].keys()) == {"date", "open", "high", "low", "close"}   # HA candle with wicks
     assert abs(v["candles"][0]["close"] - round((o[0] + h[0] + l[0] + c[0]) / 4, 2)) < 0.01   # HA close line
     assert isinstance(v["swings"], list) and len(v["swings"]) >= 1           # tops / bottoms detected on the HA line
     assert isinstance(v["trades"], list)

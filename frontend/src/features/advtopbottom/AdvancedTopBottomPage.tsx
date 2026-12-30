@@ -1,11 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createChart, type BusinessDay, type IChartApi, type SeriesMarker, type Time } from 'lightweight-charts'
+import { createChart, type BusinessDay, type SeriesMarker, type Time } from 'lightweight-charts'
 import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
+import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
+import { cssVar } from '../../lib/theme'
+import { n2 } from '../../lib/format'
+import './advtopbottom.css'
 
-interface Candle { date: string; open: number; close: number }
+interface Candle { date: string; open: number; high: number; low: number; close: number }
 interface Swing { kind: 'TOP' | 'BOTTOM'; date: string; confirmed_date: string; price: number }
-interface Position { direction: 'BUY' | 'SELL'; entry_date: string; entry_price: number; system_point: number; active_stop: number; pnl_points: number; pnl_rupees?: number | null }
+interface Position { direction: 'BUY' | 'SELL'; entry_date: string; entry_price: number; system_point: number; initial_sl?: number; active_stop: number; breakeven_armed?: boolean; pnl_points: number; pnl_rupees?: number | null }
 interface TradeRow { direction: 'BUY' | 'SELL'; entry_date: string; entry_price: number; exit_date: string | null; exit_price: number | null; exit_reason: string | null; pnl_points: number | null; pnl_rupees?: number | null; open: boolean }
 interface StockView {
   symbol: string; instrument_class?: string; lot_size?: number; candles?: Candle[]; swings?: Swing[]; latest_top?: number | null; latest_bottom?: number | null
@@ -19,35 +23,88 @@ const rs = (v: number | null | undefined) => (v == null ? '–' : `${v < 0 ? '�
 const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
 const bday = (iso: string): BusinessDay => { const [y, m, d] = iso.slice(0, 10).split('-').map(Number); return { year: y, month: m, day: d } }
 
-/** Heikin-Ashi bodies (no wicks) + the HA-close line, with the confirmed tops / bottoms marked. */
-function HAChart({ candles, swings }: { candles: Candle[]; swings: Swing[] }) {
+/** The Advanced Top Bottom chart, in the Top Bottom style: Heikin-Ashi candles (with wicks) + the moving-average line
+ * (MA 1 of the HA close), BUY / SELL arrows, the latest TOP and BOTTOM, and — for an open position — a green entry line
+ * and a red stop line (with the one-lot rupee loss). Click it to zoom; it is rebuilt only when its data or the theme changes. */
+function HAChart({ s }: { s: StockView }) {
   const host = useRef<HTMLDivElement>(null)
+  const [focused, setFocused] = useState(false)
+  const [ohlc, setOhlc] = useState('')
+  const [themeTick, setThemeTick] = useState(0)
+  useEffect(() => {
+    const on = () => setThemeTick((t) => t + 1)
+    window.addEventListener('themechange', on)
+    return () => window.removeEventListener('themechange', on)
+  }, [])
+
+  const candles = s.candles ?? []
+  const trades = s.trades ?? []
+  const swings = s.swings ?? []
+  const lastTop = [...swings].reverse().find((w) => w.kind === 'TOP')
+  const lastBot = [...swings].reverse().find((w) => w.kind === 'BOTTOM')
+  const p = s.position
+  // rebuild only when something the chart draws actually changes (not on every 60s refetch of identical data)
+  const sig = JSON.stringify([candles.length, candles[candles.length - 1]?.date, s.lot_size,
+    p && [p.direction, p.entry_price, p.active_stop], trades.map((t) => [t.entry_date, t.direction, Math.round(t.entry_price)]),
+    lastTop && [lastTop.date, lastTop.price], lastBot && [lastBot.date, lastBot.price]])
+
   useEffect(() => {
     if (!host.current || !candles.length) return
-    const chart: IChartApi = createChart(host.current, {
-      height: 260, autoSize: true,
-      layout: { background: { color: 'transparent' }, textColor: 'rgba(120,130,150,.9)', fontSize: 11 },
-      rightPriceScale: { borderVisible: false }, timeScale: { borderVisible: false },
-      grid: { horzLines: { color: 'rgba(130,140,160,.10)' }, vertLines: { visible: false } },
-      handleScroll: true, handleScale: true,
+    const col = { bg: cssVar('--bg-surface'), text: cssVar('--text-secondary'), grid: cssVar('--border'),
+      up: cssVar('--success'), down: cssVar('--danger'), accent: cssVar('--accent'), warn: cssVar('--warning') }
+    const chart = createChart(host.current, {
+      ...PAGE_FRIENDLY_CHART, autoSize: true,
+      layout: { background: { color: col.bg }, textColor: col.text, fontFamily: cssVar('--font-sans'), fontSize: 11 },
+      grid: { vertLines: { color: col.grid }, horzLines: { color: col.grid } },
+      crosshair: { mode: 0 },
+      timeScale: { timeVisible: false, borderColor: col.grid, rightOffset: 6 },
+      rightPriceScale: { borderColor: col.grid, scaleMargins: { top: 0.12, bottom: 0.12 } },
+      localization: { priceFormatter: (v: number) => v.toLocaleString('en-IN', { maximumFractionDigits: 0 }) },
     })
-    // bodies only: high = max(open,close), low = min(open,close) -> the candle has no wick
-    const cs = chart.addCandlestickSeries({ upColor: '#16a34a', downColor: '#dc2626', borderUpColor: '#16a34a', borderDownColor: '#dc2626', wickUpColor: 'rgba(0,0,0,0)', wickDownColor: 'rgba(0,0,0,0)' })
-    cs.setData(candles.map((c) => ({ time: bday(c.date), open: c.open, high: Math.max(c.open, c.close), low: Math.min(c.open, c.close), close: c.close })))
-    const ln = chart.addLineSeries({ color: 'rgba(80,110,230,.9)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
+    const cs = chart.addCandlestickSeries({ upColor: col.up, downColor: col.down, borderUpColor: col.up, borderDownColor: col.down, wickUpColor: col.up, wickDownColor: col.down, priceLineVisible: false, lastValueVisible: false })
+    cs.setData(candles.map((c) => ({ time: bday(c.date), open: c.open, high: c.high, low: c.low, close: c.close })))
+    const ln = chart.addLineSeries({ color: col.accent, lineWidth: 2, priceLineVisible: true, priceLineStyle: 2, lastValueVisible: true })
     ln.setData(candles.map((c) => ({ time: bday(c.date), value: c.close })))
-    if (swings.length) {
-      const markers: SeriesMarker<Time>[] = swings.map((w) => ({
-        time: bday(w.date), position: w.kind === 'TOP' ? 'aboveBar' : 'belowBar',
-        color: w.kind === 'TOP' ? '#dc2626' : '#16a34a', shape: w.kind === 'TOP' ? 'arrowDown' : 'arrowUp', text: w.kind === 'TOP' ? 'T' : 'B',
-      }))
-      cs.setMarkers(markers)
+
+    const marks: { iso: string; m: SeriesMarker<Time> }[] = []
+    for (const t of trades) marks.push({ iso: t.entry_date.slice(0, 10), m: {
+      time: bday(t.entry_date), position: t.direction === 'BUY' ? 'belowBar' : 'aboveBar',
+      color: t.direction === 'BUY' ? col.up : col.down, shape: t.direction === 'BUY' ? 'arrowUp' : 'arrowDown',
+      text: `${t.direction} ${Math.round(t.entry_price)}` } })
+    for (const w of [lastTop, lastBot]) if (w) marks.push({ iso: w.date.slice(0, 10), m: {
+      time: bday(w.date), position: w.kind === 'TOP' ? 'aboveBar' : 'belowBar', shape: 'circle', size: 0.6,
+      color: col.warn, text: `${w.kind} ${Math.round(w.price)}` } })
+    marks.sort((a, b) => (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0))
+    cs.setMarkers(marks.map((x) => x.m))
+
+    if (p) {
+      ln.createPriceLine({ price: p.entry_price, color: col.up, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: `ENTRY ${p.direction} ${Math.round(p.entry_price)}` })
+      const worse = p.direction === 'BUY' ? p.active_stop < p.entry_price : p.active_stop > p.entry_price
+      const amt = Math.abs(p.entry_price - p.active_stop) * (s.lot_size ?? 0)
+      const tail = s.lot_size ? ` · ${worse ? 'loss ' : 'locks +'}₹${Math.round(amt).toLocaleString('en-IN')}` : ''
+      ln.createPriceLine({ price: p.active_stop, color: col.down, lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: `STOP ${Math.round(p.active_stop)}${tail}` })
     }
+
+    let want = '', frame = 0
+    chart.subscribeCrosshairMove((pp) => {
+      const cd = pp.seriesData.get(cs) as { open: number; high: number; low: number; close: number } | undefined
+      want = cd && 'open' in cd ? `O ${n2(cd.open)}  H ${n2(cd.high)}  L ${n2(cd.low)}  C ${n2(cd.close)}` : ''
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; setOhlc((cur) => (cur === want ? cur : want)) })
+    })
+
     const n = candles.length
-    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 140), to: n + 1 })  // recent ~6 months, distinct candles (scroll back for history)
-    return () => chart.remove()
-  }, [candles, swings])
-  return <div ref={host} style={{ width: '100%', height: 260 }} />
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 55), to: n + 4 })   // open on the recent ~2-3 months; scroll back for the rest
+    const detach = attachChartFocus(host.current, chart, setFocused)
+    return () => { if (frame) cancelAnimationFrame(frame); detach(); chart.remove() }
+  }, [sig, themeTick])   // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <div className={'adv-chartbox' + (focused ? ' focused' : '')}>
+      <div ref={host} className="adv-chartcanvas" />
+      {ohlc && <div className="adv-ohlc num">{ohlc}</div>}
+      <div className="adv-charthint">{focused ? 'Chart selected: the wheel zooms · click outside or Esc to scroll the page' : 'Click to zoom with the wheel · Ctrl + wheel zooms any time'}</div>
+    </div>
+  )
 }
 
 function StockCard({ s, onRemove, removing }: { s: StockView; onRemove: (sym: string) => void; removing: boolean }) {
@@ -75,12 +132,14 @@ function StockCard({ s, onRemove, removing }: { s: StockView; onRemove: (sym: st
             <div><div className="sub">Latest bottom</div><b style={{ color: 'var(--success)' }}>{fmt(s.latest_bottom)}</b></div>
             {p && <>
               <div><div className="sub">Entry</div><b>{fmt(p.entry_price)}</b><div className="sub">{p.entry_date.slice(0, 10)}</div></div>
-              <div><div className="sub">Trailing stop</div><b>{fmt(p.active_stop)}</b></div>
+              <div><div className="sub">Initial SL</div><b>{fmt(p.initial_sl)}</b></div>
+              <div><div className="sub">Active stop</div><b>{fmt(p.active_stop)}</b></div>
+              <div><div className="sub">{s.instrument_class === 'INDEX' ? 2 : 3}% breakeven</div><b>{p.breakeven_armed ? 'armed' : 'not yet'}</b></div>
               <div><div className="sub">Open P&L (1 lot)</div><b style={{ color: tone(p.pnl_points) }}>{p.pnl_rupees != null ? rs(p.pnl_rupees) : pts(p.pnl_points)}</b>{p.pnl_rupees != null && <div className="sub">{pts(p.pnl_points)}</div>}</div>
             </>}
           </div>
 
-          {s.candles && s.candles.length ? <HAChart candles={s.candles} swings={s.swings ?? []} />
+          {s.candles && s.candles.length ? <HAChart s={s} />
             : <p className="sub" style={{ marginTop: 10 }}>No daily candles yet.</p>}
 
           {!!(s.trades && s.trades.length) && (

@@ -158,7 +158,8 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
         unreal = (last_close - open_trade.entry_price) if open_trade.direction == "BUY" else (open_trade.entry_price - last_close)
         position = {"direction": open_trade.direction, "entry_date": _iso(open_trade.entry_date),
                     "entry_price": round(open_trade.entry_price, 2), "system_point": round(open_trade.system_point, 2),
-                    "active_stop": round(open_trade.active_stop, 2), "pnl_points": round(unreal, 2),
+                    "initial_sl": round(open_trade.initial_sl, 2), "active_stop": round(open_trade.active_stop, 2),
+                    "breakeven_armed": open_trade.breakeven_date is not None, "pnl_points": round(unreal, 2),
                     "pnl_rupees": round(unreal * lot_size, 2) if lot_size else None}
 
     def trade_row(t):
@@ -172,7 +173,8 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
         "symbol": symbol,
         "instrument_class": instrument_class,
         "lot_size": lot_size,
-        "candles": [{"date": _iso(d), "open": round(o, 2), "close": round(c, 2)} for d, o, c in zip(hd, ho, hc)],
+        "candles": [{"date": _iso(d), "open": round(o, 2), "high": round(hi, 2), "low": round(lo, 2), "close": round(c, 2)}
+                    for d, o, hi, lo, c in zip(hd, ho, hh, hl, hc)],
         "swings": [{"kind": s.kind, "date": _iso(s.pivot_date), "confirmed_date": _iso(s.confirmed_date), "price": round(s.price, 2)} for s in swings],
         "latest_top": round(latest_top, 2) if latest_top is not None else None,
         "latest_bottom": round(latest_bottom, 2) if latest_bottom is not None else None,
