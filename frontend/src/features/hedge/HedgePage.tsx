@@ -13,7 +13,9 @@ interface Position { id: string; expiry: string; hedge_expiry?: string; close_on
   rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
 interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
 export interface MonthTarget { month: string; target: number; booked: number; pnl: number; points_month: number }
-export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; event_days?: string[]; position: Position | null; cycles: Cycle[]; booked: number
+/** The page's event / result-day banner (owner rule 1): flat across each event — squared off the day before, re-entered the day after. */
+export interface EventNotice { today_event: boolean; pre_event: boolean; next_event: string | null; resume: string | null; close_time: string }
+export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; event_days?: string[]; event_notice?: EventNotice; position: Position | null; cycles: Cycle[]; booked: number
   log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number; sell_band?: [number, number]; hedge_band?: [number, number]
     max_lots?: number; min_width?: number; entry?: string; last_entry?: string; lots_per_crore?: number; month_target?: number } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
@@ -42,7 +44,7 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
       {open && <>
         {step(1, `Weekly entry: every expiry day (Tuesday; Monday if Tuesday is a holiday) at ${entry}`,
           <>At the close of the first 15-minute candle the old week is squared off at live prices and the new week is entered at once. One position at a time. If the app was down at {entry}, the entry is still taken until {last} that day.
-            <br />• <b>Event / result days</b> (RBI, Fed, Budget, big results — you add the dates below): <b>no new entry and no roll</b>. A weekly entry due that day waits for the next normal day; an open position is still squared off on its expiry morning.</>)}
+            <br />• <b>Event / result days</b> (RBI, Fed, Budget, big results — you add the dates below): the Weekly Hedge stays <b>flat across the event</b> — the whole position is squared off near 15:20 the trading day before, nothing is traded or rolled on the event day, and the new week starts at 09:30 the first trading day after it (an event on the Tuesday expiry starts the new week Wednesday).</>)}
         {step(2, `Which expiry: decided by India VIX`,
           <>VIX below {r.vix_cut}: SELL in the week after (about 14 days) and the HEDGE in the current week (about 7 days). VIX {r.vix_cut} or above: sell and hedge both in the current week.
             The contract expiring today is never used, and the hedge never outlives the position: everything is closed on the morning the hedge expires.</>)}
@@ -83,9 +85,12 @@ export default function HedgePage() {
   const [lines, setLines] = useState<HLine[] | null>(null)
   const [cap, setCap] = useState('')
   const [evDate, setEvDate] = useState('')
+  const [evClosed, setEvClosed] = useState(false)
   const d = q.data
   const lineTf: 'D' | 'W' = tf === '1W' ? 'W' : 'D'       // a line put on the weekly chart is a weekly line, else a daily one
   useEffect(() => { if (d && lines === null) setLines(d.lines) }, [d, lines])
+  const evPhase = q.data?.event_notice ? (q.data.event_notice.today_event ? 'event' : q.data.event_notice.pre_event ? 'pre' : '') : ''
+  useEffect(() => { setEvClosed(false) }, [evPhase])     // a new event phase (none -> the day before -> the event day) re-shows the popup
   if (q.isError) return <div className="page"><div className="card"><h2>Weekly Hedge</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!d || lines === null) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
 
@@ -95,6 +100,21 @@ export default function HedgePage() {
 
   return (
     <div className="page">
+      {d.event_notice && (d.event_notice.today_event || d.event_notice.pre_event) && !evClosed && (
+        <div onClick={() => setEvClosed(true)} style={{ position: 'fixed', inset: 0, zIndex: 50, background: 'rgba(0,0,0,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div onClick={(e) => e.stopPropagation()} className="card" style={{ maxWidth: 460, borderLeft: '4px solid var(--warning, #c77700)' }}>
+            <h3 style={{ marginTop: 0 }}>⚠️ Event / result day — Weekly Hedge stays flat</h3>
+            {d.event_notice.pre_event ? (
+              <p className="sub">Tomorrow is an event / result day{d.event_notice.next_event ? ` (${d.event_notice.next_event})` : ''}. The Weekly Hedge <b>squares off the whole position near {d.event_notice.close_time} today</b> and stays flat through the event — no trade, no roll. The new week is entered at <b>09:30{d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}</b> (the first trading day after the event).</p>
+            ) : (
+              <p className="sub">Today is an event / result day. The Weekly Hedge is <b>flat — no new trade and no roll</b>. The new week is entered at <b>09:30{d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}</b> (the first trading day after the event).</p>
+            )}
+            <div className="row" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
+              <button className="btn primary" onClick={() => setEvClosed(true)}>Got it</button>
+            </div>
+          </div>
+        </div>
+      )}
       <div className="card" style={{ borderLeft: '4px solid var(--accent)' }}>
         <div className="row" style={{ alignItems: 'center', gap: 16, flexWrap: 'wrap', justifyContent: 'space-between' }}>
           <div>
@@ -178,8 +198,15 @@ export default function HedgePage() {
               onClick={() => { eventDays.mutate(Array.from(new Set([...(d.event_days ?? []), evDate])).sort()); setEvDate('') }}>Add</button>
           </div>
         </div>
-        <div className="sub" style={{ marginTop: 6 }}>Rule 1 (Malkansview): on an event / result day — RBI, Fed, Budget, big results — the Weekly Hedge takes
-          <b> no new entry and no roll</b>. A weekly entry due that day is taken on the next normal day; an open position is still squared off on its expiry morning. Market-wide · paper.</div>
+        <div className="sub" style={{ marginTop: 6 }}>Rule 1 (Malkansview): the Weekly Hedge stays <b>flat across an event / result day</b> — RBI, Fed, Budget, big results.
+          The whole position is <b>squared off near {d.event_notice?.close_time ?? '15:20'} the trading day before</b>, nothing is traded or rolled on the event day, and the new week is entered at <b>09:30 the first trading day after</b> it (an event on the Tuesday expiry starts the new week Wednesday). Market-wide · paper.</div>
+        {d.event_notice && (d.event_notice.today_event || d.event_notice.pre_event) && (
+          <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(199,119,0,.12)', color: 'var(--warning, #c77700)', fontWeight: 600, fontSize: 13 }}>
+            {d.event_notice.pre_event
+              ? `Event / result day tomorrow${d.event_notice.next_event ? ` (${d.event_notice.next_event})` : ''} — the position is squared off near ${d.event_notice.close_time} today; the new week starts 09:30${d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}.`
+              : `Event / result day today — flat, no trade; the new week starts 09:30${d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}.`}
+          </div>
+        )}
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           {[...(d.event_days ?? [])].sort().map((day) => (
             <span key={day} className="chip" style={{ borderColor: 'var(--accent)' }}>

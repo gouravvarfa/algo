@@ -53,6 +53,7 @@ MAX_LOTS = 67
 SESSION_OPEN, SESSION_CLOSE = dt.time(9, 15), dt.time(15, 30)
 ENTRY_BAR = dt.time(9, 30)
 LAST_ENTRY = dt.time(15, 0)          # an entry missed at 09:30 (app restarted) is still taken until 15:00 that day
+CLOSE_BAR = dt.time(15, 20)          # owner, 30 Dec 2026: the WHOLE position is squared off near here on the trading day BEFORE an event / result day
 MIN_WIDTH = 100.0                    # points: the sizing never treats a hedge closer than this as a cap (a calendar hedge can sit at the sold strike)
 MAX_LINES = 40
 POLL_SECONDS = 3.0
@@ -235,9 +236,11 @@ def plan(event: str) -> tuple[str, str]:
 
 
 def is_event_day(st: dict, day: dt.date) -> bool:
-    """Owner, 29 Dec 2026 (Malkansview rule 1, "Don't trade on event and result days"): on an event / result day (RBI, Fed, Budget, big
-    results) the week takes NO new entry and NO roll. The owner keeps the dates (ISO 'YYYY-MM-DD') in the state; the market stays open and
-    every other strategy is untouched. An open position is still squared off on its hedge-expiry morning (closing risk is not a new trade)."""
+    """Owner (Malkansview rule 1, "Don't trade on event and result days"; mechanics set 30 Dec 2026): the Weekly Hedge stays FLAT across an
+    event / result day (RBI, Fed, Budget, big results). The whole position is squared off near 15:20 on the trading day BEFORE the event
+    (see CLOSE_BAR), nothing is held or rolled on the event day itself, and a fresh week is entered at 09:30 on the first trading day AFTER it
+    (so an event on the Tuesday expiry starts the new week on Wednesday). The owner keeps the ISO 'YYYY-MM-DD' dates in the state; the market
+    stays open and every other strategy is untouched."""
     return day.isoformat() in (st.get("event_days") or [])
 
 
@@ -361,6 +364,35 @@ def set_event_days(st: dict, dates: list) -> list[str]:
     clean = sorted(set(clean))
     st["event_days"] = clean
     return clean
+
+
+def next_trading_day(day: dt.date, is_closed) -> dt.date:
+    """The first weekday after `day` the market does not close (weekends and the calendar's holidays skipped); `is_closed(date) -> bool`."""
+    d = day + dt.timedelta(days=1)
+    for _ in range(14):
+        if d.weekday() < 5 and not is_closed(d):
+            return d
+        d += dt.timedelta(days=1)
+    return d
+
+
+def event_notice(event_days: list, today: dt.date, next_td) -> dict:
+    """The Weekly Hedge page's event banner (owner, 30 Dec 2026): whether today IS an event / result day (flat, no trade), or the trading day
+    BEFORE one (the whole position is squared off near CLOSE_BAR today), the next event date, and when trading resumes (09:30 the trading day
+    after the event). `next_td(date) -> date` is the next-trading-day function."""
+    evs = sorted({str(e)[:10] for e in (event_days or [])})
+    ti = today.isoformat()
+    today_event = ti in evs
+    pre_event = (not today_event) and (next_td(today).isoformat() in evs)
+    future = [e for e in evs if e >= ti]
+    ne = future[0] if future else None
+    resume = None
+    if ne:
+        try:
+            resume = next_td(dt.date.fromisoformat(ne)).isoformat()
+        except (ValueError, TypeError):
+            resume = None
+    return {"today_event": today_event, "pre_event": pre_event, "next_event": ne, "resume": resume, "close_time": CLOSE_BAR.strftime("%H:%M")}
 
 
 HAND_LINES_CLEARED = "2026-12-23"
@@ -603,6 +635,17 @@ class Runner:
             pass
         return None
 
+    def _is_closed(self, day: dt.date) -> bool:
+        """The market calendar closes `day` for NSE (a holiday or a special session); weekends are judged by next_trading_day itself."""
+        try:
+            from app.ops import market_calendar
+            return market_calendar.closes_day(market_calendar.entry(day, "NSE"))
+        except Exception:
+            return False
+
+    def _next_trading_day(self, day: dt.date) -> dt.date:
+        return next_trading_day(day, self._is_closed)
+
     async def step(self, now: dt.datetime) -> None:
         from app.paper_trading.engine import NSE, market_open
         if not market_open(now, NSE) and not (now.time() >= SESSION_CLOSE and now.time() < dt.time(15, 40)):
@@ -617,20 +660,23 @@ class Runner:
             log.warning("hedge: no expiries: %s", exc)
             return
         roll_day = bool(exps) and exps[0] == today          # a weekly expiry day: square-off and new entry at 09:30
-        event_day = is_event_day(st, today)                  # owner rule 1: no new entry, no roll (the square-off still runs)
+        event_day = is_event_day(st, today)                  # owner rule 1: the event / result day itself -> stay flat, no trade
+        next_td = await asyncio.to_thread(self._next_trading_day, today)
+        pre_event = (not event_day) and is_event_day(st, next_td)   # the trading day before an event: square off near 15:20, re-enter after it
         bars = self._bars(today)
         done = sorted(b for b in bars if b <= now - dt.timedelta(seconds=3))
         changed = False
         for uid in list(st.get("users", {})):
             u = user_state(st, uid)
             try:
-                changed |= await self._user_step(u, now, done, bars, roll_day, event_day)
+                changed |= await self._user_step(u, now, done, bars, roll_day, event_day, pre_event, next_td)
             except Exception:
                 log.exception("hedge: step failed for %s", uid[:8])
         if changed:
             save_state(st)
 
-    async def _user_step(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool, event_day: bool = False) -> bool:
+    async def _user_step(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool, event_day: bool = False,
+                         pre_event: bool = False, next_td: dt.date | None = None) -> bool:
         pos = u.get("position")
         if not u.get("enabled") and not pos:
             return False                           # switched off: no new entry (an open position is still managed till its expiry)
@@ -641,6 +687,18 @@ class Runner:
             ex = dt.date.fromisoformat(pos["expiry"])
             close_on = dt.date.fromisoformat(pos.get("close_on") or pos["expiry"])
             entry_bar = dt.datetime.combine(today, ENTRY_BAR)
+            # owner, 30 Dec 2026 (Malkansview rule 1): square off the WHOLE position near 15:20 on the trading day BEFORE an event / result
+            # day, so nothing is held through the event; the new week is entered on the first trading day AFTER it (09:30, via await_entry)
+            if pre_event and now.time() >= CLOSE_BAR:
+                if (u.get("carry") or {}).get("day") != today.isoformat():
+                    open_now = sorted(set(pos["sides"]) | set(pos.get("pending", [])))
+                    u["carry"] = {"day": today.isoformat(), "sides": open_now if pos.get("breaks") and open_now else ["CE", "PE"]}
+                ev_on = next_td.isoformat() if next_td else "the next trading day"
+                if self.square_off(u, now, f"event / result day on {ev_on}: squared off near {CLOSE_BAR.strftime('%H:%M')} the day before (owner rule 1)"):
+                    u["await_entry"] = {"sides": (u.get("carry") or {}).get("sides") or ["CE", "PE"], "since": today.isoformat(), "reason": "event"}
+                    u.pop("carry", None)
+                    note(u, f"flat for the event on {ev_on}: no trade on the event day; the new week starts 09:30 on the next trading day after it", now)
+                return True
             # the weekly square-off: 09:30 on the expiry morning of the hedge (or later, when the app was down then)
             if today > close_on or (today == close_on and (entry_bar in done or now.time() >= dt.time(9, 32))):
                 why = "weekly square-off 09:30" if today == close_on else f"weekly square-off (due {close_on}, app was down)"
@@ -656,7 +714,7 @@ class Runner:
                         pos = None
                 if pos is not None:
                     return True                    # a leg had no price yet: tried again at the next poll
-                return await self._entry(u, now, done, bars, roll_day, event_day) or True
+                return await self._entry(u, now, done, bars, roll_day, event_day, pre_event, next_td) or True
             for opt in list(pos.get("pending", [])):
                 if now.time() < dt.time(15, 25):
                     changed |= await self.open_side(u, opt, now, "retry")
@@ -701,7 +759,7 @@ class Runner:
                     await self.on_break(u, w["event"], hit[1], w["line"], hit[0])
                     changed = True
             return changed
-        return await self._entry(u, now, done, bars, roll_day, event_day)
+        return await self._entry(u, now, done, bars, roll_day, event_day, pre_event, next_td)
 
     async def _broken(self, u: dict, pos: dict, ev: str, prev: float, close: float, lines: list[float], b: dt.datetime, at: dt.datetime) -> None:
         """A 15-minute close (bar `b`) beyond a line: roll at once, or on a GAP day wait for the first 15-minute low / high."""
@@ -816,7 +874,8 @@ class Runner:
             await self._broken(u, pos, ev, prev, close, lines, b, now)
         return True
 
-    async def _entry(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool, event_day: bool = False) -> bool:
+    async def _entry(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool, event_day: bool = False,
+                     pre_event: bool = False, next_td: dt.date | None = None) -> bool:
         today = now.date()
         await_entry = u.get("await_entry")                    # a weekly entry deferred off an event / result day, waiting for a normal day
         if not u.get("enabled") or (not roll_day and not await_entry) or now.time() < ENTRY_BAR or now.time() > LAST_ENTRY:
@@ -833,11 +892,14 @@ class Runner:
             sides = tuple(carry["sides"])
         else:
             sides = ("CE", "PE")
-        if event_day:                                         # owner rule 1: hold the new weekly entry for the next normal trading day
+        if event_day or pre_event:                            # owner rule 1: no new trade on the event day OR the trading day before it
             if (u.get("await_entry") or {}).get("sides") != list(sides):
-                u["await_entry"] = {"sides": list(sides), "since": today.isoformat()}
+                u["await_entry"] = {"sides": list(sides), "since": today.isoformat(), "reason": "event"}
                 u.pop("carry", None)
-                note(u, f"event / result day {today}: new weekly entry held (owner rule 1, Malkansview); taken on the next normal day", now)
+                if event_day:
+                    note(u, f"event / result day {today}: no new trade (owner rule 1, Malkansview); the new week starts on the next trading day 09:30", now)
+                else:
+                    note(u, f"event / result day on {next_td.isoformat() if next_td else 'the next trading day'}: no entry today; the new week starts the trading day after the event, 09:30", now)
             return True
         vix = self._vix()
         if vix is None:

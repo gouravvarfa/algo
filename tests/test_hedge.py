@@ -476,6 +476,61 @@ def test_event_day_still_squares_off_on_the_expiry_morning():
     assert u["position"] is None and len(u["cycles"]) == 1 and u["await_entry"]["sides"] == ["CE", "PE"]
 
 
+def test_next_trading_day_skips_weekends_and_holidays():
+    fri = dt.date(2027, 1, 1)                                                # a Friday
+    assert hedge.next_trading_day(fri, lambda d: False) == dt.date(2027, 1, 4)              # -> Monday (skips Sat / Sun)
+    assert hedge.next_trading_day(fri, lambda d: d == dt.date(2027, 1, 4)) == dt.date(2027, 1, 5)   # Monday a holiday -> Tuesday
+
+
+def test_event_notice_pre_event_and_event_day():
+    # owner, 30 Dec 2026: the page banner — flat across the event, squared off the day before, re-entered the day after
+    ntd = lambda day: hedge.next_trading_day(day, lambda d: False)
+    evs = ["2027-01-05"]                                                     # a Tuesday event
+    n = hedge.event_notice(evs, dt.date(2027, 1, 4), ntd)                    # the Monday before it
+    assert n["pre_event"] and not n["today_event"] and n["next_event"] == "2027-01-05" and n["resume"] == "2027-01-06"
+    n = hedge.event_notice(evs, dt.date(2027, 1, 5), ntd)                    # the event day itself
+    assert n["today_event"] and not n["pre_event"] and n["resume"] == "2027-01-06"
+    n = hedge.event_notice(evs, dt.date(2026, 12, 28), ntd)                  # a quiet day well before
+    assert not n["pre_event"] and not n["today_event"] and n["next_event"] == "2027-01-05"
+
+
+def test_pre_event_day_squares_off_near_close_and_defers_entry():
+    # owner, 30 Dec 2026: the WHOLE position is squared off near 15:20 the trading day BEFORE an event, then re-entered the day after
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 31), 16.0, 26000))
+    assert set(u["position"]["sides"]) == {"CE", "PE"}
+    pos = u["position"]
+    pos["auto_lines"] = []; pos["m15_lines"] = []; pos["prev_close"] = None
+    r.market(26050)                                                          # the toy chain prices only OTM strikes: every open leg stays priced
+    day = dt.date(2026, 12, 23)                                              # a mid-week day that is the trading day before an event
+    nxt = dt.date(2026, 12, 24)                                              # the event day
+    before = dt.datetime.combine(day, dt.time(15, 0))                        # before 15:20: the position is still held
+    asyncio.run(r._user_step(u, before, [], {}, False, False, True, nxt))
+    assert u["position"] is not None
+    at = dt.datetime.combine(day, dt.time(15, 20, 5))                        # at 15:20: squared off, week booked, entry deferred to after the event
+    assert asyncio.run(r._user_step(u, at, [], {}, False, False, True, nxt)) is True
+    assert u["position"] is None and len(u["cycles"]) == 1
+    assert u["await_entry"]["sides"] == ["CE", "PE"] and u["await_entry"].get("reason") == "event"
+
+
+def test_pre_event_day_holds_a_due_entry_for_after_the_event():
+    # if the trading day before an event is also an expiry / roll day, no new entry is taken that day either (owner: Tuesday event -> Wednesday)
+    r = FakeRunner()
+    r.market(26000)
+    r._vix = lambda: 14.0
+    r._prev_close = lambda day: None
+    r.expiries = lambda: [dt.date(2026, 12, 29), dt.date(2027, 1, 5), dt.date(2027, 1, 12)]
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    day = dt.date(2026, 12, 29)                                              # an expiry / roll day that is the day before an event
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 26000.0}
+    asyncio.run(r._entry(u, dt.datetime.combine(day, dt.time(9, 30, 5)), list(bars), bars, True, False, True, dt.date(2026, 12, 30)))
+    assert u.get("position") is None and u["await_entry"]["sides"] == ["CE", "PE"]
+
+
 def test_a_break_of_a_system_line_rolls_like_a_drawn_line():
     r, u, at = _entry_day_runner()
     u["lines"] = []                                                    # no line of the person's own

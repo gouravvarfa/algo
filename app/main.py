@@ -485,6 +485,15 @@ def _hedge_lock():
     return hedge_runner.lock if hedge_runner is not None else asyncio.Lock()
 
 
+def _hedge_payload(u: dict, st: dict) -> dict:
+    """The hedge view plus the market-wide event / result days and the page's event banner (owner rule 1, Malkansview)."""
+    from app import hedge
+    from app.paper_trading.engine import now_ist
+    next_td = hedge_runner._next_trading_day if hedge_runner is not None else (lambda day: hedge.next_trading_day(day, lambda d: False))
+    notice = hedge.event_notice(st.get("event_days") or [], now_ist().date(), next_td)
+    return {**hedge.view(u, hedge_runner), "event_days": st.get("event_days", []), "event_notice": notice}
+
+
 @app.get("/api/hedge")
 async def hedge_view(request: Request):
     """Weekly Hedge (owner, 16 Dec 2026): the person's own lines, paper position, weeks and log."""
@@ -493,8 +502,7 @@ async def hedge_view(request: Request):
     async with _hedge_lock():
         st = hedge.load_state()
         u = hedge.user_state(st, me["id"])
-        event_days = st.get("event_days", [])
-    return {**hedge.view(u, hedge_runner), "event_days": event_days}
+    return _hedge_payload(u, st)
 
 
 @app.post("/api/hedge/event-days")
@@ -506,10 +514,11 @@ async def hedge_event_days(body: HedgeEventDays, request: Request):
     async with _hedge_lock():
         st = hedge.load_state()
         u = hedge.user_state(st, me["id"])
-        clean = hedge.set_event_days(st, body.dates)
-        hedge.note(u, f"event / result days set: {', '.join(clean) or 'none'} (rule 1: no new entry, no roll on these days)", now_ist())
+        hedge.set_event_days(st, body.dates)
+        clean = st.get("event_days", [])
+        hedge.note(u, f"event / result days set: {', '.join(clean) or 'none'} (rule 1: flat across each event — squared off near 15:20 the day before, re-entered 09:30 the day after)", now_ist())
         hedge.save_state(st)
-    return {**hedge.view(u, hedge_runner), "event_days": clean}
+    return _hedge_payload(u, st)
 
 
 @app.post("/api/hedge/lines")
@@ -544,8 +553,7 @@ async def hedge_settings(body: HedgeSettings, request: Request):
             hedge.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open position is still managed till its expiry"
                        , now)
         hedge.save_state(st)
-        event_days = st.get("event_days", [])
-    return {**hedge.view(u, hedge_runner), "event_days": event_days}
+    return _hedge_payload(u, st)
 
 
 class ChannelSettings(BaseModel):
