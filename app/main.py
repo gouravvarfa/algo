@@ -477,6 +477,10 @@ class HedgeSettings(BaseModel):
     capital: float | None = None
 
 
+class HedgeEventDays(BaseModel):
+    dates: list[str]
+
+
 def _hedge_lock():
     return hedge_runner.lock if hedge_runner is not None else asyncio.Lock()
 
@@ -489,7 +493,23 @@ async def hedge_view(request: Request):
     async with _hedge_lock():
         st = hedge.load_state()
         u = hedge.user_state(st, me["id"])
-    return hedge.view(u, hedge_runner)
+        event_days = st.get("event_days", [])
+    return {**hedge.view(u, hedge_runner), "event_days": event_days}
+
+
+@app.post("/api/hedge/event-days")
+async def hedge_event_days(body: HedgeEventDays, request: Request):
+    """Owner rule 1 (Malkansview, 29 Dec 2026): the market-wide event / result days on which the Weekly Hedge takes no new entry and no roll."""
+    from app import hedge
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _hedge_lock():
+        st = hedge.load_state()
+        u = hedge.user_state(st, me["id"])
+        clean = hedge.set_event_days(st, body.dates)
+        hedge.note(u, f"event / result days set: {', '.join(clean) or 'none'} (rule 1: no new entry, no roll on these days)", now_ist())
+        hedge.save_state(st)
+    return {**hedge.view(u, hedge_runner), "event_days": clean}
 
 
 @app.post("/api/hedge/lines")
@@ -524,7 +544,8 @@ async def hedge_settings(body: HedgeSettings, request: Request):
             hedge.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open position is still managed till its expiry"
                        , now)
         hedge.save_state(st)
-    return hedge.view(u, hedge_runner)
+        event_days = st.get("event_days", [])
+    return {**hedge.view(u, hedge_runner), "event_days": event_days}
 
 
 class ChannelSettings(BaseModel):

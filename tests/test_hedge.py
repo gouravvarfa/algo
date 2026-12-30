@@ -99,6 +99,9 @@ class FakeRunner(hedge.Runner):
     def system_lines_for(self, day):
         return []                                  # the system's daily / weekly lines: none unless a test sets them
 
+    def _m15_touched_lines(self, day, price):
+        return []                                  # the most-touched 15-minute line: none unless a test sets them
+
     def symbol_of(self, token):
         return token
 
@@ -384,18 +387,93 @@ def test_system_lines_has_daily_and_weekly_lines_without_near_duplicates():
     assert all(b - a > 50 for a, b in zip(ps, ps[1:]))
 
 
-def test_nearby_15m_marks_only_a_turn_that_formed_today():
-    day = dt.date(2026, 12, 22)
-    at = lambda h, m: dt.datetime.combine(day, dt.time(h, m))
-    # 15-min highs: rise to 25471 at the 10:45 candle, then a fall of 180 points; no low turn (it keeps falling)
-    hs = [25609, 25474, 25451, 25441, 25456, 25442, 25471, 25462, 25421, 25410, 25392, 25373, 25350, 25315]
-    mins = []
-    for i, hi in enumerate(hs):
-        t = at(9, 15) + dt.timedelta(minutes=15 * i)
-        mins.append((t, hi - 10, hi, hi - 40, hi - 30))
-    nb = hedge.nearby_15m(mins, day, 25285.7)
-    assert nb["R"] == 25471 and nb["S"] is None
-    assert hedge.nearby_15m(mins, dt.date(2026, 12, 23), 25285.7) == {"R": None, "S": None}
+def test_touched_15m_picks_the_most_touched_level_not_the_nearest():
+    # owner, 29 Dec 2026: on the 15-minute chart use the single MOST-TOUCHED level, so a weak nearby level never rolls the week on noise
+    def wave(path, step=12):
+        highs, cur = [], path[0]
+        for tgt in path[1:]:
+            while abs(cur - tgt) > step:
+                cur += step if tgt > cur else -step
+                highs.append(round(cur))
+            cur = tgt
+            highs.append(cur)
+        return highs
+    # resistance 25470 is hit three times; a nearer-but-weaker 25400 once; support 25100 twice, 25250 once
+    path = [25100, 25470, 25100, 25470, 25100, 25470, 25250, 25400, 25250]
+    t0 = dt.datetime.combine(dt.date(2026, 12, 22), dt.time(9, 15))
+    bars15 = [(t0 + dt.timedelta(minutes=15 * i), h - 25, h, h - 35, h - 20) for i, h in enumerate(wave(path))]
+    nb = hedge.touched_15m(bars15, 25300.0)
+    assert nb["R"] is not None and abs(nb["R"]["price"] - 25470) <= 20 and nb["R"]["touches"] >= 3
+    assert abs(nb["R"]["price"] - 25400) > 40                 # NOT the nearer, weaker 25400 level
+    assert nb["S"] is not None and nb["S"]["price"] < 25300 and nb["S"]["touches"] >= 2
+    assert hedge.touched_15m(bars15[:6], 25300.0) == {"R": None, "S": None}            # too short a window -> no level, never raises
+
+
+def test_set_event_days_cleans_sorts_and_dedupes():
+    st = {}
+    out = hedge.set_event_days(st, ["2027-02-01", "not-a-date", "2026-12-29", "2027-02-01", 123])
+    assert out == ["2026-12-29", "2027-02-01"] and st["event_days"] == out
+
+
+def test_event_day_is_read_from_the_state():
+    st = {"event_days": ["2026-12-29", "2027-02-01"]}
+    assert hedge.is_event_day(st, dt.date(2026, 12, 29)) is True
+    assert hedge.is_event_day(st, dt.date(2027, 2, 1)) is True
+    assert hedge.is_event_day(st, dt.date(2026, 12, 30)) is False
+    assert hedge.is_event_day({}, dt.date(2026, 12, 29)) is False
+
+
+def test_event_day_holds_the_weekly_entry_then_takes_it_the_next_day():
+    # owner rule 1 (Malkansview): no new entry on an event / result day; it is taken on the next normal trading day
+    r = FakeRunner()
+    r.market(26000)
+    r._vix = lambda: 14.0
+    r._prev_close = lambda day: None
+    r.expiries = lambda: [dt.date(2026, 12, 29), dt.date(2027, 1, 5), dt.date(2027, 1, 12)]
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    day = dt.date(2026, 12, 29)
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 26000.0}
+    asyncio.run(r._entry(u, dt.datetime.combine(day, dt.time(9, 30, 5)), list(bars), bars, True, True))
+    assert u["position"] is None and u["await_entry"]["sides"] == ["CE", "PE"]       # held, nothing opened
+    nxt = dt.date(2026, 12, 30)                                                       # next (normal) day: roll_day False, but await_entry fires
+    bars2 = {dt.datetime.combine(nxt, dt.time(9, 30)): 26000.0}
+    asyncio.run(r._entry(u, dt.datetime.combine(nxt, dt.time(9, 30, 5)), list(bars2), bars2, False, False))
+    assert u.get("position") and set(u["position"]["sides"]) == {"CE", "PE"} and "await_entry" not in u
+
+
+def test_event_day_does_not_roll_a_broken_line():
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}]
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 30, 5), 14.0, 26000))
+    pos = u["position"]
+    pos["prev_close"] = None
+    pos["auto_lines"] = []; pos["m15_lines"] = []
+    pos["last_bar"], pos["last_close"] = "2026-12-24 10:00", 25900.0
+    r.market(25750)
+    bars = {dt.datetime(2026, 12, 24, 10, 15): 25750.0}                               # support 25800 broken on a 15-min close
+    asyncio.run(r._user_step(u, dt.datetime(2026, 12, 24, 10, 16), sorted(bars), bars, False, True))   # event day
+    assert set(pos["sides"]) == {"CE", "PE"} and pos.get("rolls", 0) == 0             # held: no roll on an event day
+    assert pos["last_close"] == 25900.0                                              # tracking frozen -> re-checked next normal day
+
+
+def test_event_day_still_squares_off_on_the_expiry_morning():
+    # closing an open position on its hedge-expiry morning is risk management, not a new trade: it still runs on an event day
+    r = FakeRunner()
+    r.market(26000)
+    u = hedge.user_state({}, "u1")
+    u["enabled"] = True
+    asyncio.run(r.enter(u, dt.datetime(2026, 12, 22, 9, 31), 16.0, 26000))
+    assert u["position"]["close_on"] == "2026-12-29"
+    r.market(26050)
+    r.expiries = lambda: [dt.date(2026, 12, 29), dt.date(2027, 1, 5), dt.date(2027, 1, 12)]
+    day = dt.date(2026, 12, 29)
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 26050.0}
+    asyncio.run(r._user_step(u, dt.datetime(2026, 12, 29, 9, 30, 10), list(bars), bars, True, True))   # event day
+    assert u["position"] is None and len(u["cycles"]) == 1 and u["await_entry"]["sides"] == ["CE", "PE"]
 
 
 def test_a_break_of_a_system_line_rolls_like_a_drawn_line():

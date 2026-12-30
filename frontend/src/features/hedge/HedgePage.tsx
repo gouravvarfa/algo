@@ -13,7 +13,7 @@ interface Position { id: string; expiry: string; hedge_expiry?: string; close_on
   rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
 interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
 export interface MonthTarget { month: string; target: number; booked: number; pnl: number; points_month: number }
-export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; position: Position | null; cycles: Cycle[]; booked: number
+export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; event_days?: string[]; position: Position | null; cycles: Cycle[]; booked: number
   log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number; sell_band?: [number, number]; hedge_band?: [number, number]
     max_lots?: number; min_width?: number; entry?: string; last_entry?: string; lots_per_crore?: number; month_target?: number } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
@@ -41,7 +41,8 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
       </div>
       {open && <>
         {step(1, `Weekly entry: every expiry day (Tuesday; Monday if Tuesday is a holiday) at ${entry}`,
-          <>At the close of the first 15-minute candle the old week is squared off at live prices and the new week is entered at once. One position at a time. If the app was down at {entry}, the entry is still taken until {last} that day.</>)}
+          <>At the close of the first 15-minute candle the old week is squared off at live prices and the new week is entered at once. One position at a time. If the app was down at {entry}, the entry is still taken until {last} that day.
+            <br />• <b>Event / result days</b> (RBI, Fed, Budget, big results — you add the dates below): <b>no new entry and no roll</b>. A weekly entry due that day waits for the next normal day; an open position is still squared off on its expiry morning.</>)}
         {step(2, `Which expiry: decided by India VIX`,
           <>VIX below {r.vix_cut}: SELL in the week after (about 14 days) and the HEDGE in the current week (about 7 days). VIX {r.vix_cut} or above: sell and hedge both in the current week.
             The contract expiring today is never used, and the hedge never outlives the position: everything is closed on the morning the hedge expires.</>)}
@@ -50,7 +51,7 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
             BUY a hedge priced closest to ₹{r.hedge} (₹{r.hedge_band?.[0] ?? 1}–₹{r.hedge_band?.[1] ?? 9}) at the sold strike or further out (strictly further when both are the same expiry).</>)}
         {step(4, 'The lines decide the moves: yours and the system\'s',
           <>Every 15-minute candle CLOSE is checked against your support / resistance lines AND the system\'s own (dashed on the chart): 3 resistances + 3 supports it marks on the daily and on the weekly chart at each entry
-            (where price turned most often, recent turns weigh more, snapped to a round 50 / 100), kept for the whole week; and on the entry day the nearest 15-minute resistance above / support below, if one formed that day, also kept for the week.
+            (where price turned most often, recent turns weigh more, snapped to a round 50 / 100), kept for the whole week; and the single MOST-TOUCHED 15-minute resistance above / support below (not every 15-minute level, so a weak nearby level never rolls the week on noise), also kept for the week.
             GAP day (NIFTY opens below a support / above a resistance): the first 15-minute candle (09:15–09:30) must close beyond the line, and then the system WAITS until the price
             breaks that candle's LOW (gap down) / HIGH (gap up); only then it rolls. A 15-minute close back across the line first = no roll.
             <br />• Close BELOW a line (support broken): the PUT side is closed; the CALL side is closed and a fresh ₹{r.sell} call + ₹{r.hedge} hedge is sold (same expiry).
@@ -75,11 +76,13 @@ export default function HedgePage() {
   const q = useQuery({ queryKey: ['hedge'], queryFn: () => get<HedgeData>('/api/hedge'), refetchInterval: 10_000, retry: false })
   const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
+  const eventDays = useMutation({ mutationFn: (dates: string[]) => post('/api/hedge/event-days', { dates }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const [tf, setTf] = useState<'1D' | '1W' | '15m' | '5m'>('1D')
   const [drawing, setDrawing] = useState(false)
   const [typed, setTyped] = useState('')
   const [lines, setLines] = useState<HLine[] | null>(null)
   const [cap, setCap] = useState('')
+  const [evDate, setEvDate] = useState('')
   const d = q.data
   const lineTf: 'D' | 'W' = tf === '1W' ? 'W' : 'D'       // a line put on the weekly chart is a weekly line, else a daily one
   useEffect(() => { if (d && lines === null) setLines(d.lines) }, [d, lines])
@@ -164,6 +167,29 @@ export default function HedgePage() {
               {l.tf === 'W' ? 'Weekly' : l.tf === 'D' ? 'Daily' : '15-min'} {l.kind === 'R' ? 'resistance' : 'support'} {l.price.toFixed(0)}
             </span>))}
         </div>}
+      </div>
+
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <h3 style={{ margin: 0 }}>Event / result days · no new trade</h3>
+          <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input className="input" type="date" style={{ width: 160 }} value={evDate} onChange={(e) => setEvDate(e.target.value)} />
+            <button className="btn" disabled={!evDate || eventDays.isPending}
+              onClick={() => { eventDays.mutate(Array.from(new Set([...(d.event_days ?? []), evDate])).sort()); setEvDate('') }}>Add</button>
+          </div>
+        </div>
+        <div className="sub" style={{ marginTop: 6 }}>Rule 1 (Malkansview): on an event / result day — RBI, Fed, Budget, big results — the Weekly Hedge takes
+          <b> no new entry and no roll</b>. A weekly entry due that day is taken on the next normal day; an open position is still squared off on its expiry morning. Market-wide · paper.</div>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+          {[...(d.event_days ?? [])].sort().map((day) => (
+            <span key={day} className="chip" style={{ borderColor: 'var(--accent)' }}>
+              {day}
+              <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove"
+                onClick={() => eventDays.mutate((d.event_days ?? []).filter((x) => x !== day))}>×</button>
+            </span>))}
+          {!(d.event_days ?? []).length && <span className="sub">No event days set. Add RBI / Fed / Budget / big-result dates above.</span>}
+          {eventDays.isPending && <span className="sub">saving…</span>}
+        </div>
       </div>
 
       <Rules r={d.rules} capital={d.capital} />

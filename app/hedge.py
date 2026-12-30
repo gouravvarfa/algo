@@ -186,27 +186,39 @@ def system_lines(daily: list[tuple]) -> list[dict]:
 M15_AWAY = 30.0                      # points: a 15-minute turn counts when price went at least this far away from it
 
 
-def nearby_15m(minutes: list[tuple], day: dt.date, price: float) -> dict:
-    """Entry day's nearby 15-minute support / resistance (owner, 22 Dec 2026: "ajj entry li toh ajj ke near by support or resystance mark
-    kardenge agar ban rahe ha toh nhi toh nhi"): that day's 15-minute candles; a turn = a high above (low below) the 2 candles before and
-    the 2 after, from which price went M15_AWAY points away; the nearest turn above the price is the resistance, below it the support."""
-    bars: dict[dt.datetime, list[float]] = {}
-    for m in minutes:
-        t = m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]
-        if t.date() != day or not (SESSION_OPEN <= t.time() < SESSION_CLOSE):
-            continue
-        k = (t.hour * 60 + t.minute - 555) // 15
-        b = bars.setdefault(k, [m[1], m[2], m[3], m[4]])
-        b[1], b[2], b[3] = max(b[1], m[2]), min(b[2], m[3]), m[4]
-    ks = sorted(bars)
-    H = [bars[k][1] for k in ks]; L = [bars[k][2] for k in ks]
-    res = sup = None
-    for i in range(2, len(ks) - 2):
-        if H[i] > max(H[i - 2:i] + H[i + 1:i + 3]) and H[i] - min(L[i + 1:i + 5]) >= M15_AWAY and H[i] > price:
-            res = H[i] if res is None else min(res, H[i])
-        if L[i] < min(L[i - 2:i] + L[i + 1:i + 3]) and max(H[i + 1:i + 5]) - L[i] >= M15_AWAY and L[i] < price:
-            sup = L[i] if sup is None else max(sup, L[i])
-    return {"R": round(res, 2) if res is not None else None, "S": round(sup, 2) if sup is not None else None}
+def touched_15m(bars15: list[tuple], price: float, sw: int = 2, away: float = M15_AWAY) -> dict:
+    """The single MOST-TOUCHED 15-minute support / resistance (owner, 29 Dec 2026: "jo sabse jada touch point hai wahi wala 15 minute
+    karna hai ... har 15 minute nhi, warna har tutne ke bad square hojayega"): not every 15-minute level, only the strongest, so a weak
+    nearby level never rolls the week on noise. From 15-minute candles (t, open, high, low, close), a turn is a swing high above (swing low
+    below) `sw` candles each side from which price then ran `away` points; turns within ~0.4 ATR are ONE level and its touches are how many
+    turns it holds; returns the most-touched resistance above `price` and the most-touched support below it ({price, touches}), the nearer
+    of two equal-touch levels. None when the window is too short or no level qualifies."""
+    H = [float(b[2]) for b in bars15]; L = [float(b[3]) for b in bars15]; C = [float(b[4]) for b in bars15]
+    n = len(C)
+    if n < 2 * sw + 5:
+        return {"R": None, "S": None}
+    trs = [max(H[i] - L[i], abs(H[i] - C[i - 1]), abs(L[i] - C[i - 1])) for i in range(1, n)]
+    atr = sum(trs[-14:]) / min(14, len(trs))
+    tol = max(10.0, 0.4 * atr)                       # two turns this close are the same level
+    highs: list[float] = []; lows: list[float] = []
+    for i in range(sw, n - sw):
+        fwd_l = L[i + 1:i + 1 + 2 * sw]; fwd_h = H[i + 1:i + 1 + 2 * sw]
+        if H[i] > max(H[i - sw:i] + H[i + 1:i + sw + 1]) and (H[i] - min(fwd_l or [H[i]])) >= away:
+            highs.append(H[i])
+        if L[i] < min(L[i - sw:i] + L[i + 1:i + sw + 1]) and (max(fwd_h or [L[i]]) - L[i]) >= away:
+            lows.append(L[i])
+
+    def best(pivots: list[float], above: bool) -> dict | None:
+        picked = None
+        for p in [x for x in pivots if (x > price) == above]:
+            near = [q for q in pivots if abs(q - p) <= tol]
+            lvl = {"price": round(sum(near) / len(near), 2), "touches": len(near)}
+            if picked is None or lvl["touches"] > picked["touches"] or (
+                    lvl["touches"] == picked["touches"] and abs(lvl["price"] - price) < abs(picked["price"] - price)):
+                picked = lvl
+        return picked
+
+    return {"R": best(highs, True), "S": best(lows, False)}
 
 
 def all_lines(u: dict, pos: dict | None) -> list[float]:
@@ -220,6 +232,13 @@ def all_lines(u: dict, pos: dict | None) -> list[float]:
 def plan(event: str) -> tuple[str, str]:
     """(side closed for good, side rolled): support broken -> put out, call rolled; resistance broken -> call out, put rolled."""
     return ("PE", "CE") if event == "support" else ("CE", "PE")
+
+
+def is_event_day(st: dict, day: dt.date) -> bool:
+    """Owner, 29 Dec 2026 (Malkansview rule 1, "Don't trade on event and result days"): on an event / result day (RBI, Fed, Budget, big
+    results) the week takes NO new entry and NO roll. The owner keeps the dates (ISO 'YYYY-MM-DD') in the state; the market stays open and
+    every other strategy is untouched. An open position is still squared off on its hedge-expiry morning (closing risk is not a new trade)."""
+    return day.isoformat() in (st.get("event_days") or [])
 
 
 def lots_for(capital: float, lot_size: int, sides: list[tuple[dict, dict]]) -> int:
@@ -328,6 +347,20 @@ def set_lines(u: dict, lines: list[dict], now: dt.datetime) -> None:
             continue
         clean.append({"id": str(x.get("id") or uuid.uuid4().hex[:8]), "price": p, "tf": "W" if x.get("tf") == "W" else "D"})
     u["lines"] = clean                   # a line drawn / dragged is no longer written to the log (owner, 22 Dec 2026: "jo log hai unhe hatado")
+
+
+def set_event_days(st: dict, dates: list) -> list[str]:
+    """Owner rule 1: store the market-wide event / result days (ISO 'YYYY-MM-DD') on which the Weekly Hedge takes no new entry and no roll.
+    Returns the clean, de-duplicated, sorted list; a value that is not a date is dropped (the list is short and picked from a date field)."""
+    clean = []
+    for d in dates[:200]:
+        try:
+            clean.append(dt.date.fromisoformat(str(d)[:10]).isoformat())
+        except (ValueError, TypeError):
+            continue
+    clean = sorted(set(clean))
+    st["event_days"] = clean
+    return clean
 
 
 HAND_LINES_CLEARED = "2026-12-23"
@@ -584,19 +617,20 @@ class Runner:
             log.warning("hedge: no expiries: %s", exc)
             return
         roll_day = bool(exps) and exps[0] == today          # a weekly expiry day: square-off and new entry at 09:30
+        event_day = is_event_day(st, today)                  # owner rule 1: no new entry, no roll (the square-off still runs)
         bars = self._bars(today)
         done = sorted(b for b in bars if b <= now - dt.timedelta(seconds=3))
         changed = False
         for uid in list(st.get("users", {})):
             u = user_state(st, uid)
             try:
-                changed |= await self._user_step(u, now, done, bars, roll_day)
+                changed |= await self._user_step(u, now, done, bars, roll_day, event_day)
             except Exception:
                 log.exception("hedge: step failed for %s", uid[:8])
         if changed:
             save_state(st)
 
-    async def _user_step(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool) -> bool:
+    async def _user_step(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool, event_day: bool = False) -> bool:
         pos = u.get("position")
         if not u.get("enabled") and not pos:
             return False                           # switched off: no new entry (an open position is still managed till its expiry)
@@ -622,7 +656,7 @@ class Runner:
                         pos = None
                 if pos is not None:
                     return True                    # a leg had no price yet: tried again at the next poll
-                return await self._entry(u, now, done, bars, roll_day) or True
+                return await self._entry(u, now, done, bars, roll_day, event_day) or True
             for opt in list(pos.get("pending", [])):
                 if now.time() < dt.time(15, 25):
                     changed |= await self.open_side(u, opt, now, "retry")
@@ -634,33 +668,32 @@ class Runner:
             opt = REPICK.get(pos.get("id"))
             if opt and not pos.get("repicked") and opt in pos["sides"] and now.time() < dt.time(15, 25):
                 changed |= await self.repick(u, opt, now)
-            last = pos.get("last_bar")
-            for b in done:
-                key = b.strftime("%Y-%m-%d %H:%M")
-                if last and key <= last:
-                    continue
-                close = bars[b]
-                lines = all_lines(u, pos)
-                prev = pos.get("last_close")
-                w = pos.get("wait_break")
-                if w and ((close > w["line"]) if w["event"] == "support" else (close < w["line"])):   # back across the line before the trigger broke
-                    pos.pop("wait_break")
-                    lines = [x for x in lines if x != w["line"]]
-                    note(u, f"gap {'down' if w['event'] == 'support' else 'up'}: the {key[11:]} close {close:.2f} is back across {w['line']:g} before "
-                            f"the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} broke: no roll", b)
-                ev = crossed(prev, close, lines)
-                if ev:
-                    await self._broken(u, pos, ev, prev, close, lines, b, b)
-                pos["last_bar"], pos["last_close"] = key, close
-                changed = True
-            if pos.get("opened", "")[:10] == today.isoformat():
-                changed |= self._mark_15m(u, pos, today, bars)       # after the break check: a line broken by this close is acted on first
+            if not event_day:                                # owner rule 1: no roll on an event / result day; the move is re-checked next day
+                last = pos.get("last_bar")
+                for b in done:
+                    key = b.strftime("%Y-%m-%d %H:%M")
+                    if last and key <= last:
+                        continue
+                    close = bars[b]
+                    lines = all_lines(u, pos)
+                    prev = pos.get("last_close")
+                    w = pos.get("wait_break")
+                    if w and ((close > w["line"]) if w["event"] == "support" else (close < w["line"])):   # back across the line before the trigger broke
+                        pos.pop("wait_break")
+                        lines = [x for x in lines if x != w["line"]]
+                        note(u, f"gap {'down' if w['event'] == 'support' else 'up'}: the {key[11:]} close {close:.2f} is back across {w['line']:g} before "
+                                f"the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} broke: no roll", b)
+                    ev = crossed(prev, close, lines)
+                    if ev:
+                        await self._broken(u, pos, ev, prev, close, lines, b, b)
+                    pos["last_bar"], pos["last_close"] = key, close
+                    changed = True
             w = pos.get("wait_break")
             if w and w["bar"][:10] != today.isoformat():
                 pos.pop("wait_break")
                 note(u, f"gap of {w['bar'][:10]}: the first 15-minute {'low' if w['event'] == 'support' else 'high'} {w['trigger']:g} never broke that day: no roll", now)
                 changed = True
-            elif w:
+            elif w and not event_day:
                 hit = first_beyond(self._minutes(), dt.datetime.fromisoformat(w["bar"]), w["trigger"], w["event"])
                 if hit:
                     pos.pop("wait_break")
@@ -668,7 +701,7 @@ class Runner:
                     await self.on_break(u, w["event"], hit[1], w["line"], hit[0])
                     changed = True
             return changed
-        return await self._entry(u, now, done, bars, roll_day)
+        return await self._entry(u, now, done, bars, roll_day, event_day)
 
     async def _broken(self, u: dict, pos: dict, ev: str, prev: float, close: float, lines: list[float], b: dt.datetime, at: dt.datetime) -> None:
         """A 15-minute close (bar `b`) beyond a line: roll at once, or on a GAP day wait for the first 15-minute low / high."""
@@ -721,27 +754,36 @@ class Runner:
         return lines
 
     async def _set_system_lines(self, u: dict, pos: dict, now: dt.datetime) -> None:
-        """The system's daily / weekly lines for this week (owner, 22 Dec 2026: "weekly or daily me support abb tumh khud mark karoge"):
-        drawn at the entry and kept for the whole week, so a roll is never decided by a line that moved."""
+        """The system's daily / weekly lines AND the most-touched 15-minute line for this week (owner, 22 Dec 2026: "weekly or daily me
+        support abb tumh khud mark karoge"; 29 Dec 2026: the 15-minute line is the single most-touched one): worked out at the entry and
+        kept for the whole week, so a roll is never decided by a line that moved."""
         lines = await asyncio.to_thread(self.system_lines_for, now.date())
         pos["auto_lines"] = lines
         if lines:
             note(u, "system lines for this week: " + ", ".join(f"{x['price']:.0f} ({'weekly' if x['tf'] == 'W' else 'daily'} "
                                                               f"{'resistance' if x['kind'] == 'R' else 'support'})" for x in lines), now)
+        m15 = await asyncio.to_thread(self._m15_touched_lines, now.date(), pos.get("spot") or 0.0)
+        pos["m15_lines"] = m15
+        note(u, "15-minute most-touched lines: " + (", ".join(f"{x['price']:.0f} ({'resistance' if x['kind'] == 'R' else 'support'}, "
+                                                              f"{x['touches']} touches)" for x in m15) or "none"), now)
 
-    def _mark_15m(self, u: dict, pos: dict, today: dt.date, bars: dict) -> bool:
-        """On the entry day only: the nearest 15-minute resistance above / support below (if one formed), kept for the week."""
-        done = sorted(bars)
-        if not done:
-            return False
-        last = max(done)
-        nb = nearby_15m([m for m in self._minutes() if (m[0].replace(tzinfo=None) if m[0].tzinfo else m[0]) < last], today, bars[last])
-        new = [{"id": f"m15-{k}", "price": v, "tf": "15", "auto": True, "kind": k} for k, v in (("R", nb["R"]), ("S", nb["S"])) if v is not None]
-        if new == pos.get("m15_lines", []):
-            return False
-        pos["m15_lines"] = new
-        note(u, "15-minute nearby lines: " + (", ".join(f"{x['price']:.0f} ({'resistance' if x['kind'] == 'R' else 'support'})" for x in new) or "none"), last)
-        return True
+    def _m15_touched_lines(self, day: dt.date, price: float) -> list[dict]:
+        """This week's 15-minute lines (owner, 29 Dec 2026): the single MOST-TOUCHED resistance above the entry price and support below it,
+        from the stored 15-minute NIFTY candles of the last few weeks (not every 15-minute level, so a weak nearby level does not roll on noise)."""
+        if not price:
+            return []
+        try:
+            from app.live import candle_store
+            since = dt.datetime.combine(day - dt.timedelta(days=25), dt.time())
+            df = candle_store.get(NIFTY_TOKEN, "FIFTEEN_MINUTE", since)
+            end = dt.datetime.combine(day, ENTRY_BAR)
+            bars15 = [(t, r.open, r.high, r.low, r.close) for t, r in df.iterrows() if _naive_t(t) < end]
+        except Exception:
+            log.exception("hedge: 15-minute candles for the most-touched line not read")
+            return []
+        nb = touched_15m(bars15, float(price))
+        return [{"id": f"m15-{k}", "price": lvl["price"], "tf": "15", "auto": True, "kind": k, "touches": lvl["touches"]}
+                for k, lvl in (("R", nb["R"]), ("S", nb["S"])) if lvl is not None]
 
     def _stored_close(self, b: dt.datetime) -> float | None:
         """The close of the stored 15-minute NIFTY candle that ENDS at `b` (the store keys a candle by its start)."""
@@ -774,25 +816,38 @@ class Runner:
             await self._broken(u, pos, ev, prev, close, lines, b, now)
         return True
 
-    async def _entry(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool) -> bool:
+    async def _entry(self, u: dict, now: dt.datetime, done: list, bars: dict, roll_day: bool, event_day: bool = False) -> bool:
         today = now.date()
-        if not u.get("enabled") or not roll_day or now.time() < ENTRY_BAR or now.time() > LAST_ENTRY:
+        await_entry = u.get("await_entry")                    # a weekly entry deferred off an event / result day, waiting for a normal day
+        if not u.get("enabled") or (not roll_day and not await_entry) or now.time() < ENTRY_BAR or now.time() > LAST_ENTRY:
             return False
         if any(c.get("opened", "")[:10] == today.isoformat() for c in u["cycles"]):
             return False                           # already traded (and settled) a cycle that began today
         bar = dt.datetime.combine(today, ENTRY_BAR)
         if bar not in bars and now.time() < dt.time(9, 32):
             return False
+        carry = u.get("carry") or {}
+        if await_entry and await_entry.get("sides"):
+            sides = tuple(await_entry["sides"])               # keep the direction decided at the deferred week's square-off
+        elif carry.get("day") == today.isoformat() and carry.get("sides"):
+            sides = tuple(carry["sides"])
+        else:
+            sides = ("CE", "PE")
+        if event_day:                                         # owner rule 1: hold the new weekly entry for the next normal trading day
+            if (u.get("await_entry") or {}).get("sides") != list(sides):
+                u["await_entry"] = {"sides": list(sides), "since": today.isoformat()}
+                u.pop("carry", None)
+                note(u, f"event / result day {today}: new weekly entry held (owner rule 1, Malkansview); taken on the next normal day", now)
+            return True
         vix = self._vix()
         if vix is None:
             if not u["log"] or "no India VIX" not in u["log"][0]["msg"]:
                 note(u, "entry waits: no India VIX price yet", now)
             return False
-        carry = u.get("carry") or {}
-        sides = tuple(carry["sides"]) if carry.get("day") == today.isoformat() and carry.get("sides") else ("CE", "PE")
         await self.enter(u, now, vix, bars.get(bar) or self.ltp(NIFTY_TOKEN) or 0.0, sides)
         if u.get("position"):
             u.pop("carry", None)
+            u.pop("await_entry", None)
             pos = u["position"]
             await self._set_system_lines(u, pos, now)
             last = max((b for b in done), default=None)
