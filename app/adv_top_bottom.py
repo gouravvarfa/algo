@@ -22,10 +22,14 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 STATE_PATH = Path("data/adv_top_bottom/state.json")
-STOCK_BREAKEVEN_PCT = 3.0            # the Top Bottom stock rule (index is 2%); Advanced is user-picked stocks
+STOCK_BREAKEVEN_PCT = 0.03          # FRACTION, as the engine wants (entry x (1+pct)): stocks arm the breakeven stop at +3%,
+                                    # exactly like Top Bottom. Indices pass breakeven_pct=None -> the engine's own 2% index rule.
 DAILY_DAYS = 1900                    # ~5 years of daily candles, like the Top Bottom backtest
 MAX_STOCKS = 30                      # per person, a sane cap
 RECENT_TRADES = 40
+# Tradeable indices a person can add (same F&O universe as Top Bottom): each resolves as an index for its daily candles
+# and has a listed index future for its lot size. Space-less tokens, so _clean_symbol keeps them whole.
+INDICES = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")
 
 
 # ------------------------------------------------------------------------------------------------------------ state
@@ -59,14 +63,30 @@ def user_state(st: dict, uid: str) -> dict:
 
 
 def universe() -> list[str]:
-    """The F&O stock list (liquid, tradeable names), for the add-stock search suggestions. Shipped with the code and
-    self-updated daily (app/fo_list.py); [] if it cannot be read, so the add box still works by typing a full symbol."""
+    """The add-box search list: the tradeable indices first, then the F&O stock names (liquid futures — app/fo_list.py,
+    shipped with the code and self-updated daily). The indices are always offered even if the stock list cannot be read,
+    and typing a full symbol always works too."""
     try:
         from app import fo_list
-        return sorted(fo_list.symbols())
+        stocks = sorted(fo_list.symbols())
     except Exception:
         log.debug("adv-top-bottom: F&O universe unavailable", exc_info=True)
-        return []
+        stocks = []
+    return list(INDICES) + [s for s in stocks if s not in INDICES]
+
+
+async def _future_lot(symbol: str) -> int:
+    """The real exchange lot size from the nearest listed future (stock FUTSTK or index FUTIDX), straight from Angel
+    One's own scrip master — never guessed. 0 if the name has no listed future (then P&L stays in points, not rupees)."""
+    try:
+        from app.providers import angelone_scrip_master as sm
+        up = symbol.strip().upper()
+        contracts = [c for c in await sm.get_future_contracts(up) if c.underlying.upper() == up]
+        if contracts:
+            return int(min(contracts, key=lambda c: c.expiry).lot_size or 0)
+    except Exception:
+        log.debug("adv-top-bottom: lot-size lookup failed for %s", symbol, exc_info=True)
+    return 0
 
 
 def note(u: dict, msg: str, now: dt.datetime) -> None:
@@ -112,19 +132,20 @@ def _iso(x) -> str:
 
 def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[float], lows: list[float],
                     closes: list[float], breakeven_pct: float | None = STOCK_BREAKEVEN_PCT,
-                    recent: int = RECENT_TRADES) -> dict:
+                    recent: int = RECENT_TRADES, instrument_class: str = "STOCK", lot_size: int = 0) -> dict:
     """Pure: real daily OHLC in, the Advanced Top Bottom view out. Transforms to Heikin-Ashi bodies, then runs the
-    Top Bottom engine on the HA-close line (intraday=None -> pure close-driven). No I/O; unit-tested on its own."""
+    Top Bottom engine on the HA-close line (intraday=None -> pure close-driven), one lot of `lot_size` so the P&L is in
+    rupees like Top Bottom (points when lot_size is 0). No I/O; unit-tested on its own."""
     from app.strategy.top_bottom.backtest import SWING_LEFT_BARS, SWING_RIGHT_BARS, run_top_bottom_backtest
     from app.strategy.top_bottom.swing_detection import detect_confirmed_swings
     from app.strategy.top_bottom.heikin_ashi import ha_series
 
     hd, ho, hh, hl, hc = ha_series(dates, opens, highs, lows, closes)
     if not hc:
-        return {"symbol": symbol, "candles": [], "swings": [], "latest_top": None, "latest_bottom": None,
-                "position": None, "trades": [], "last_close": None}
+        return {"symbol": symbol, "instrument_class": instrument_class, "lot_size": lot_size, "candles": [], "swings": [],
+                "latest_top": None, "latest_bottom": None, "position": None, "trades": [], "last_close": None}
 
-    _signals, trades = run_top_bottom_backtest(symbol, symbol, "", "STOCK", 0, hd, hc, ho,
+    _signals, trades = run_top_bottom_backtest(symbol, symbol, "", instrument_class, lot_size, hd, hc, ho,
                                                intraday=None, highs=hh, lows=hl, breakeven_pct=breakeven_pct)
     swings = detect_confirmed_swings(hd, hc, SWING_LEFT_BARS, SWING_RIGHT_BARS)
     latest_top = next((s.price for s in reversed(swings) if s.kind == "TOP"), None)
@@ -137,17 +158,20 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
         unreal = (last_close - open_trade.entry_price) if open_trade.direction == "BUY" else (open_trade.entry_price - last_close)
         position = {"direction": open_trade.direction, "entry_date": _iso(open_trade.entry_date),
                     "entry_price": round(open_trade.entry_price, 2), "system_point": round(open_trade.system_point, 2),
-                    "active_stop": round(open_trade.active_stop, 2), "pnl_points": round(unreal, 2)}
+                    "active_stop": round(open_trade.active_stop, 2), "pnl_points": round(unreal, 2),
+                    "pnl_rupees": round(unreal * lot_size, 2) if lot_size else None}
 
     def trade_row(t):
         return {"direction": t.direction, "entry_date": _iso(t.entry_date), "entry_price": round(t.entry_price, 2),
                 "exit_date": _iso(t.exit_date) if t.exit_date else None,
                 "exit_price": round(t.exit_price, 2) if t.exit_price is not None else None,
                 "exit_reason": t.exit_reason, "pnl_points": round(t.pnl_points, 2) if t.pnl_points is not None else None,
-                "open": t.is_open}
+                "pnl_rupees": round(t.pnl_amount, 2) if t.pnl_amount is not None else None, "open": t.is_open}
 
     return {
         "symbol": symbol,
+        "instrument_class": instrument_class,
+        "lot_size": lot_size,
         "candles": [{"date": _iso(d), "open": round(o, 2), "close": round(c, 2)} for d, o, c in zip(hd, ho, hc)],
         "swings": [{"kind": s.kind, "date": _iso(s.pivot_date), "confirmed_date": _iso(s.confirmed_date), "price": round(s.price, 2)} for s in swings],
         "latest_top": round(latest_top, 2) if latest_top is not None else None,
@@ -159,17 +183,28 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
 
 
 async def evaluate(provider, symbol: str, now: dt.datetime) -> dict:
-    """Fetch this stock's real daily candles and return its Advanced Top Bottom view. Reads candles only; no order."""
+    """Fetch this instrument's real daily candles and return its Advanced Top Bottom view. An index resolves as an index
+    (the engine's own 2% breakeven rule); every other name is an F&O stock (3%). It is sized at one lot of the real
+    futures lot size, like Top Bottom. Reads candles only; never places an order."""
     from app.indicators.confirmed_bars import drop_incomplete_trailing_daily_bar
-    m = await provider.resolve_equity(symbol)
+    sym = _clean_symbol(symbol)
+    is_index = sym in INDICES
+    if is_index:
+        m = await provider.resolve_index(sym)
+        klass, breakeven = "INDEX", None          # None -> the engine's own index breakeven rule (2%)
+    else:
+        m = await provider.resolve_equity(sym)
+        klass, breakeven = "STOCK", STOCK_BREAKEVEN_PCT
     if m is None:
-        raise LookupError(f"{symbol}: not found")
+        raise LookupError(f"{sym}: not found")
+    lot = await _future_lot(sym)
     df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, now - dt.timedelta(days=DAILY_DAYS), now)
     if len(df):
         df = df[df.index.dayofweek < 5]
         df = drop_incomplete_trailing_daily_bar(df, now)
     if not len(df):
-        return {"symbol": symbol, "candles": [], "swings": [], "latest_top": None, "latest_bottom": None,
-                "position": None, "trades": [], "last_close": None}
+        return {"symbol": sym, "instrument_class": klass, "lot_size": lot, "candles": [], "swings": [],
+                "latest_top": None, "latest_bottom": None, "position": None, "trades": [], "last_close": None}
     dates = [d.to_pydatetime() if hasattr(d, "to_pydatetime") else d for d in df.index]
-    return evaluate_series(symbol, dates, list(df["open"]), list(df["high"]), list(df["low"]), list(df["close"]))
+    return evaluate_series(sym, dates, list(df["open"]), list(df["high"]), list(df["low"]), list(df["close"]),
+                           breakeven_pct=breakeven, instrument_class=klass, lot_size=lot)
