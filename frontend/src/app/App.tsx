@@ -9,6 +9,7 @@ import { Shell } from './Shell'
 
 // every page is its own chunk: opening the Simulator does not download the Developer panel
 const TopBottomPage = lazy(() => import('../features/topbottom/TopBottomPage'))
+const AdvancedTopBottomPage = lazy(() => import('../features/advtopbottom/AdvancedTopBottomPage'))
 const SimulatorPage = lazy(() => import('../features/simulator/SimulatorPage'))
 const OptionsJournalPage = lazy(() => import('../features/journal/OptionsJournalPage'))
 const DryRunPage = lazy(() => import('../features/dryrun/DryRunPage'))
@@ -71,6 +72,7 @@ export function App() {
       <Route element={<Shell />}>
         <Route path="/" element={<Home />} />
         <Route path="/top-bottom" element={<Guard><TopBottomPage /></Guard>} />
+        <Route path="/advanced-top-bottom" element={<Guard><AdvancedTopBottomPage /></Guard>} />
         <Route path="/simulator" element={<Guard><SimulatorPage /></Guard>} />
         <Route path="/builder" element={<Guard><BuilderPage view="builder" /></Guard>} />
         <Route path="/backtesting" element={<Guard><BuilderPage view="backtest" /></Guard>} />

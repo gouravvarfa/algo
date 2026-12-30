@@ -579,6 +579,91 @@ async def hedge_real_view(request: Request):
     return hedge.real_view(u)
 
 
+# ---- Advanced Top Bottom (owner, 30 Dec 2026): the Top Bottom system on a Heikin-Ashi line, each person's OWN stocks
+# (add / remove), paper only — no admin list, no auto-picking, nothing places a real order. See app/adv_top_bottom.py.
+class AdvTbStock(BaseModel):
+    symbol: str
+
+
+_adv_tb_lock = asyncio.Lock()
+_ADV_TB_CACHE: "dict[str, tuple[float, dict]]" = {}      # symbol -> (monotonic fetched_at, view); daily data, cached a while
+_ADV_TB_TTL = 900.0
+
+
+async def _adv_tb_eval(symbol: str, now) -> dict:
+    import time as _time
+    hit = _ADV_TB_CACHE.get(symbol)
+    if hit and _time.monotonic() - hit[0] < _ADV_TB_TTL:
+        return hit[1]
+    if engine is None:
+        return {"symbol": symbol, "error": "starting"}
+    from app import adv_top_bottom as adv
+    try:
+        view = await adv.evaluate(engine.angel.provider, symbol, now)
+    except LookupError:
+        return {"symbol": symbol, "error": "not found"}
+    except Exception:
+        log.exception("adv-top-bottom: %s failed", symbol)
+        return {"symbol": symbol, "error": "could not evaluate"}
+    _ADV_TB_CACHE[symbol] = (_time.monotonic(), view)
+    return view
+
+
+@app.get("/api/adv-top-bottom")
+async def adv_tb_view(request: Request):
+    """Each of the person's own stocks evaluated on its Heikin-Ashi Top Bottom line (position, levels, trades). Read-only."""
+    from app import adv_top_bottom as adv
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    now = now_ist()
+    async with _adv_tb_lock:
+        st = adv.load_state()
+        u = adv.user_state(st, me["id"])
+        stocks = list(u["stocks"])
+        logrows = u.get("log", [])[:50]
+    sem = asyncio.Semaphore(3)
+
+    async def _one(sym: str) -> dict:
+        async with sem:
+            return await _adv_tb_eval(sym, now)
+
+    views = await asyncio.gather(*[_one(s) for s in stocks]) if stocks else []
+    return {"stocks": list(views), "symbols": stocks, "log": logrows,
+            "rules": {"breakeven_pct": adv.STOCK_BREAKEVEN_PCT, "max_stocks": adv.MAX_STOCKS, "swing_bars": 1}}
+
+
+@app.post("/api/adv-top-bottom/add")
+async def adv_tb_add(body: AdvTbStock, request: Request):
+    """Add one stock to the person's own Advanced Top Bottom list."""
+    from app import adv_top_bottom as adv
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _adv_tb_lock:
+        st = adv.load_state()
+        u = adv.user_state(st, me["id"])
+        ok, msg = adv.add_stock(u, body.symbol, now_ist())
+        if ok:
+            adv.save_state(st)
+        symbols = list(u["stocks"])
+    return {"ok": ok, "message": msg, "symbols": symbols}
+
+
+@app.post("/api/adv-top-bottom/remove")
+async def adv_tb_remove(body: AdvTbStock, request: Request):
+    """Remove one specific stock from the person's own Advanced Top Bottom list."""
+    from app import adv_top_bottom as adv
+    from app.paper_trading.engine import now_ist
+    me = _logged_in(request)
+    async with _adv_tb_lock:
+        st = adv.load_state()
+        u = adv.user_state(st, me["id"])
+        ok, msg = adv.remove_stock(u, body.symbol, now_ist())
+        if ok:
+            adv.save_state(st)
+        symbols = list(u["stocks"])
+    return {"ok": ok, "message": msg, "symbols": symbols}
+
+
 class ChannelSettings(BaseModel):
     enabled: bool | None = None
     capital: float | None = None

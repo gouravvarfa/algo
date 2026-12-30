@@ -22,6 +22,7 @@ interface Item { to: string; label: string; icon: IconName; tone?: string }
 
 const MAIN: Item[] = [
   { to: '/top-bottom', label: 'Top Bottom', icon: 'chart', tone: 'blue' },
+  { to: '/advanced-top-bottom', label: 'Advanced Top Bottom', icon: 'chart', tone: 'sky' },
   { to: '/real-trades', label: 'Real Trades', icon: 'money', tone: 'green' },
   { to: '/auto-stocks', label: 'Auto Stocks', icon: 'stack', tone: 'emerald' },
   { to: '/weekly-hedge', label: 'Weekly Hedge', icon: 'chain', tone: 'orange' },
