@@ -58,6 +58,17 @@ def user_state(st: dict, uid: str) -> dict:
     return u
 
 
+def universe() -> list[str]:
+    """The F&O stock list (liquid, tradeable names), for the add-stock search suggestions. Shipped with the code and
+    self-updated daily (app/fo_list.py); [] if it cannot be read, so the add box still works by typing a full symbol."""
+    try:
+        from app import fo_list
+        return sorted(fo_list.symbols())
+    except Exception:
+        log.debug("adv-top-bottom: F&O universe unavailable", exc_info=True)
+        return []
+
+
 def note(u: dict, msg: str, now: dt.datetime) -> None:
     u.setdefault("log", []).insert(0, {"at": now.strftime("%Y-%m-%d %H:%M"), "msg": msg})
     u["log"] = u["log"][:100]

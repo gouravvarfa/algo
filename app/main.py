@@ -628,7 +628,7 @@ async def adv_tb_view(request: Request):
             return await _adv_tb_eval(sym, now)
 
     views = await asyncio.gather(*[_one(s) for s in stocks]) if stocks else []
-    return {"stocks": list(views), "symbols": stocks, "log": logrows,
+    return {"stocks": list(views), "symbols": stocks, "log": logrows, "universe": adv.universe(),
             "rules": {"breakeven_pct": adv.STOCK_BREAKEVEN_PCT, "max_stocks": adv.MAX_STOCKS, "swing_bars": 1}}
 
 

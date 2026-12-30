@@ -11,7 +11,7 @@ interface StockView {
   symbol: string; candles?: Candle[]; swings?: Swing[]; latest_top?: number | null; latest_bottom?: number | null
   position?: Position | null; trades?: TradeRow[]; last_close?: number | null; error?: string
 }
-interface AdvData { stocks: StockView[]; symbols: string[]; log: { at: string; msg: string }[]; rules: { breakeven_pct: number; max_stocks: number; swing_bars: number } }
+interface AdvData { stocks: StockView[]; symbols: string[]; universe?: string[]; log: { at: string; msg: string }[]; rules: { breakeven_pct: number; max_stocks: number; swing_bars: number } }
 
 const fmt = (v: number | null | undefined, d = 2) => (v == null ? '–' : v.toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d }))
 const pts = (v: number | null | undefined) => (v == null ? '–' : `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)} pts`)
@@ -109,11 +109,18 @@ export default function AdvancedTopBottomPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['adv-top-bottom'] }),
   })
   const [typed, setTyped] = useState('')
+  const [focused, setFocused] = useState(false)
 
   if (q.isError) return <div className="page"><div className="card"><h2>Advanced Top Bottom</h2><p className="sub">Could not load. Please refresh.</p></div></div>
   if (!q.data) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
   const d = q.data
-  const submit = () => { const s = typed.trim(); if (s) { add.mutate(s); setTyped('') } }
+  const pick = (sym: string) => { add.mutate(sym); setTyped(''); setFocused(false) }
+  const submit = () => { const s = typed.trim(); if (s) pick(s) }
+  const q2 = typed.trim().toUpperCase()
+  const matches = q2
+    ? (d.universe ?? []).filter((s) => s.includes(q2) && !d.symbols.includes(s))
+      .sort((a, b) => (a.startsWith(q2) ? 0 : 1) - (b.startsWith(q2) ? 0 : 1) || a.localeCompare(b)).slice(0, 10)
+    : []
 
   return (
     <div className="page">
@@ -127,10 +134,28 @@ export default function AdvancedTopBottomPage() {
               all work exactly as Top Bottom, on that line. You pick your own stocks; it is end-of-day and paper only.
             </div>
           </div>
-          <div className="row" style={{ gap: 6 }}>
-            <input value={typed} onChange={(e) => setTyped(e.target.value.toUpperCase())}
-              onKeyDown={(e) => { if (e.key === 'Enter') submit() }} placeholder="Add a stock (e.g. RELIANCE)"
-              style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid var(--border,#dfe4ec)', minWidth: 200 }} />
+          <div className="row" style={{ gap: 6, alignItems: 'flex-start' }}>
+            <div style={{ position: 'relative' }}>
+              <input value={typed} onChange={(e) => setTyped(e.target.value.toUpperCase())}
+                onFocus={() => setFocused(true)} onBlur={() => window.setTimeout(() => setFocused(false), 150)}
+                onKeyDown={(e) => { if (e.key === 'Enter') submit() }} placeholder="Add a stock (e.g. RELIANCE)" autoComplete="off"
+                style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid var(--border,#dfe4ec)', minWidth: 220 }} />
+              {focused && matches.length > 0 && (
+                <div role="listbox" style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 30, marginTop: 4, maxHeight: 280, overflowY: 'auto',
+                  background: 'var(--surface,#fff)', border: '1px solid var(--border,#dfe4ec)', borderRadius: 8, boxShadow: '0 8px 22px rgba(0,0,0,.14)' }}>
+                  {matches.map((s) => {
+                    const i = s.indexOf(q2)
+                    return (
+                      <div key={s} role="option" aria-selected={false} title={`Add ${s}`}
+                        onMouseDown={(e) => { e.preventDefault(); pick(s) }}
+                        style={{ padding: '8px 10px', cursor: 'pointer', fontSize: 14, whiteSpace: 'nowrap' }}
+                        onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover,#f1f4f9)')}
+                        onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}>
+                        {i < 0 ? s : <>{s.slice(0, i)}<b>{s.slice(i, i + q2.length)}</b>{s.slice(i + q2.length)}</>}
+                      </div>)
+                  })}
+                </div>)}
+            </div>
             <button className="btn primary" disabled={add.isPending || !typed.trim()} onClick={submit}>Add</button>
           </div>
         </div>
