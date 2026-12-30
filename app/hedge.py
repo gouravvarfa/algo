@@ -479,6 +479,66 @@ class Runner:
                 return c.symbol
         return str(token)
 
+    # ---- as-if-real book (owner, 30 Dec 2026): a parallel PAPER book that accounts each fill the way real money would
+    # — real depth-based slippage (the one NSE order book, common to every broker) + per-broker charges — so the paper
+    # P&L tracks what real money would net. Everything here is GATED on u["as_if_real"]: for an ordinary user none of it
+    # runs and the normal book is untouched. A fill enqueues a plain-dict intent (sync-safe); the batch is drained once a
+    # step in step() (async), where the depth snapshot and the Sahi price are read and app.hedge_real keeps the books.
+    def _enq(self, u: dict, intent: dict) -> None:
+        u.setdefault("_rq", []).append(intent)
+
+    async def _depth(self, tokens: list[str]) -> dict:
+        """Best-5 depth for the legs, via the SAME Angel session the feed already uses: a read-only market-data call,
+        no new login and no order. {} on any error, so a missing snapshot only means zero slippage, never a failure."""
+        toks = [str(t) for t in dict.fromkeys(tokens) if t]
+        if not toks:
+            return {}
+        try:
+            from app.providers import angelone_client
+            session = await self.engine.provider.get_session()
+            return await angelone_client.get_market_depth(session, "NFO", toks)
+        except Exception:
+            log.debug("as-if-real: depth snapshot unavailable", exc_info=True)
+            return {}
+
+    def _sahi_ltp(self, token: str) -> float | None:
+        """Best-effort Sahi-feed price for the same option. Sahi uses its own 'S'+id tokens, so until the Angel->Sahi
+        option map is wired (the comparison view, next step) this returns None and the Angel price — the SAME real NSE
+        instrument — is used for both ledgers; the two then differ only by brokerage, which is the real difference."""
+        return None
+
+    async def _drain_real(self, u: dict, now: dt.datetime) -> bool:
+        """Apply this step's enqueued fills to the as-if-real book: ONE depth snapshot for every leg in the batch, then
+        each fill in the order it happened (so a roll's close-then-reopen lands in the right order)."""
+        q = u.get("_rq") or []
+        u["_rq"] = []
+        if not q:
+            return False
+        from app import hedge_real
+        book = u.get("real_book")
+        if book is None:
+            book = u["real_book"] = hedge_real.new_book(u.get("real_brokerage"))
+        toks = [leg["token"] for it in q for leg in (it["sell"], it["hedge"])]
+        depth = await self._depth(toks)
+
+        def leg(x: dict, qty: float) -> dict:
+            tok = str(x["token"])
+            sahi = self._sahi_ltp(tok)
+            d = depth.get(tok) or {}
+            return {"token": tok, "strike": x["strike"], "qty": qty,
+                    "price": {"angel": x["angel"], "sahi": x["angel"] if sahi is None else sahi},
+                    "depth": {"bids": d.get("bids") or [], "asks": d.get("asks") or []}}
+
+        for it in q:
+            qty = it["qty"]
+            if it["kind"] == "open":
+                hedge_real.open_side(book, it["opt"], leg(it["sell"], qty), leg(it["hedge"], qty), it["t"])
+            elif it.get("settle") is not None:
+                hedge_real.settle_side(book, it["opt"], float(it["settle"]), it["t"])
+            else:
+                hedge_real.close_side(book, it["opt"], leg(it["sell"], qty), leg(it["hedge"], qty), it["t"], why=it.get("why", "close"))
+        return True
+
     # ---- one side
     async def open_side(self, u: dict, opt: str, now: dt.datetime, why: str) -> bool:
         pos = u["position"]
@@ -506,6 +566,10 @@ class Runner:
         pos["credit"] = round(pos.get("credit", 0.0) + (sell["ltp"] - hedge["ltp"]) * qty, 2)
         note(u, f"{why}: SELL {opt} {sell['strike']:.0f} {sx.strftime('%d %b')} @ {sell['ltp']:.2f}, BUY {opt} {hedge['strike']:.0f} {hx.strftime('%d %b')} @ {hedge['ltp']:.2f}, "
                 f"{pos['lots']} lot ({qty} qty), NIFTY {spot:.2f}", now)
+        if u.get("as_if_real"):
+            self._enq(u, {"kind": "open", "opt": opt, "t": pos["sides"][opt]["opened"], "qty": qty,
+                          "sell": {"token": sell["token"], "strike": sell["strike"], "angel": sell["ltp"]},
+                          "hedge": {"token": hedge["token"], "strike": hedge["strike"], "angel": hedge["ltp"]}})
         return True
 
     async def repick(self, u: dict, opt: str, now: dt.datetime) -> bool:
@@ -544,6 +608,11 @@ class Runner:
         del pos["sides"][opt]
         note(u, f"{why}: closed {opt} {s['sell']['strike']:.0f}/{s['hedge']['strike']:.0f} at {px[s['sell']['token']]:.2f}/{px[s['hedge']['token']]:.2f}, "
                 f"P&L Rs {pnl:,.0f}", now)
+        if u.get("as_if_real"):
+            self._enq(u, {"kind": "close", "opt": opt, "t": now.strftime("%Y-%m-%d %H:%M"), "why": why, "qty": s["qty"],
+                          "settle": settle,
+                          "sell": {"token": s["sell"]["token"], "strike": s["sell"]["strike"], "angel": px[s["sell"]["token"]]},
+                          "hedge": {"token": s["hedge"]["token"], "strike": s["hedge"]["strike"], "angel": px[s["hedge"]["token"]]}})
         return True
 
     # ---- events
@@ -568,6 +637,9 @@ class Runner:
                          "vix": round(vix, 2), "lots": lots, "lot_size": lot,
                          "opened": now.strftime("%Y-%m-%d %H:%M"), "spot": spot_bar, "sides": {}, "realized": 0.0, "credit": 0.0,
                          "breaks": [], "rolls": 0}
+        if u.get("as_if_real") and not u.get("real_book"):
+            from app import hedge_real
+            u["real_book"] = hedge_real.new_book(u.get("real_brokerage"))   # fresh once, then accumulates forward across cycles (2 % tracking)
         note(u, f"ENTRY: VIX {vix:.2f} -> sell {ex.strftime('%d %b')}, hedge {hx.strftime('%d %b')} "
                 f"({'VIX below 15: sell the week after, hedge the current week' if vix < VIX_CUT else 'VIX 15 or more: both the current week'}); "
                 f"squared off on {hx.strftime('%a %d %b')} 09:30"
@@ -670,6 +742,8 @@ class Runner:
             u = user_state(st, uid)
             try:
                 changed |= await self._user_step(u, now, done, bars, roll_day, event_day, pre_event, next_td)
+                if u.get("as_if_real") and u.get("_rq"):
+                    changed |= await self._drain_real(u, now)
             except Exception:
                 log.exception("hedge: step failed for %s", uid[:8])
         if changed:
@@ -979,3 +1053,30 @@ def view(u: dict, runner: Runner | None) -> dict:
             "rules": {"sell": SELL_TARGET, "hedge": HEDGE_TARGET, "vix_cut": VIX_CUT, "risk": RISK_SHARE, "sell_band": list(SELL_BAND),
                       "hedge_band": list(HEDGE_BAND), "max_lots": lots_for(u.get("capital", DEFAULT_CAPITAL), 65, []), "lots_per_crore": LOTS_PER_CRORE, "month_target": MONTH_TARGET, "min_width": MIN_WIDTH, "entry": ENTRY_BAR.strftime("%H:%M"),
                       "last_entry": LAST_ENTRY.strftime("%H:%M")}}
+
+
+def real_view(u: dict) -> dict:
+    """The as-if-real book for the page (owner, 30 Dec 2026): per-source P&L (realized / slippage / charges / net), the
+    roll-by-roll history, the open sides, and progress against the 2 % month target. Separate from view() so the live
+    book's payload is untouched. {"on": False} until the owner switches it on."""
+    book = u.get("real_book")
+    if not u.get("as_if_real") and not book:
+        return {"on": False}
+    from app import hedge_real
+    cap = u.get("capital", DEFAULT_CAPITAL)
+    out = {"on": bool(u.get("as_if_real")), "since": u.get("real_since"), "capital": cap,
+           "target_month": round(cap * MONTH_TARGET, 2), "sources": list(hedge_real.SOURCES)}
+    if book is None:
+        out.update({"brokerage": None, "summary": None, "pct": None, "open_sides": [], "history": []})
+        return out
+    summ = hedge_real.summary(book)
+    out.update({
+        "brokerage": book.get("brokerage"),
+        "summary": summ,
+        "pct": {s: (round(100.0 * summ[s]["net"] / cap, 3) if cap else 0.0) for s in hedge_real.SOURCES},
+        "open_sides": [{"opt": o, "qty": sd["qty"], "opened": sd["opened"],
+                        "sell_strike": sd["sell"]["strike"], "hedge_strike": sd["hedge"]["strike"], "entry": sd.get("entry")}
+                       for o, sd in book["sides"].items()],
+        "history": book.get("history", [])[:200],
+    })
+    return out

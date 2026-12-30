@@ -41,6 +41,7 @@ ROUTES = {
     "positions": "/rest/secure/angelbroking/order/v1/getPosition",
     "orders": "/rest/secure/angelbroking/order/v1/getOrderBook",
     "ltp": "/rest/secure/angelbroking/order/v1/getLtpData",
+    "market_data": "/rest/secure/angelbroking/market/v1/quote/",    # getMarketData: FULL mode = best-5 order-book depth (read-only)
 }
 
 AngelOneInterval = Literal[
@@ -319,3 +320,49 @@ async def get_ltp(session: AngelOneSession, exchange: str, trading_symbol: str, 
     except (TypeError, ValueError):
         return None
     return v if v > 0 else None
+
+
+def _depth_rows(data: dict | None) -> dict[str, dict]:
+    """Parse getMarketData FULL `data` -> {token: {ltp, bids:[(price,qty)], asks:[(price,qty)], tot_buy, tot_sell}}.
+    bids best-first (highest price), asks best-first (lowest price). Pure: no I/O, unit-tested."""
+    def num(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+
+    out: dict[str, dict] = {}
+    for row in (data or {}).get("fetched") or []:
+        tok = str(row.get("symbolToken") or "")
+        if not tok:
+            continue
+        depth = row.get("depth") or {}
+        bids = [(num(x.get("price")), num(x.get("quantity"))) for x in (depth.get("buy") or [])]
+        asks = [(num(x.get("price")), num(x.get("quantity"))) for x in (depth.get("sell") or [])]
+        bids = sorted(((p, q) for p, q in bids if p and q), key=lambda t: -t[0])
+        asks = sorted(((p, q) for p, q in asks if p and q), key=lambda t: t[0])
+        out[tok] = {"ltp": num(row.get("ltp")), "bids": bids, "asks": asks,
+                    "tot_buy": row.get("totBuyQuan"), "tot_sell": row.get("totSellQuan")}
+    return out
+
+
+async def get_market_depth(session: AngelOneSession, exchange: str, tokens: list[str]) -> dict[str, dict]:
+    """Best-5 order-book depth (getMarketData FULL mode) for `tokens` of one `exchange` ('NFO' / 'NSE'). Read-only market-data
+    POST; nothing here can place, change or cancel an order. Returns {} on an empty request."""
+    if not tokens:
+        return {}
+
+    async def _attempt() -> Any:
+        call_metrics.record_angelone_call()
+        async with httpx.AsyncClient(timeout=15.0, transport=api_health.transport()) as client:
+            try:
+                response = await client.post(BASE_URL + ROUTES["market_data"], headers={**_base_headers(session.api_key), "Authorization": f"Bearer {session.jwt_token}"},
+                                             json={"mode": "FULL", "exchangeTokens": {exchange: [str(t) for t in tokens]}})
+            except httpx.HTTPError as exc:
+                raise AngelOneApiError(f"Could not reach Angel One: {exc}", "network", retryable=True) from exc
+        body = _parse_json_or_raise(response, "data")
+        if response.status_code != 200 or body.get("status") is not True:
+            raise AngelOneApiError(body.get("message", "Angel One refused the market data request"), "data", retryable=False)
+        return body.get("data")
+
+    return _depth_rows(await _rest.acall(lambda: _retry_async(_attempt), count_if=_is_outage))

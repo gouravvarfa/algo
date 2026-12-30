@@ -259,8 +259,123 @@ export default function HedgePage() {
                 <td style={{ color: tone(c.realized) }}>{rs(c.realized)}</td></tr>))}</tbody>
           </table>)}
       </div>
+
+      <AsIfRealBook />
     </div>
   )
+}
+
+// ---- As-if-real book (owner, 30 Dec 2026): a parallel paper book accounted like real money — real order-book slippage +
+// per-broker charges, on both Sahi and Angel One. Separate from everything above; the live book is untouched.
+interface RealSrc { realized: number; slippage: number; charges: number; net: number }
+interface RealChg { brokerage: number; exchange: number; sebi: number; stt: number; stamp: number; gst: number; total: number }
+interface RealHist {
+  t: string; action: string; opt: 'CE' | 'PE'; qty: number; sell_strike: number; hedge_strike: number; settle?: number
+  slippage: number; charges: Record<string, RealChg>; pnl: Record<string, number> | null
+}
+interface RealData {
+  on: boolean; since?: string | null; capital?: number; target_month?: number; sources?: string[]
+  brokerage?: Record<string, number> | null; summary?: Record<string, RealSrc> | null; pct?: Record<string, number> | null
+  open_sides?: { opt: string; qty: number; opened: string; sell_strike: number; hedge_strike: number }[]; history?: RealHist[]
+}
+const SRC_LABEL: Record<string, string> = { angel: 'Angel One', sahi: 'Sahi' }
+
+function SrcCard({ name, s, pct, target }: { name: string; s: RealSrc; pct: number | undefined; target: number | undefined }) {
+  return (
+    <div className="card" style={{ flex: '1 1 220px', margin: 0 }}>
+      <div className="sub">{SRC_LABEL[name] ?? name} · net</div>
+      <b style={{ fontSize: 22, color: tone(s.net) }}>{rs(s.net)}</b>
+      {pct != null && <span className="sub"> · {pct.toFixed(2)}% of capital{target ? ` (target 2%/mo = ${rs(target)})` : ''}</span>}
+      <div className="sub" style={{ marginTop: 6 }}>
+        gross {rs(s.realized)} · slippage −{rs(s.slippage)} · charges −{rs(s.charges)}
+      </div>
+    </div>)
+}
+
+function AsIfRealBook() {
+  const qc = useQueryClient()
+  const rq = useQuery({ queryKey: ['hedge-real'], queryFn: () => get<RealData>('/api/hedge/real'), refetchInterval: 10_000, retry: false })
+  const toggle = useMutation({
+    mutationFn: (on: boolean) => post('/api/hedge/settings', { as_if_real: on }),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['hedge'] }); qc.invalidateQueries({ queryKey: ['hedge-real'] }) },
+  })
+  const [showAll, setShowAll] = useState(false)
+  const d = rq.data
+  if (!d) return null
+  const sources = d.sources ?? ['angel', 'sahi']
+
+  if (!d.on) {
+    return (
+      <div className="card" style={{ borderLeft: '4px solid var(--accent)' }}>
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div>
+            <h3 style={{ margin: 0 }}>As-if-real book</h3>
+            <div className="sub" style={{ marginTop: 4, maxWidth: 640 }}>
+              A parallel paper book that accounts every entry / roll / exit the way <b>real money</b> would — real order-book
+              slippage (not a flat guess) and each broker's charges, on <b>Sahi</b> and <b>Angel One</b> side by side. The live
+              book above is not touched. Switch it on and it starts fresh from the next fill, then tracks forward vs the 2% target.
+            </div>
+          </div>
+          <button className="btn primary" disabled={toggle.isPending} onClick={() => toggle.mutate(true)}>Switch on</button>
+        </div>
+      </div>)
+  }
+
+  const hist = d.history ?? []
+  const shown = showAll ? hist : hist.slice(0, 30)
+  return (
+    <div className="card" style={{ borderLeft: '4px solid var(--accent)' }}>
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <h3 style={{ margin: 0 }}>As-if-real book <span className="sub" style={{ fontWeight: 400 }}>· accounted like real money</span></h3>
+          <div className="sub" style={{ marginTop: 2 }}>
+            {d.since ? `since ${d.since} · ` : ''}slippage is the one NSE order book, shared by both ledgers; prices are the same
+            NSE instrument, so the two differ by brokerage{d.brokerage ? ` (Angel ₹${d.brokerage.angel}/basket, Sahi ₹${d.brokerage.sahi}/basket)` : ''}.
+          </div>
+        </div>
+        <button className="btn" disabled={toggle.isPending} onClick={() => toggle.mutate(false)}>Switch off</button>
+      </div>
+
+      <div className="row" style={{ gap: 12, marginTop: 12, flexWrap: 'wrap' }}>
+        {d.summary
+          ? sources.map((src) => <SrcCard key={src} name={src} s={d.summary![src]} pct={d.pct?.[src]} target={d.target_month} />)
+          : <div className="sub">No fill yet — the book starts at the next entry / roll.</div>}
+      </div>
+
+      {!!(d.open_sides && d.open_sides.length) && (
+        <div className="sub" style={{ marginTop: 10 }}>
+          Open now: {d.open_sides.map((o) => `${o.opt} ${o.sell_strike}/${o.hedge_strike} (${o.qty})`).join(' · ')}
+        </div>)}
+
+      <h4 style={{ margin: '14px 0 6px' }}>History</h4>
+      {!hist.length ? <p className="sub">Nothing yet.</p> : (
+        <div style={{ overflowX: 'auto' }}>
+          <table className="table">
+            <thead><tr>
+              <th>Time</th><th>Action</th><th>Side</th><th>Sell / hedge</th><th>Slippage</th>
+              <th>Charges · Angel</th><th>Charges · Sahi</th><th>P&L · Angel</th><th>P&L · Sahi</th>
+            </tr></thead>
+            <tbody>
+              {shown.map((h, i) => (
+                <tr key={`${h.t}-${i}`}>
+                  <td>{h.t}</td>
+                  <td style={{ textTransform: 'capitalize' }}>{h.action}</td>
+                  <td>{h.opt}</td>
+                  <td>{h.sell_strike} / {h.hedge_strike}{h.settle != null ? ` · ${h.settle}` : ''}</td>
+                  <td>−{rs(h.slippage)}</td>
+                  <td title="brokerage + exchange + STT + stamp + SEBI + GST">−{rs(h.charges?.angel?.total)}</td>
+                  <td title="brokerage + exchange + STT + stamp + SEBI + GST">−{rs(h.charges?.sahi?.total)}</td>
+                  <td style={{ color: tone(h.pnl?.angel) }}>{h.pnl ? rs(h.pnl.angel) : '–'}</td>
+                  <td style={{ color: tone(h.pnl?.sahi) }}>{h.pnl ? rs(h.pnl.sahi) : '–'}</td>
+                </tr>))}
+            </tbody>
+          </table>
+          {hist.length > 30 && (
+            <button className="btn" style={{ marginTop: 8 }} onClick={() => setShowAll(!showAll)}>
+              {showAll ? 'Show recent only' : `Show all ${hist.length}`}
+            </button>)}
+        </div>)}
+    </div>)
 }
 
 /** NIFTY candles with the person's lines. Click = add a line at that price; drag a line = move it (saved when released). */

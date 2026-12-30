@@ -475,6 +475,7 @@ class HedgeLines(BaseModel):
 class HedgeSettings(BaseModel):
     enabled: bool | None = None
     capital: float | None = None
+    as_if_real: bool | None = None             # owner, 30 Dec 2026: the parallel as-if-real book (real depth slippage + per-broker charges)
 
 
 class HedgeEventDays(BaseModel):
@@ -552,8 +553,30 @@ async def hedge_settings(body: HedgeSettings, request: Request):
             u["enabled"] = body.enabled
             hedge.note(u, "switched ON (paper)" if body.enabled else "switched OFF: no new entry; an open position is still managed till its expiry"
                        , now)
+        if body.as_if_real is not None and bool(body.as_if_real) != bool(u.get("as_if_real")):
+            u["as_if_real"] = bool(body.as_if_real)
+            if u["as_if_real"]:
+                from app import hedge_real
+                u.setdefault("real_book", hedge_real.new_book(u.get("real_brokerage")))
+                u["real_since"] = now.strftime("%Y-%m-%d %H:%M")
+                hedge.note(u, "as-if-real book ON: from the next fill every entry / roll / exit is accounted like real money "
+                              "(real order-book slippage + per-broker charges); the live paper book is unchanged", now)
+            else:
+                hedge.note(u, "as-if-real book OFF: the book is kept, no further fills are mirrored", now)
         hedge.save_state(st)
     return _hedge_payload(u, st)
+
+
+@app.get("/api/hedge/real")
+async def hedge_real_view(request: Request):
+    """The as-if-real Weekly Hedge book (owner, 30 Dec 2026): dual-ledger P&L (Sahi + Angel One), the roll-by-roll history
+    with slippage / charges, and progress against the 2 % month target. Read-only; separate from /api/hedge."""
+    from app import hedge
+    me = _logged_in(request)
+    async with _hedge_lock():
+        st = hedge.load_state()
+        u = hedge.user_state(st, me["id"])
+    return hedge.real_view(u)
 
 
 class ChannelSettings(BaseModel):

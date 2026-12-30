@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import hedge
+from app import hedge, hedge_real
 
 
 def rows(spot, opt):
@@ -581,3 +581,87 @@ def test_hand_lines_removed_once_system_lines_stay(tmp_path, monkeypatch):
     hedge.save_state(st)
     assert hedge.clear_hand_lines_once(now) == 0
     assert [x["price"] for x in hedge.load_state()["users"]["b"]["lines"]] == [25600.0]
+
+
+# ---------------------------------------------------------------------------------------------------- the as-if-real book (u["as_if_real"])
+class RealRunner(FakeRunner):
+    """FakeRunner that also serves canned order-book depth and a distinct Sahi price, so the as-if-real book can be
+    driven end to end with no network and no Angel login."""
+
+    def __init__(self):
+        super().__init__()
+        self.half_spread = 0.5                      # best bid = ltp - 0.5, best ask = ltp + 0.5 (a 1-point spread)
+
+    async def _depth(self, tokens):
+        out = {}
+        for t in dict.fromkeys(str(x) for x in tokens):
+            ltp = self.prices.get(t)
+            if ltp is None:
+                continue
+            out[t] = {"ltp": ltp, "bids": [(round(ltp - self.half_spread, 2), 1_000_000)],
+                      "asks": [(round(ltp + self.half_spread, 2), 1_000_000)], "tot_buy": 1_000_000, "tot_sell": 1_000_000}
+        return out
+
+    def _sahi_ltp(self, token):
+        p = self.prices.get(str(token))
+        return round(p * 1.01, 2) if p else None     # Sahi feed 1 % apart, so the two ledgers diverge on price, not only brokerage
+
+
+def test_as_if_real_book_mirrors_fills_and_leaves_an_ordinary_user_untouched():
+    r = RealRunner()
+    r.market(26000)
+
+    # an ordinary user (no as_if_real): never grows a real book or a fill queue
+    n = hedge.user_state({}, "plain")
+    n["enabled"] = True
+    asyncio.run(r.enter(n, dt.datetime(2026, 12, 22, 9, 30, 5), 14.0, 26000))
+    assert set(n["position"]["sides"]) == {"CE", "PE"}            # the normal book works exactly as before
+    assert "real_book" not in n and "_rq" not in n
+
+    # an as-if-real user: same rule, every fill mirrored into u["real_book"] with real depth slippage + per-broker charges
+    u = hedge.user_state({}, "real1")
+    u["enabled"] = True
+    u["as_if_real"] = True
+    u["lines"] = [{"id": "a", "price": 25800.0, "tf": "D"}]
+    t0 = dt.datetime(2026, 12, 22, 9, 30, 5)
+    asyncio.run(r.enter(u, t0, 14.0, 26000))
+    assert len(u["_rq"]) == 2 and {it["kind"] for it in u["_rq"]} == {"open"}   # entry enqueued CE + PE opens
+    asyncio.run(r._drain_real(u, t0))                            # what step() does after _user_step
+    assert u["_rq"] == []
+    book = u["real_book"]
+    assert set(book["sides"]) == {"CE", "PE"} and len(book["history"]) == 2
+    assert book["slippage"] > 0                                  # the real book was walked (half-spread 0.5 -> 0.5/unit a leg)
+    s0 = hedge_real.summary(book)
+    assert s0["angel"]["charges"] > 0 and s0["sahi"]["charges"] > 0
+    assert s0["angel"]["slippage"] == s0["sahi"]["slippage"]     # slippage is the ONE NSE book, shared by both ledgers
+
+    # a support break (15-min close below 25800): put out, call rolled -> close PE, close CE, reopen CE
+    r.market(25750)
+    u["position"]["last_close"] = 25900.0
+    tb = dt.datetime(2026, 12, 17, 11, 0)
+    asyncio.run(r.on_break(u, "support", 25750, 25800, tb))
+    assert [it["kind"] for it in u["_rq"]] == ["close", "close", "open"]
+    asyncio.run(r._drain_real(u, tb))
+    assert set(book["sides"]) == {"CE"}                          # the roll landed in the real book too
+
+    # the weekly square-off on the hedge-expiry morning: the open side is closed in the real book as well
+    r.market(25900)
+    day = dt.date(2026, 12, 29)
+    bars = {dt.datetime.combine(day, dt.time(9, 30)): 25900.0}
+    now = dt.datetime(2026, 12, 29, 9, 30, 5)
+    asyncio.run(r._user_step(u, now, list(bars), bars, True))
+    asyncio.run(r._drain_real(u, now))
+    assert book["sides"] == {}
+
+    net = hedge_real.summary(book)
+    for src in ("angel", "sahi"):                                # net == realized - slippage - charges, per source
+        assert abs(net[src]["net"] - (net[src]["realized"] - net[src]["slippage"] - net[src]["charges"])) < 0.01
+    assert net["angel"]["slippage"] == net["sahi"]["slippage"]   # still shared
+    assert net["angel"]["realized"] != net["sahi"]["realized"]   # Sahi price 1 % apart -> the ledgers diverge
+
+    # the page payload: per-source summary, 2 % month target, history; an ordinary user is simply off
+    rv = hedge.real_view(u)
+    assert rv["on"] is True and set(rv["summary"]) == {"angel", "sahi"} and set(rv["pct"]) == {"angel", "sahi"}
+    assert rv["target_month"] == round(hedge.DEFAULT_CAPITAL * hedge.MONTH_TARGET, 2)
+    assert rv["history"] and rv["open_sides"] == []              # the week was squared off
+    assert hedge.real_view(n) == {"on": False}
