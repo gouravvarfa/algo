@@ -336,6 +336,17 @@ class Runner:
         c = self.calc[side] = {"key": key, "token": token, "bars": bars, "ha": ha, "rsi": rsi_series([x["close"] for x in ha]), "ok": h["ok"], "done": done}
         return c
 
+    def premium_bars(self, token: str, now: dt.datetime) -> list[dict]:
+        """Any option token's completed 3-minute premium candles, read-only (self.calc untouched): used to draw a held option's own
+        chart once it has drifted away from the ATM and is no longer the side's watched option (its candles are no longer in calc)."""
+        today = now.date()
+        self._fetch(token)
+        h = self.hist.get(token) or {"rows": {}}
+        n_done = ((now.hour * 60 + now.minute) - (9 * 60 + 15)) // TF
+        done = dt.datetime.combine(today, orl.SESSION_OPEN) + dt.timedelta(minutes=TF * (n_done - 1)) if n_done >= 1 else None
+        live = orl.tf_bars(self.feed.builder.minutes(token), today, now, TF)
+        return [b for b in orl.merge_index(h["rows"], live, self._live_from(token, today)) if done is None or b["t"] <= done][-300:]
+
     def nifty_rsi(self, now: dt.datetime) -> dict:
         """RSI(28) of NIFTY's 3-minute Heikin Ashi closes {candle start: rsi} (owner, 24 Dec 2026: "rsi indices me hona chahiye bus entry call or
         put me"): One Red's 10★ store of NIFTY's candles (the candle API's days and the live ticks), worked out once per completed candle."""
@@ -636,9 +647,10 @@ def _with_forming(bars: list[dict], live: list[dict]) -> list[dict]:
     return out
 
 
-def option_chart(st: dict, u: dict, runner: Runner | None, side: str, today: dt.date, keep: int = 160) -> dict:
+def option_chart(st: dict, u: dict, runner: Runner | None, side: str, now: dt.datetime, keep: int = 160) -> dict:
     """The option a side's setup is read on (the person's open option of that side while it is held): its 3-minute Heikin Ashi premium
     bodies (the signal's own candles, the forming one from the live ticks), RSI(28) of them, and the setup's or the trade's lines."""
+    today = now.date()
     sig = st.get("signal") or {}
     m = (sig.get(side) or {}) if sig.get("day") == today.isoformat() and sig.get("basis") == BASIS else {}
     p = u.get("position")
@@ -647,7 +659,7 @@ def option_chart(st: dict, u: dict, runner: Runner | None, side: str, today: dt.
     if runner is None or not w:
         return {"side": side, "option": None, "candles": [], "rsi": [], "lines": [], "ltp": None}
     c = runner.calc.get(side)
-    bars = c["bars"] if c and c["token"] == w["token"] else []
+    bars = c["bars"] if c and c["token"] == w["token"] else runner.premium_bars(w["token"], now)
     bars = _with_forming(bars, orl.candles(runner.feed.builder.minutes(w["token"]), today, TF))
     ha = heikin(bars)
     cut = max(0, len(ha) - keep)

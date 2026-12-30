@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import hedge
+from app import hedge, hedge_events
 
 
 def rows(spot, opt):
@@ -581,3 +581,75 @@ def test_hand_lines_removed_once_system_lines_stay(tmp_path, monkeypatch):
     hedge.save_state(st)
     assert hedge.clear_hand_lines_once(now) == 0
     assert [x["price"] for x in hedge.load_state()["users"]["b"]["lines"]] == [25600.0]
+
+
+# ---- event calendar: labels + auto-update (owner, 30 Dec 2026) --------------------------------------------------------------
+_OPEN = lambda d: False                                           # a market that never closes, for the pure date helpers
+_NTD = lambda d: hedge.next_trading_day(d, _OPEN)
+
+
+def test_builtin_macro_has_labelled_fed_rbi_budget():
+    m = hedge_events.builtin_macro(dt.date(2026, 12, 30), _OPEN, _NTD)
+    assert m["2027-01-28"].startswith("US Fed")          # US decision Wed 27 Jan (2 p.m. ET, after NIFTY's close) -> NIFTY reacts the next trading day
+    assert m["2027-03-18"].startswith("US Fed")          # Wed 17 Mar -> 18 Mar
+    assert m["2027-02-05"].startswith("RBI")             # RBI MPC decision day
+    assert m["2027-02-01"] == "Union Budget"             # 1 Feb 2027 (a Monday)
+    assert all(d >= "2026-12-30" for d in m)             # past events are dropped
+
+
+def test_parse_results_heavyweights_financial_only_and_weekend_shift():
+    rows_ = [
+        {"bm_symbol": "TCS", "bm_date": "12-Jan-2027", "bm_purpose": "Financial Results", "bm_desc": "approve results"},
+        {"bm_symbol": "INFY", "bm_date": "12-Jan-2027", "bm_purpose": "Board Meeting", "bm_desc": "to consider financial results"},
+        {"bm_symbol": "RELIANCE", "bm_date": "16-Jan-2027", "bm_purpose": "Financial Results", "bm_desc": ""},   # a Saturday
+        {"bm_symbol": "SMLMAH", "bm_date": "19-Jan-2027", "bm_purpose": "Financial Results", "bm_desc": ""},     # not a heavyweight
+        {"bm_symbol": "HDFCBANK", "bm_date": "20-Jan-2027", "bm_purpose": "Buyback", "bm_desc": "buy back shares"},  # not results
+    ]
+    out = hedge_events.parse_results(rows_, dt.date(2026, 12, 30), _OPEN, _NTD)
+    assert out["2027-01-12"] == "TCS, Infosys results"   # two heavyweights the same day
+    assert out["2027-01-18"] == "Reliance results"       # Sat 16 Jan -> Mon 18 Jan
+    assert "SMLMAH" not in str(out) and not any("HDFC" in v for v in out.values())
+
+
+def test_recompute_merges_auto_manual_and_suppressed():
+    st = {"events_auto": {"macro": {"2027-02-05": "RBI policy (MPC)"}, "results": {"2027-02-05": "HDFC Bank results", "2027-01-12": "TCS results"}},
+          "events_manual": {"2027-03-10": "Added by you"}, "events_suppressed": ["2027-01-12"]}
+    hedge.recompute_events(st, dt.date(2027, 1, 1))
+    assert st["event_days"] == ["2027-02-05", "2027-03-10"]          # the suppressed TCS day is gone
+    assert st["event_labels"]["2027-02-05"] == "RBI policy (MPC) · HDFC Bank results"   # macro + results on one day
+    assert st["event_labels"]["2027-03-10"] == "Added by you"
+
+
+def test_add_and_remove_event_round_trip():
+    today = dt.date(2027, 1, 1)
+    st = {"events_auto": {"macro": {"2027-02-05": "RBI policy (MPC)"}}}
+    hedge.recompute_events(st, today)
+    hedge.add_manual_event(st, "2027-04-10", today)
+    assert "2027-04-10" in st["event_days"]
+    hedge.remove_event(st, "2027-02-05", today)                      # an auto date -> suppressed
+    assert "2027-02-05" not in st["event_days"] and "2027-02-05" in st["events_suppressed"]
+    hedge.remove_event(st, "2027-04-10", today)                      # a manual date -> dropped
+    assert "2027-04-10" not in st["event_days"]
+    hedge.add_manual_event(st, "2027-02-05", today)                  # re-adding un-suppresses
+    assert "2027-02-05" in st["event_days"] and "2027-02-05" not in st["events_suppressed"]
+
+
+def test_event_notice_carries_the_label():
+    labels = {"2027-01-28": "US Fed rate decision (FOMC)"}
+    n = hedge.event_notice(["2027-01-28"], dt.date(2027, 1, 27), _NTD, labels)
+    assert n["pre_event"] and n["next_label"] == "US Fed rate decision (FOMC)"
+
+
+def test_view_shows_net_after_costs():
+    qty = 65 * 67
+    leg = {"opt": "CE", "qty": qty, "sell": {"token": "s", "strike": 26000.0, "price": 15.0},
+           "hedge": {"token": "h", "strike": 26300.0, "price": 4.0}, "exit_sell": 10.0, "exit_hedge": 2.0}
+    gross = round(((15.0 - 10.0) - (4.0 - 2.0)) * qty, 2)
+    cyc = {"id": "c1", "expiry": "2027-01-05", "vix": 14.0, "lots": 67, "opened": "2027-01-01 09:30",
+           "realized": gross, "rolls": 0, "breaks": 0, "closed": "2027-01-06 09:30", "legs": [leg]}
+    u = {"capital": 10_000_000, "cycles": [cyc], "enabled": True, "log": []}
+    v = hedge.view(u, None)
+    c0 = v["cycles"][0]
+    assert c0["charges"] > 0 and c0["slippage"] == round(2.0 * qty, 2)      # slippage 1 point a leg, two legs a side
+    assert c0["net"] == round(gross - c0["charges"] - c0["slippage"], 2)
+    assert v["booked"] == gross and v["booked_net"] == c0["net"] and v["booked_net"] < v["booked"]

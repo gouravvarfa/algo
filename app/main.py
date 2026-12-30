@@ -82,6 +82,7 @@ async def lifespan(_: FastAPI):
     from app import hedge
     hedge_runner = hedge.Runner(angel)
     asyncio.create_task(hedge_runner.loop())               # Weekly Hedge: entries, 15-minute line checks and expiry settlement (paper only)
+    asyncio.create_task(hedge_runner.event_calendar_loop())  # Weekly Hedge event calendar: built-in macro + live NSE heavyweight results, refreshed by itself (owner, 30 Dec 2026)
     from app import channel_break
     channel_break.start(engine)                            # Channel Break: one runner per data source (Angel One / Sahi), ATM call / put (paper only)
     from app import one_red
@@ -478,7 +479,8 @@ class HedgeSettings(BaseModel):
 
 
 class HedgeEventDays(BaseModel):
-    dates: list[str]
+    add: str | None = None
+    remove: str | None = None
 
 
 def _hedge_lock():
@@ -486,12 +488,18 @@ def _hedge_lock():
 
 
 def _hedge_payload(u: dict, st: dict) -> dict:
-    """The hedge view plus the market-wide event / result days and the page's event banner (owner rule 1, Malkansview)."""
+    """The hedge view plus the market-wide event / result days (each labelled with what it is) and the page's event banner (owner rule 1, Malkansview)."""
     from app import hedge
     from app.paper_trading.engine import now_ist
     next_td = hedge_runner._next_trading_day if hedge_runner is not None else (lambda day: hedge.next_trading_day(day, lambda d: False))
-    notice = hedge.event_notice(st.get("event_days") or [], now_ist().date(), next_td)
-    return {**hedge.view(u, hedge_runner), "event_days": st.get("event_days", []), "event_notice": notice}
+    labels = st.get("event_labels") or {}
+    auto = hedge._auto_flat(st)
+    manual = st.get("events_manual") or {}
+    days = st.get("event_days", [])
+    notice = hedge.event_notice(days, now_ist().date(), next_td, labels)
+    events = [{"date": d, "label": labels.get(d, ""), "auto": d in auto, "manual": (d in manual and d not in auto)} for d in days]
+    return {**hedge.view(u, hedge_runner), "event_days": days, "event_labels": labels, "events": events,
+            "event_notice": notice, "events_synced": st.get("events_synced")}
 
 
 @app.get("/api/hedge")
@@ -507,16 +515,21 @@ async def hedge_view(request: Request):
 
 @app.post("/api/hedge/event-days")
 async def hedge_event_days(body: HedgeEventDays, request: Request):
-    """Owner rule 1 (Malkansview, 29 Dec 2026): the market-wide event / result days on which the Weekly Hedge takes no new entry and no roll."""
+    """Owner rule 1 (Malkansview): add or remove a market-wide event / result day by hand. The macro days (US Fed / RBI / Budget) and the heavyweight
+    results fill in automatically; this is the manual override on top. Flat across each event — squared off near 15:20 the day before, re-entered 09:30 the day after."""
     from app import hedge
     from app.paper_trading.engine import now_ist
     me = _logged_in(request)
+    now = now_ist()
     async with _hedge_lock():
         st = hedge.load_state()
         u = hedge.user_state(st, me["id"])
-        hedge.set_event_days(st, body.dates)
-        clean = st.get("event_days", [])
-        hedge.note(u, f"event / result days set: {', '.join(clean) or 'none'} (rule 1: flat across each event — squared off near 15:20 the day before, re-entered 09:30 the day after)", now_ist())
+        if body.add:
+            hedge.add_manual_event(st, body.add, now.date())
+            hedge.note(u, f"event / result day added by hand: {str(body.add)[:10]}", now)
+        if body.remove:
+            hedge.remove_event(st, body.remove, now.date())
+            hedge.note(u, f"event / result day removed: {str(body.remove)[:10]}", now)
         hedge.save_state(st)
     return _hedge_payload(u, st)
 
@@ -759,7 +772,7 @@ async def rsi_ha_option(request: Request, side: str = "CE"):
     async with _rsi_ha_lock():
         st = rsi_ha.load_state()
         u = rsi_ha.user_state(st, me["id"])
-        return fast_json.response(rsi_ha.option_chart(st, u, rsi_ha_runner, side, now_ist().date()))
+        return fast_json.response(rsi_ha.option_chart(st, u, rsi_ha_runner, side, now_ist()))
 
 
 @app.post("/api/rsi-ha/settings")

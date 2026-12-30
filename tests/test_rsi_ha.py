@@ -268,10 +268,24 @@ def test_option_chart_has_no_wicks_and_the_lines():
     y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
     orr, run, st = runner_with({"c1": _rows(y, 40, 200.0, -2.0), "p1": {}})
     _armed(run, st)
-    out = r.option_chart(st, st["users"]["u"], run, "CE", D)
+    out = r.option_chart(st, st["users"]["u"], run, "CE", T("15:30"))
     assert out["option"]["token"] == "c1" and out["candles"] and "rsi" not in out           # the RSI is NIFTY's (its own chart)
     assert all(c["high"] == max(c["open"], c["close"]) and c["low"] == min(c["open"], c["close"]) for c in out["candles"])
     assert [l["price"] for l in out["lines"]] == [112.0, 100.0, pytest.approx(125.8)]
+
+
+def test_held_option_chart_drawn_even_when_it_is_no_longer_the_watched_atm():
+    """A held option that has drifted away from the ATM (so its candles are no longer in calc) still draws its own premium history
+    (premium_bars reads them read-only), not just the single forming candle — the blank-chart case the owner hit (deep-ITM held PUT)."""
+    y = dt.datetime.combine(D - dt.timedelta(days=1), dt.time(12, 0))
+    orr, run, st = runner_with({"c1": {}, "p1": _rows(y, 40, 60.0, 1.0)})      # p1 has 40 premium candles; the PE side is never armed
+    st["users"]["u"]["position"] = {"side": "PE", "basis": "premium", "token": "p1", "symbol": "NIFTY30DEC2625300PE",
+                                    "strike": 25300, "expiry": "2026-12-30", "entry": 60.0, "stop": 50.0, "target": 80.0,
+                                    "lots": 100, "lot_size": 65, "book_lots": 70, "legs": [], "entered": "2026-12-24 10:00:00", "exit_due": None}
+    assert run.calc.get("PE") is None                                          # nothing in calc for PE: the old code gave 0 candles
+    out = r.option_chart(st, st["users"]["u"], run, "PE", T("15:30"))
+    assert out["option"]["token"] == "p1" and out["option"]["held"] is True
+    assert len(out["candles"]) > 1                                             # the full premium history, not just one forming bar
 
 
 def test_nifty_chart_has_its_rsi():

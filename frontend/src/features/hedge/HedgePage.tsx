@@ -3,6 +3,8 @@ import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type UTC
 import { useEffect, useRef, useState } from 'react'
 import { get, post } from '../../lib/api'
 import { noPageZoom } from '../../lib/chartScroll'
+import { fresh, streamSpec, useLiveTicks } from '../../lib/stream'
+import { liveBar } from '../market/MarketTicker'
 
 export interface HLine { id: string; price: number; tf: 'D' | 'W' }
 /** A line the system drew itself (daily / weekly at the entry, the entry day's nearby 15-minute ones): shown dashed, never dragged. */
@@ -10,12 +12,13 @@ export interface SysLine { id: string; price: number; tf: 'D' | 'W' | '15'; kind
 interface Leg { strike: number; token: string; symbol: string; price: number; ltp?: number | null }
 interface Side { opt: 'CE' | 'PE'; qty: number; opened: string; pnl: number | null; sell: Leg; hedge: Leg }
 interface Position { id: string; expiry: string; hedge_expiry?: string; close_on?: string; vix: number; lots: number; lot_size: number; opened: string; realized: number; open_pnl: number; total: number
-  rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[] }
-interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number }
-export interface MonthTarget { month: string; target: number; booked: number; pnl: number; points_month: number }
+  rolls: number; breaks: { t: string; event: string; line: number; close: number }[]; sides: Side[]; pending?: string[]
+  gross?: number; charges?: number; slippage?: number; net?: number }
+interface Cycle { id: string; expiry: string; hedge_expiry?: string; vix: number; lots: number; opened: string; closed: string; realized: number; rolls: number; breaks: number; charges?: number; slippage?: number; net?: number }
+export interface MonthTarget { month: string; target: number; booked: number; pnl: number; points_month: number; pnl_net?: number; costs?: number }
 /** The page's event / result-day banner (owner rule 1): flat across each event — squared off the day before, re-entered the day after. */
-export interface EventNotice { today_event: boolean; pre_event: boolean; next_event: string | null; resume: string | null; close_time: string }
-export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; event_days?: string[]; event_notice?: EventNotice; position: Position | null; cycles: Cycle[]; booked: number
+export interface EventNotice { today_event: boolean; pre_event: boolean; next_event: string | null; resume: string | null; close_time: string; next_label?: string | null }
+export interface HedgeData { enabled: boolean; capital: number; month_target?: MonthTarget; lines: HLine[]; system_lines?: SysLine[]; event_days?: string[]; event_labels?: Record<string, string>; events?: { date: string; label: string; auto: boolean; manual: boolean }[]; events_synced?: { at: string | null; results?: number | null; results_error?: string | null } | null; event_notice?: EventNotice; position: Position | null; cycles: Cycle[]; booked: number; booked_net?: number; booked_charges?: number; booked_slippage?: number
   log: { t: string; msg: string }[]; rules: { sell: number; hedge: number; vix_cut: number; risk: number; sell_band?: [number, number]; hedge_band?: [number, number]
     max_lots?: number; min_width?: number; entry?: string; last_entry?: string; lots_per_crore?: number; month_target?: number } }
 interface Candle { time: number; open: number; high: number; low: number; close: number }
@@ -26,50 +29,6 @@ const newId = () => Math.random().toString(36).slice(2, 10)
 /** Premium points = rupee P&L / quantity (lots × lot size). "How many points were covered." */
 const ptsStr = (v: number | null | undefined, qty: number | null | undefined) => (v == null || !qty ? '–' : `${(v / qty).toFixed(1)} pts`)
 
-/** The rules, step by step, with the values the server runs (owner, 19 Dec 2026: "weekly hedge ke rules bhi show karo ki kaise kya kam karenge"). */
-function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
-  const [open, setOpen] = useState(true)
-  const entry = r.entry ?? '09:30', last = r.last_entry ?? '15:00'
-  const step = (n: number, title: string, body: React.ReactNode) => (
-    <div className="row" style={{ gap: 12, alignItems: 'flex-start', marginTop: 10 }}>
-      <b style={{ minWidth: 26, height: 26, borderRadius: 13, background: 'var(--accent)', color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 13 }}>{n}</b>
-      <div><b>{title}</b><div className="sub" style={{ marginTop: 2 }}>{body}</div></div>
-    </div>)
-  return (
-    <div className="card">
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-        <h3 style={{ margin: 0 }}>Rules · how it works</h3>
-        <button className="btn" onClick={() => setOpen(!open)}>{open ? 'Hide' : 'Show'}</button>
-      </div>
-      {open && <>
-        {step(1, `Weekly entry: every expiry day (Tuesday; Monday if Tuesday is a holiday) at ${entry}`,
-          <>At the close of the first 15-minute candle the old week is squared off at live prices and the new week is entered at once. One position at a time. If the app was down at {entry}, the entry is still taken until {last} that day.
-            <br />• <b>Event / result days</b> (RBI, Fed, Budget, big results — you add the dates below): the Weekly Hedge stays <b>flat across the event</b> — the whole position is squared off near 15:20 the trading day before, nothing is traded or rolled on the event day, and the new week starts at 09:30 the first trading day after it (an event on the Tuesday expiry starts the new week Wednesday).</>)}
-        {step(2, `Which expiry: decided by India VIX`,
-          <>VIX below {r.vix_cut}: SELL in the week after (about 14 days) and the HEDGE in the current week (about 7 days). VIX {r.vix_cut} or above: sell and hedge both in the current week.
-            The contract expiring today is never used, and the hedge never outlives the position: everything is closed on the morning the hedge expires.</>)}
-        {step(3, 'What is sold and bought: both sides, call and put',
-          <>SELL the out-of-the-money option priced closest to ₹{r.sell} (refused if it is not between ₹{r.sell_band?.[0] ?? 8} and ₹{r.sell_band?.[1] ?? 30}).
-            BUY a hedge priced closest to ₹{r.hedge} (₹{r.hedge_band?.[0] ?? 1}–₹{r.hedge_band?.[1] ?? 9}) at the sold strike or further out (strictly further when both are the same expiry).</>)}
-        {step(4, 'The lines decide the moves: yours and the system\'s',
-          <>Every 15-minute candle CLOSE is checked against your support / resistance lines AND the system\'s own (dashed on the chart): 3 resistances + 3 supports it marks on the daily and on the weekly chart at each entry
-            (where price turned most often, recent turns weigh more, snapped to a round 50 / 100), kept for the whole week; and the single MOST-TOUCHED 15-minute resistance above / support below (not every 15-minute level, so a weak nearby level never rolls the week on noise), also kept for the week.
-            GAP day (NIFTY opens below a support / above a resistance): the first 15-minute candle (09:15–09:30) must close beyond the line, and then the system WAITS until the price
-            breaks that candle's LOW (gap down) / HIGH (gap up); only then it rolls. A 15-minute close back across the line first = no roll.
-            <br />• Close BELOW a line (support broken): the PUT side is closed; the CALL side is closed and a fresh ₹{r.sell} call + ₹{r.hedge} hedge is sold (same expiry).
-            <br />• Close ABOVE a line (resistance broken): the CALL side is closed; the PUT side is closed and a fresh ₹{r.sell} put + ₹{r.hedge} hedge is sold.
-            <br />• Every further break does the same. There is no stop-loss: only your lines move the position.</>)}
-        {step(5, 'Next week keeps the direction',
-          <>A week in which a line broke (only one side open) → ONLY that side next week. A week with no line break → both sides next week (non-directional),
-            also when that week had only one side (the one-side entry stayed till the next weekly expiry).</>)}
-        {step(6, `Size: ${r.lots_per_crore ?? 67} lots a crore · target ${(r.month_target ?? 0.02) * 100}% a month`,
-          <>{r.lots_per_crore ?? 67} lots for every ₹1 crore of capital ({r.max_lots} lots on {rs(capital)}). The target is {(r.month_target ?? 0.02) * 100}% a month
-            (₹{Math.round(capital * (r.month_target ?? 0.02)).toLocaleString('en-IN')}): about 46 points a month, about 12 points a week, which the ₹{r.sell} sell minus the ₹{r.hedge} hedge collects.</>)}
-        {step(7, 'Paper only', <>Fills are the live price of each leg; no order is sent to any broker.</>)}
-      </>}
-    </div>
-  )
-}
 
 /** Weekly Hedge (owner, 16 Dec 2026): NIFTY weekly option selling, both sides, with the person's own support / resistance lines.
  * The person draws and drags the lines; the server checks every 15-minute close against them. PAPER only. */
@@ -78,7 +37,7 @@ export default function HedgePage() {
   const q = useQuery({ queryKey: ['hedge'], queryFn: () => get<HedgeData>('/api/hedge'), refetchInterval: 10_000, retry: false })
   const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
-  const eventDays = useMutation({ mutationFn: (dates: string[]) => post('/api/hedge/event-days', { dates }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
+  const eventDays = useMutation({ mutationFn: (b: { add?: string; remove?: string }) => post('/api/hedge/event-days', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const [tf, setTf] = useState<'1D' | '1W' | '15m' | '5m'>('1D')
   const [drawing, setDrawing] = useState(false)
   const [typed, setTyped] = useState('')
@@ -105,7 +64,7 @@ export default function HedgePage() {
           <div onClick={(e) => e.stopPropagation()} className="card" style={{ maxWidth: 460, borderLeft: '4px solid var(--warning, #c77700)' }}>
             <h3 style={{ marginTop: 0 }}>⚠️ Event / result day — Weekly Hedge stays flat</h3>
             {d.event_notice.pre_event ? (
-              <p className="sub">Tomorrow is an event / result day{d.event_notice.next_event ? ` (${d.event_notice.next_event})` : ''}. The Weekly Hedge <b>squares off the whole position near {d.event_notice.close_time} today</b> and stays flat through the event — no trade, no roll. The new week is entered at <b>09:30{d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}</b> (the first trading day after the event).</p>
+              <p className="sub">Tomorrow is an event / result day{d.event_notice.next_event ? ` (${d.event_notice.next_event}${d.event_notice.next_label ? ` — ${d.event_notice.next_label}` : ''})` : ''}. The Weekly Hedge <b>squares off the whole position near {d.event_notice.close_time} today</b> and stays flat through the event — no trade, no roll. The new week is entered at <b>09:30{d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}</b> (the first trading day after the event).</p>
             ) : (
               <p className="sub">Today is an event / result day. The Weekly Hedge is <b>flat — no new trade and no roll</b>. The new week is entered at <b>09:30{d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}</b> (the first trading day after the event).</p>
             )}
@@ -123,9 +82,9 @@ export default function HedgePage() {
               VIX below {d.rules.vix_cut}: sell next week's ₹15–16, hedge ₹3–5 in the current week · VIX {d.rules.vix_cut}+: both in the current week · both sides ·
               a 15-min close beyond your line (gap day: after the first 15-min low / high breaks): support → put out, call rolled; resistance → call out, put rolled · no stop-loss · size = {d.rules.lots_per_crore ?? 67} lots a crore · target {(d.rules.month_target ?? 0.02) * 100}% a month</div>
             {d.month_target && <div className="row" style={{ gap: 16, marginTop: 8, flexWrap: 'wrap' }}>
-              <div><div className="sub">This month ({d.month_target.month}) · target 2%</div>
-                <b style={{ color: d.month_target.pnl >= 0 ? 'var(--success)' : 'var(--danger)' }}>₹{Math.round(d.month_target.pnl).toLocaleString('en-IN')}</b>
-                <span className="sub"> of ₹{Math.round(d.month_target.target).toLocaleString('en-IN')} ({Math.round((d.month_target.pnl / d.month_target.target) * 100)}%)</span></div>
+              <div><div className="sub">This month ({d.month_target.month}) · target 2% · net of costs</div>
+                <b style={{ color: (d.month_target.pnl_net ?? d.month_target.pnl) >= 0 ? 'var(--success)' : 'var(--danger)' }}>₹{Math.round(d.month_target.pnl_net ?? d.month_target.pnl).toLocaleString('en-IN')}</b>
+                <span className="sub"> of ₹{Math.round(d.month_target.target).toLocaleString('en-IN')} ({Math.round(((d.month_target.pnl_net ?? d.month_target.pnl) / d.month_target.target) * 100)}%){d.month_target.costs != null ? ` · costs ₹${Math.round(d.month_target.costs).toLocaleString('en-IN')}` : ''}</span></div>
               <div><div className="sub">Needed</div><b>{d.month_target.points_month} pts a month · ~{Math.round(d.month_target.points_month / 4)} a week</b></div>
             </div>}
           </div>
@@ -133,9 +92,11 @@ export default function HedgePage() {
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
         <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div><div className="sub">This week (paper)</div><b style={{ fontSize: 22, color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b>
-            {p && <div className="sub">{ptsStr(p.total, p.lots * p.lot_size)} covered</div>}</div>
-          <div><div className="sub">All weeks booked</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
+          <div><div className="sub">This week (paper · net of costs)</div><b style={{ fontSize: 22, color: tone(p ? (p.net ?? p.total) : null) }}>{p ? rs(p.net ?? p.total) : '–'}</b>
+            {p && <div className="sub">gross {rs(p.gross ?? p.total)} · charges {rs(p.charges)} · slippage {rs(p.slippage)}</div>}
+            {p && <div className="sub">{ptsStr(p.net ?? p.total, p.lots * p.lot_size)} covered (net)</div>}</div>
+          <div><div className="sub">All weeks booked (net)</div><b style={{ color: tone(d.booked_net ?? d.booked) }}>{rs(d.booked_net ?? d.booked)}</b>
+            <div className="sub">gross {rs(d.booked)} · costs {rs((d.booked_charges ?? 0) + (d.booked_slippage ?? 0))}</div></div>
           <div><div className="sub">Weeks done</div><b>{d.cycles.length}</b></div>
           <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
           <div>
@@ -195,31 +156,33 @@ export default function HedgePage() {
           <div className="row" style={{ gap: 6, alignItems: 'center' }}>
             <input className="input" type="date" style={{ width: 160 }} value={evDate} onChange={(e) => setEvDate(e.target.value)} />
             <button className="btn" disabled={!evDate || eventDays.isPending}
-              onClick={() => { eventDays.mutate(Array.from(new Set([...(d.event_days ?? []), evDate])).sort()); setEvDate('') }}>Add</button>
+              onClick={() => { eventDays.mutate({ add: evDate }); setEvDate('') }}>Add</button>
           </div>
         </div>
         <div className="sub" style={{ marginTop: 6 }}>Rule 1 (Malkansview): the Weekly Hedge stays <b>flat across an event / result day</b> — RBI, Fed, Budget, big results.
           The whole position is <b>squared off near {d.event_notice?.close_time ?? '15:20'} the trading day before</b>, nothing is traded or rolled on the event day, and the new week is entered at <b>09:30 the first trading day after</b> it (an event on the Tuesday expiry starts the new week Wednesday). Market-wide · paper.</div>
+        <div className="sub" style={{ marginTop: 4, color: 'var(--success)' }}>✓ Auto-updated — RBI / MPC, US Fed (FOMC), the Union Budget and NIFTY-heavyweight results fill in by themselves{d.events_synced?.at ? `; last checked ${d.events_synced.at} IST` : ''}. You need not add anything; the date box below is only for an extra one.
+          {d.events_synced?.results_error && <span style={{ color: 'var(--danger)' }}> · results feed hiccup — keeping the last good list.</span>}</div>
         {d.event_notice && (d.event_notice.today_event || d.event_notice.pre_event) && (
           <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(199,119,0,.12)', color: 'var(--warning, #c77700)', fontWeight: 600, fontSize: 13 }}>
             {d.event_notice.pre_event
-              ? `Event / result day tomorrow${d.event_notice.next_event ? ` (${d.event_notice.next_event})` : ''} — the position is squared off near ${d.event_notice.close_time} today; the new week starts 09:30${d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}.`
-              : `Event / result day today — flat, no trade; the new week starts 09:30${d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}.`}
+              ? `Event / result day tomorrow${d.event_notice.next_event ? ` (${d.event_notice.next_event}${d.event_notice.next_label ? ` — ${d.event_notice.next_label}` : ''})` : ''} — the position is squared off near ${d.event_notice.close_time} today; the new week starts 09:30${d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}.`
+              : `Event / result day today${d.event_notice.next_label ? ` (${d.event_notice.next_label})` : ''} — flat, no trade; the new week starts 09:30${d.event_notice.resume ? ` on ${d.event_notice.resume}` : ''}.`}
           </div>
         )}
         <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-          {[...(d.event_days ?? [])].sort().map((day) => (
-            <span key={day} className="chip" style={{ borderColor: 'var(--accent)' }}>
-              {day}
+          {(d.events ?? []).map((e) => (
+            <span key={e.date} className="chip" style={{ borderColor: e.manual ? 'var(--accent)' : 'var(--purple)' }}>
+              <b>{e.date}</b>
+              {e.label && <span style={{ marginLeft: 6 }}>{e.label}</span>}
+              <span className="sub" style={{ marginLeft: 6, opacity: .65 }}>{e.manual ? 'added' : 'auto'}</span>
               <button className="btn" style={{ padding: '0 6px', marginLeft: 6 }} title="remove"
-                onClick={() => eventDays.mutate((d.event_days ?? []).filter((x) => x !== day))}>×</button>
+                onClick={() => eventDays.mutate({ remove: e.date })}>×</button>
             </span>))}
-          {!(d.event_days ?? []).length && <span className="sub">No event days set. Add RBI / Fed / Budget / big-result dates above.</span>}
+          {!(d.events ?? []).length && <span className="sub">No event day in the next few weeks yet — RBI / Fed / Budget / heavyweight results fill in automatically.</span>}
           {eventDays.isPending && <span className="sub">saving…</span>}
         </div>
       </div>
-
-      <Rules r={d.rules} capital={d.capital} />
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Position</h3>
@@ -234,7 +197,10 @@ export default function HedgePage() {
               <div><div className="sub">Opened</div><b>{p.opened}</b></div>
               <div><div className="sub">Open P&L</div><b style={{ color: tone(p.open_pnl) }}>{rs(p.open_pnl)}</b></div>
               <div><div className="sub">Booked this week</div><b style={{ color: tone(p.realized) }}>{rs(p.realized)}</b></div>
-              <div><div className="sub">Points covered</div><b style={{ color: tone(p.total) }}>{ptsStr(p.total, p.lots * p.lot_size)}</b></div>
+              <div><div className="sub">Charges</div><b>{rs(p.charges)}</b></div>
+              <div><div className="sub">Slippage</div><b>{rs(p.slippage)}</b></div>
+              <div><div className="sub">Net (after costs)</div><b style={{ color: tone(p.net ?? p.total) }}>{rs(p.net ?? p.total)}</b></div>
+              <div><div className="sub">Points covered</div><b style={{ color: tone(p.net ?? p.total) }}>{ptsStr(p.net ?? p.total, p.lots * p.lot_size)}</b></div>
               <div><div className="sub">Line breaks · rolls</div><b>{p.breaks.length} · {p.rolls}</b></div>
             </div>
             <table className="table" style={{ marginTop: 10 }}>
@@ -253,10 +219,10 @@ export default function HedgePage() {
         <h3 style={{ marginTop: 0 }}>Weeks</h3>
         {!d.cycles.length ? <p className="sub">No finished week yet.</p> : (
           <table className="table">
-            <thead><tr><th>Opened</th><th>Sell / hedge expiry</th><th>VIX</th><th>Lots</th><th>Breaks</th><th>Rolls</th><th>P&L</th></tr></thead>
+            <thead><tr><th>Opened</th><th>Sell / hedge expiry</th><th>VIX</th><th>Lots</th><th>Breaks</th><th>Rolls</th><th>P&L (gross)</th><th>Costs</th><th>Net</th></tr></thead>
             <tbody>{d.cycles.map((c) => (
               <tr key={c.id}><td>{c.opened}</td><td>{c.expiry}{c.hedge_expiry && c.hedge_expiry !== c.expiry ? ` / ${c.hedge_expiry}` : ''}</td><td>{c.vix}</td><td>{c.lots}</td><td>{c.breaks}</td><td>{c.rolls}</td>
-                <td style={{ color: tone(c.realized) }}>{rs(c.realized)}</td></tr>))}</tbody>
+                <td style={{ color: tone(c.realized) }}>{rs(c.realized)}</td><td>{rs((c.charges ?? 0) + (c.slippage ?? 0))}</td><td style={{ color: tone(c.net ?? c.realized) }}>{rs(c.net ?? c.realized)}</td></tr>))}</tbody>
           </table>)}
       </div>
     </div>
@@ -287,6 +253,9 @@ function LineChart({ tf, lines, system = [], position, drawing, onAdd, onMove, o
   const q = useQuery({ queryKey: ['hedge-chart', tf], queryFn: () => get<{ candles: Candle[] }>(`/api/market/chart/NIFTY?tf=${tf}`),
     refetchInterval: tf === '15m' || tf === '5m' ? 30_000 : 300_000, retry: 1 })
   const candles = q.data?.candles
+  const { ticks } = useLiveTicks([streamSpec('NSE', '99926000')])      // NIFTY 50's pushed price: the forming candle moves between the polls
+  const liveTick = ticks['99926000']
+  const built = useRef<{ tf: string; bar: Candle } | null>(null)
 
   useEffect(() => {
     const el = host.current
@@ -413,6 +382,17 @@ function LineChart({ tf, lines, system = [], position, drawing, onAdd, onMove, o
     s.setData(candles.map((k) => ({ time: k.time as UTCTimestamp, open: k.open, high: k.high, low: k.low, close: k.close })))
     if (!fitted.current) { c.timeScale().fitContent(); fitted.current = true }
   }, [candles, tick])
+
+  // one live tick stretches the forming candle (the last bar) between the polls, exactly as the index chart does — the poll (5 min daily / 30 s
+  // intraday) still corrects it with the server's own candle
+  useEffect(() => {
+    const s = series.current
+    if (!s || !liveTick || !fresh(liveTick) || !candles?.length) return
+    const bar = liveBar(candles, built.current?.tf === tf ? built.current.bar : null, liveTick, tf)
+    if (!bar) return
+    built.current = { tf, bar }
+    s.update({ time: bar.time as UTCTimestamp, open: bar.open, high: bar.high, low: bar.low, close: bar.close })
+  }, [liveTick?.ltp, liveTick?.ts, candles, tf])
 
   useEffect(() => {                             // drawing cancelled from the buttons: the dashed preview goes away
     if (!drawing && preview.current && series.current) { series.current.removePriceLine(preview.current); preview.current = null }
