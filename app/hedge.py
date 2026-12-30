@@ -306,39 +306,6 @@ def side_pnl(leg_pair: dict, prices: dict) -> float | None:
     return ((s["price"] - ps) - (h["price"] - ph)) * leg_pair["qty"]
 
 
-# ------------------------------------------------------------------------------------------------------------------ costs
-def est_costs(entry: float, exit_: float, qty: int) -> dict:
-    """Estimated round-trip cost of ONE option leg — the same model the backtests and Channel Break use (owner is cost-sensitive): STT 0.1 %
-    of the sell, exchange 0.03503 %, Rs 40 brokerage, GST 18 %, stamp 0.003 % on the buy; slippage 1 point a leg. `entry` = the buy price, `exit_` = the sell price."""
-    ex = 0.0003503 * (entry + exit_) * qty
-    charges = 0.001 * exit_ * qty + ex + 40 + 0.18 * (ex + 40) + 0.00003 * entry * qty
-    return {"charges": round(charges, 2), "slippage": round(1.0 * qty, 2)}
-
-
-def side_cost(sell_entry: float, sell_exit: float, hedge_entry: float, hedge_exit: float, qty: int) -> dict:
-    """Round-trip cost of one side: the sold option (sold at entry, bought back at exit) plus the hedge (bought at entry, sold at exit)."""
-    c1 = est_costs(sell_exit, sell_entry, qty)      # the sold option: BUY it back (entry) at sell_exit, it was SOLD (exit_) at sell_entry
-    c2 = est_costs(hedge_entry, hedge_exit, qty)    # the hedge: BOUGHT at hedge_entry, SOLD at hedge_exit
-    return {"charges": round(c1["charges"] + c2["charges"], 2), "slippage": round(c1["slippage"] + c2["slippage"], 2)}
-
-
-def leg_cost(leg: dict) -> dict:
-    """Round-trip cost of a closed-side record (from a position's `closed_legs` / a cycle's `legs`): its entry fills and the exit it closed at."""
-    return side_cost(leg["sell"]["price"], leg.get("exit_sell", leg["sell"]["price"]),
-                     leg["hedge"]["price"], leg.get("exit_hedge", leg["hedge"]["price"]), leg.get("qty") or 0)
-
-
-def costs_sum(legs: list) -> dict:
-    """Total round-trip cost of a list of closed-side records."""
-    return {"charges": round(sum(leg_cost(l)["charges"] for l in legs), 2),
-            "slippage": round(sum(leg_cost(l)["slippage"] for l in legs), 2)}
-
-
-def cycles_cost(cycles: list) -> dict:
-    """Total round-trip cost across whole cycles (each cycle keeps its closed sides in `legs`)."""
-    return costs_sum([l for c in cycles for l in (c.get("legs") or [])])
-
-
 # ------------------------------------------------------------------------------------------------------------------ state
 def load_state() -> dict:
     try:
@@ -399,58 +366,6 @@ def set_event_days(st: dict, dates: list) -> list[str]:
     return clean
 
 
-def _auto_flat(st: dict) -> dict:
-    """The auto event sources flattened (macro first, then results); a day that carries both reads 'macro · results'."""
-    flat: dict[str, str] = {}
-    auto = st.get("events_auto") or {}
-    if isinstance(auto, dict):
-        for src in ("macro", "results"):
-            for d, l in (auto.get(src) or {}).items():
-                flat[d] = f"{flat[d]} · {l}" if d in flat else l
-    return flat
-
-
-def recompute_events(st: dict, today: dt.date) -> None:
-    """Rebuild the effective event days + labels (owner, 30 Dec 2026) from the auto sources, the owner's manual adds and the dates he removed
-    (suppressed). Dates more than 45 days past are dropped so the stored list stays small; the gating only ever looks at today / the next day."""
-    supp = set(st.get("events_suppressed") or [])
-    labels: dict[str, str] = {}
-    for d, l in _auto_flat(st).items():
-        if d not in supp:
-            labels[d] = l
-    for d, l in (st.get("events_manual") or {}).items():
-        labels.setdefault(d, l)
-    cut = (today - dt.timedelta(days=45)).isoformat()
-    labels = {d: l for d, l in labels.items() if d >= cut}
-    st["event_days"] = sorted(labels)
-    st["event_labels"] = labels
-
-
-def add_manual_event(st: dict, date: str, today: dt.date, label: str = "Added by you") -> None:
-    """The owner adds a date by hand: kept as a manual event (and un-suppressed if he had removed it before)."""
-    d = dt.date.fromisoformat(str(date)[:10]).isoformat()
-    st.setdefault("events_manual", {})[d] = label
-    supp = st.get("events_suppressed") or []
-    if d in supp:
-        supp.remove(d)
-        st["events_suppressed"] = supp
-    recompute_events(st, today)
-
-
-def remove_event(st: dict, date: str, today: dt.date) -> None:
-    """The owner removes a date: dropped from the manual list, and if it is an auto date it is suppressed so the nightly refresh does not re-add it."""
-    d = str(date)[:10]
-    man = st.get("events_manual") or {}
-    if d in man:
-        del man[d]
-        st["events_manual"] = man
-    if d in _auto_flat(st):
-        supp = st.setdefault("events_suppressed", [])
-        if d not in supp:
-            supp.append(d)
-    recompute_events(st, today)
-
-
 def next_trading_day(day: dt.date, is_closed) -> dt.date:
     """The first weekday after `day` the market does not close (weekends and the calendar's holidays skipped); `is_closed(date) -> bool`."""
     d = day + dt.timedelta(days=1)
@@ -461,7 +376,7 @@ def next_trading_day(day: dt.date, is_closed) -> dt.date:
     return d
 
 
-def event_notice(event_days: list, today: dt.date, next_td, labels: dict | None = None) -> dict:
+def event_notice(event_days: list, today: dt.date, next_td) -> dict:
     """The Weekly Hedge page's event banner (owner, 30 Dec 2026): whether today IS an event / result day (flat, no trade), or the trading day
     BEFORE one (the whole position is squared off near CLOSE_BAR today), the next event date, and when trading resumes (09:30 the trading day
     after the event). `next_td(date) -> date` is the next-trading-day function."""
@@ -477,8 +392,7 @@ def event_notice(event_days: list, today: dt.date, next_td, labels: dict | None 
             resume = next_td(dt.date.fromisoformat(ne)).isoformat()
         except (ValueError, TypeError):
             resume = None
-    return {"today_event": today_event, "pre_event": pre_event, "next_event": ne, "resume": resume, "close_time": CLOSE_BAR.strftime("%H:%M"),
-            "next_label": ((labels or {}).get(ne) if ne else None)}
+    return {"today_event": today_event, "pre_event": pre_event, "next_event": ne, "resume": resume, "close_time": CLOSE_BAR.strftime("%H:%M")}
 
 
 HAND_LINES_CLEARED = "2026-12-23"
@@ -1029,51 +943,6 @@ class Runner:
                 log.exception("hedge loop step failed")
             await asyncio.sleep(POLL_SECONDS)
 
-    async def refresh_events(self, now: dt.datetime) -> None:
-        """Rebuild the market-wide event calendar (owner, 30 Dec 2026): the built-in macro days (US Fed / RBI / Budget) always, and the NIFTY
-        heavyweights' result days fetched live from NSE. A failed fetch keeps the last good results; the built-in macro is never lost. Off the trading path."""
-        from app import hedge_events
-        today = now.date()
-        is_closed, next_td = self._is_closed, self._next_trading_day
-        try:
-            macro = await asyncio.to_thread(hedge_events.builtin_macro, today, is_closed, next_td)
-        except Exception:
-            log.exception("hedge events: building the macro calendar failed")
-            macro = None
-        try:
-            rows = await hedge_events.fetch_board_meetings()
-            results = await asyncio.to_thread(hedge_events.parse_results, rows, today, is_closed, next_td)
-            res_err = None
-        except Exception as exc:
-            results, res_err = None, str(exc)
-            log.warning("hedge events: the NSE results fetch failed (keeping the last good ones): %s", exc)
-        async with self.lock:
-            st = load_state()
-            auto = st.get("events_auto")
-            auto = auto if isinstance(auto, dict) else {}
-            if macro is not None:
-                auto["macro"] = macro
-            if results is not None:
-                auto["results"] = results
-            st["events_auto"] = auto
-            if "events_manual" not in st and st.get("event_days"):      # keep any date added through the old endpoint, until the refresh re-labels it
-                st["events_manual"] = {d: "Added earlier" for d in st.get("event_days", []) if d not in _auto_flat(st)}
-            recompute_events(st, today)
-            st["events_synced"] = {"at": now.strftime("%Y-%m-%d %H:%M:%S"),
-                                   "results": (len(results) if results is not None else None), "results_error": res_err,
-                                   "macro": (len(macro) if macro is not None else None)}
-            save_state(st)
-
-    async def event_calendar_loop(self) -> None:
-        """At start, then every 12 hours: refresh the event calendar by itself (owner: "auto update ho jaaye, hame kuch na karna pade")."""
-        from app.paper_trading.engine import now_ist
-        while True:
-            try:
-                await self.refresh_events(now_ist())
-            except Exception:
-                log.exception("hedge events: refresh failed")
-            await asyncio.sleep(12 * 3600)
-
 
 # ------------------------------------------------------------------------------------------------------------------ view
 def view(u: dict, runner: Runner | None) -> dict:
@@ -1092,45 +961,21 @@ def view(u: dict, runner: Runner | None) -> dict:
             open_pnl += p or 0.0
             sides.append({"opt": opt, "qty": s["qty"], "opened": s["opened"], "pnl": None if p is None else round(p, 2),
                           "sell": {**s["sell"], "ltp": prices.get(s["sell"]["token"])}, "hedge": {**s["hedge"], "ltp": prices.get(s["hedge"]["token"])}})
-        total = round(open_pnl + (pos.get("realized") or 0.0), 2)
-        wk = costs_sum(pos.get("closed_legs", []))      # the sides already closed this week (rolls / square-offs): a real round-trip cost
-        wk_charges, wk_slip = wk["charges"], wk["slippage"]
-        for s in pos["sides"].values():                 # the still-open sides: estimate their round-trip at the live price
-            oc = side_cost(s["sell"]["price"], prices.get(s["sell"]["token"]) or s["sell"]["price"],
-                           s["hedge"]["price"], prices.get(s["hedge"]["token"]) or s["hedge"]["price"], s.get("qty") or 0)
-            wk_charges += oc["charges"]
-            wk_slip += oc["slippage"]
-        wk_charges, wk_slip = round(wk_charges, 2), round(wk_slip, 2)
-        out_pos = {**{k: v for k, v in pos.items() if k not in ("sides", "closed_legs")}, "sides": sides, "open_pnl": round(open_pnl, 2),
-                   "total": total, "gross": total, "charges": wk_charges, "slippage": wk_slip, "net": round(total - wk_charges - wk_slip, 2)}
-    else:
-        wk_charges = wk_slip = 0.0
-    all_cycles = u.get("cycles", [])
-    booked = round(sum(c.get("realized") or 0.0 for c in all_cycles), 2)
-    bc = cycles_cost(all_cycles)                        # charges + slippage across every booked week
-    cycles_out = []
-    for c in all_cycles[:52]:
-        cc = costs_sum(c.get("legs", []))
-        cycles_out.append({**c, "charges": cc["charges"], "slippage": cc["slippage"],
-                           "net": round((c.get("realized") or 0.0) - cc["charges"] - cc["slippage"], 2)})
+        out_pos = {**{k: v for k, v in pos.items() if k not in ("sides",)}, "sides": sides, "open_pnl": round(open_pnl, 2),
+                   "total": round(open_pnl + (pos.get("realized") or 0.0), 2)}
+    booked = sum(c.get("realized") or 0.0 for c in u.get("cycles", []))
     from app.paper_trading.engine import now_ist
-    today = now_ist().date()
-    month = month_view(u, u.get("capital", DEFAULT_CAPITAL), (out_pos or {}).get("total") or 0.0, today)   # open week incl. its rolls
-    ym = today.strftime("%Y-%m")
-    mc = cycles_cost([c for c in all_cycles if str(c.get("closed", ""))[:7] == ym])
-    month["costs"] = round(mc["charges"] + mc["slippage"] + wk_charges + wk_slip, 2)   # this month's booked costs + the open week's
-    month["pnl_net"] = round(month["pnl"] - month["costs"], 2)
+    month = month_view(u, u.get("capital", DEFAULT_CAPITAL), (out_pos or {}).get("total") or 0.0, now_ist().date())   # open week incl. its rolls
     if pos:
         sys_lines = list(pos.get("auto_lines", [])) + list(pos.get("m15_lines", []))
     else:                                           # no open week: the lines the next entry would use (today's, worked out once a day)
         try:
-            sys_lines = runner.system_lines_for(today) if runner is not None else []
+            sys_lines = runner.system_lines_for(now_ist().date()) if runner is not None else []
         except Exception:
             sys_lines = []
     return {"month_target": month, "enabled": u.get("enabled", False), "capital": u.get("capital", DEFAULT_CAPITAL), "lines": u.get("lines", []),
             "system_lines": sys_lines, "position": out_pos,
-            "cycles": cycles_out, "booked": booked, "booked_net": round(booked - bc["charges"] - bc["slippage"], 2),
-            "booked_charges": bc["charges"], "booked_slippage": bc["slippage"], "log": u.get("log", [])[:100],
+            "cycles": u.get("cycles", [])[:52], "booked": round(booked, 2), "log": u.get("log", [])[:100],
             "rules": {"sell": SELL_TARGET, "hedge": HEDGE_TARGET, "vix_cut": VIX_CUT, "risk": RISK_SHARE, "sell_band": list(SELL_BAND),
                       "hedge_band": list(HEDGE_BAND), "max_lots": lots_for(u.get("capital", DEFAULT_CAPITAL), 65, []), "lots_per_crore": LOTS_PER_CRORE, "month_target": MONTH_TARGET, "min_width": MIN_WIDTH, "entry": ENTRY_BAR.strftime("%H:%M"),
                       "last_entry": LAST_ENTRY.strftime("%H:%M")}}
