@@ -5,6 +5,7 @@ import { get, post } from '../../lib/api'
 import { PAGE_FRIENDLY_CHART, attachChartFocus } from '../../lib/chartScroll'
 import { cssVar } from '../../lib/theme'
 import { n2 } from '../../lib/format'
+import '../topbottom/topbottom.css'
 import './advtopbottom.css'
 
 interface Candle { date: string; open: number; high: number; low: number; close: number }
@@ -12,7 +13,7 @@ interface Swing { kind: 'TOP' | 'BOTTOM'; date: string; confirmed_date: string; 
 interface Position { direction: 'BUY' | 'SELL'; entry_date: string; entry_price: number; system_point: number; initial_sl?: number; active_stop: number; breakeven_armed?: boolean; pnl_points: number; pnl_rupees?: number | null }
 interface TradeRow { direction: 'BUY' | 'SELL'; entry_date: string; entry_price: number; exit_date: string | null; exit_price: number | null; exit_reason: string | null; pnl_points: number | null; pnl_rupees?: number | null; open: boolean }
 interface StockView {
-  symbol: string; instrument_class?: string; lot_size?: number; candles?: Candle[]; swings?: Swing[]; latest_top?: number | null; latest_bottom?: number | null
+  symbol: string; instrument_class?: string; lot_size?: number; contract?: string | null; expiry?: string | null; candles?: Candle[]; swings?: Swing[]; latest_top?: number | null; latest_bottom?: number | null
   position?: Position | null; trades?: TradeRow[]; last_close?: number | null; error?: string
 }
 interface AdvData { stocks: StockView[]; symbols: string[]; universe?: string[]; indices?: string[]; log: { at: string; msg: string }[]; rules: { breakeven_pct: number; index_breakeven_pct?: number; max_stocks: number; swing_bars: number } }
@@ -107,56 +108,162 @@ function HAChart({ s }: { s: StockView }) {
   )
 }
 
-function StockCard({ s, onRemove, removing }: { s: StockView; onRemove: (sym: string) => void; removing: boolean }) {
+/** One stock shown in the Top Bottom page's own layout: hero (direction + open P&L + stop bar + the futures contract),
+ * a KPI row, the chart beside a Strategy-summary / Key-stats panel, then the trade legs. One instrument at a time, so
+ * only one chart ever renders (the old all-cards-at-once page was heavy). */
+function StockDashboard({ s, onRemove, removing }: { s: StockView; onRemove: (sym: string) => void; removing: boolean }) {
   const p = s.position
+  const isIdx = s.instrument_class === 'INDEX'
+  const bePct = isIdx ? 2 : 3
+  const trades = s.trades ?? []
+  const closed = trades.filter((t) => !t.open)
+  const wins = closed.filter((t) => (t.pnl_points ?? 0) > 0)
+  const netPts = closed.reduce((a, t) => a + (t.pnl_points ?? 0), 0)
+  const netRs = closed.reduce((a, t) => a + (t.pnl_rupees ?? 0), 0)
+  const winRate = closed.length ? (wins.length / closed.length) * 100 : null
+  const heroTone = p ? (p.pnl_points >= 0 ? 'up' : 'down') : ''
+
+  if (s.error) return (
+    <section className="tbhero">
+      <div className="hero-main">
+        <div className="hero-top"><span className="eyebrow">Advanced Top Bottom · {s.symbol}</span></div>
+        <p className="sub" style={{ color: 'var(--danger)' }}>{s.error}</p>
+      </div>
+      <div className="hero-side"><button className="btn" disabled={removing} onClick={() => onRemove(s.symbol)} style={{ color: 'var(--danger)' }}>Remove {s.symbol}</button></div>
+    </section>)
+
   return (
-    <div className="card">
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-        <div className="row" style={{ alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <b style={{ fontSize: 18 }}>{s.symbol}</b>
-          {s.instrument_class === 'INDEX' && <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>index</span>}
-          {!!s.lot_size && <span className="sub">1 lot × {s.lot_size}</span>}
-          {s.error ? <span className="sub" style={{ color: 'var(--danger)' }}>{s.error}</span>
-            : p ? <span className="pill" style={{ color: p.direction === 'BUY' ? 'var(--success)' : 'var(--danger)' }}>{p.direction}</span>
-              : <span className="sub">flat</span>}
+    <>
+      <section className={'tbhero' + (heroTone ? ' ' + heroTone : '')}>
+        <div className="hero-main">
+          <div className="hero-top">
+            <span className="eyebrow">Advanced Top Bottom · Heikin-Ashi line · daily · PAPER</span>
+            {isIdx && <span className="chip">index</span>}
+          </div>
+          <div className="hero-pos">
+            {p ? <span className={'dirpill ' + (p.direction === 'BUY' ? 'buy' : 'sell')}>{p.direction === 'BUY' ? '▲ LONG' : '▼ SHORT'}</span>
+              : <span className="dirpill flat">FLAT</span>}
+            <span className="hero-sym">{s.contract || s.symbol}</span>
+            <span className="sub">1 lot{s.lot_size ? ` · ${s.lot_size} qty` : ''}</span>
+          </div>
+          <div className="hero-pnl">
+            <span className="k">Open P&amp;L (1 lot)</span>
+            <b style={{ color: p ? tone(p.pnl_points) : 'var(--text-muted)' }}>{p ? (p.pnl_rupees != null ? rs(p.pnl_rupees) : pts(p.pnl_points)) : '–'}</b>
+            {p && <span className={'trend ' + (p.pnl_points >= 0 ? 'pos' : 'neg')}>{pts(p.pnl_points)}</span>}
+          </div>
+          {p ? <StopBar p={p} last={s.last_close} /> : <p className="sub">No open position — waiting for the next top / bottom break on the HA line.</p>}
         </div>
-        <button className="btn" title={`Remove ${s.symbol}`} disabled={removing}
-          onClick={() => onRemove(s.symbol)} style={{ color: 'var(--danger)' }}>Remove</button>
+        <div className="hero-side">
+          <div className="hero-q">
+            <span className="k">{isIdx ? 'Index future' : 'Stock future'}</span>
+            <b>{s.contract || s.symbol}</b>
+            {s.expiry && <span className="num sub">exp {s.expiry}</span>}
+          </div>
+          <div className="hero-q"><span className="k">HA close</span><b className="num">{fmt(s.last_close)}</b></div>
+          <button className="btn" disabled={removing} onClick={() => onRemove(s.symbol)} style={{ color: 'var(--danger)' }}>Remove {s.symbol}</button>
+        </div>
+      </section>
+
+      <div className="tbkpis">
+        <div className="stat"><div className="k">Entry</div><div className="v">{p ? fmt(p.entry_price) : '–'}</div><div className="s">{p ? p.entry_date.slice(0, 10) : 'flat'}</div></div>
+        <div className="stat"><div className="k">Active stop</div><div className="v">{p ? fmt(p.active_stop) : '–'}</div><div className="s">{p ? (p.breakeven_armed ? `breakeven (${bePct}%)` : 'trailing') : ''}</div></div>
+        <div className="stat"><div className="k">Latest top</div><div className="v">{fmt(s.latest_top)}</div><div className="s">confirmed swing</div></div>
+        <div className="stat"><div className="k">Latest bottom</div><div className="v">{fmt(s.latest_bottom)}</div><div className="s">confirmed swing</div></div>
+        <div className="stat"><div className="k">Closed · win</div><div className="v">{closed.length} · {winRate == null ? '–' : `${winRate.toFixed(0)}%`}</div><div className="s">all trades</div></div>
+        <div className={'stat ' + (netRs >= 0 ? 'up' : 'down')}><div className="k">Net P&amp;L (1 lot)</div><div className="v">{s.lot_size ? rs(netRs) : pts(netPts)}</div><div className="s">{pts(netPts)}</div></div>
       </div>
 
-      {!s.error && (
-        <>
-          <div className="row" style={{ gap: 20, marginTop: 8, flexWrap: 'wrap' }}>
-            <div><div className="sub">HA close (line)</div><b>{fmt(s.last_close)}</b></div>
-            <div><div className="sub">Latest top</div><b style={{ color: 'var(--danger)' }}>{fmt(s.latest_top)}</b></div>
-            <div><div className="sub">Latest bottom</div><b style={{ color: 'var(--success)' }}>{fmt(s.latest_bottom)}</b></div>
-            {p && <>
-              <div><div className="sub">Entry</div><b>{fmt(p.entry_price)}</b><div className="sub">{p.entry_date.slice(0, 10)}</div></div>
-              <div><div className="sub">Initial SL</div><b>{fmt(p.initial_sl)}</b></div>
-              <div><div className="sub">Active stop</div><b>{fmt(p.active_stop)}</b></div>
-              <div><div className="sub">{s.instrument_class === 'INDEX' ? 2 : 3}% breakeven</div><b>{p.breakeven_armed ? 'armed' : 'not yet'}</b></div>
-              <div><div className="sub">Open P&L (1 lot)</div><b style={{ color: tone(p.pnl_points) }}>{p.pnl_rupees != null ? rs(p.pnl_rupees) : pts(p.pnl_points)}</b>{p.pnl_rupees != null && <div className="sub">{pts(p.pnl_points)}</div>}</div>
-            </>}
+      <div className="tbgrid">
+        <div className="card chartcard">
+          <div className="card-head">
+            <h2>{s.symbol} · Heikin-Ashi · daily</h2>
+            {!!s.lot_size && <span className="chip muted">1 lot · {s.lot_size} qty</span>}
           </div>
-
+          <span className="legend">
+            <i style={{ background: 'var(--accent)' }} />MA 1 of HA close
+            <span>▲ BUY ▼ SELL</span>
+            <span><i className="dash" style={{ color: 'var(--success)' }} />entry</span>
+            <span><i className="dash" style={{ color: 'var(--danger)' }} />stop</span>
+            <span style={{ color: 'var(--warning)' }}>● latest top / bottom</span>
+          </span>
           {s.candles && s.candles.length ? <HAChart s={s} />
-            : <p className="sub" style={{ marginTop: 10 }}>No daily candles yet.</p>}
+            : <p className="sub" style={{ padding: '0 16px 12px' }}>No daily candles yet.</p>}
+          <p className="note">Heikin-Ashi candles (with wicks) and the moving-average line of the HA close. End-of-day; the rightmost bar is today's forming candle.</p>
+        </div>
 
-          {!!(s.trades && s.trades.length) && (
-            <table className="table" style={{ marginTop: 8 }}>
-              <thead><tr><th>Dir</th><th>Entry</th><th>Exit</th><th>Reason</th><th>P&L (1 lot)</th></tr></thead>
+        <div className="side">
+          <div className="card">
+            <div className="card-head"><h2>Strategy summary</h2></div>
+            <dl className="kv2">
+              <dt>Strategy</dt><dd>Advanced Top Bottom</dd>
+              <dt>Instrument</dt><dd>{s.symbol}{isIdx ? ' · index' : ''}</dd>
+              <dt>Line</dt><dd>MA 1 of HA close</dd>
+              <dt>Active contract</dt><dd>{s.contract || '–'}{s.expiry ? <><br /><span className="sub">exp {s.expiry}</span></> : null}</dd>
+              <dt>Quantity</dt><dd>1 lot{s.lot_size ? ` · ${s.lot_size}` : ''}</dd>
+              <dt>State</dt><dd style={{ color: p ? (p.direction === 'BUY' ? 'var(--success)' : 'var(--danger)') : undefined }}>{p ? p.direction : 'Flat'}</dd>
+              <dt>Entry</dt><dd>{p ? <>{fmt(p.entry_price)}<br /><span className="sub">{p.entry_date.slice(0, 10)}</span></> : '–'}</dd>
+              <dt>Initial SL</dt><dd>{p ? fmt(p.initial_sl) : '–'}</dd>
+              <dt>Active stop</dt><dd>{p ? fmt(p.active_stop) : '–'}</dd>
+              <dt>{bePct}% breakeven</dt><dd>{p ? (p.breakeven_armed ? 'reached' : 'not yet') : '–'}</dd>
+            </dl>
+          </div>
+          <div className="card">
+            <div className="card-head"><h2>Key stats</h2><span className="chip muted">all closed trades</span></div>
+            <dl className="kv2">
+              <dt>Closed trades</dt><dd>{closed.length}</dd>
+              <dt>Win rate</dt><dd>{winRate == null ? '–' : `${winRate.toFixed(1)}%`}</dd>
+              <dt>Net points</dt><dd style={{ color: tone(netPts) }}>{pts(netPts)}</dd>
+              <dt>Net P&amp;L (1 lot)</dt><dd style={{ color: tone(netRs) }}>{s.lot_size ? rs(netRs) : '–'}</dd>
+            </dl>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head"><h2>Recent trade legs</h2><span className="chip muted">latest first</span></div>
+        {trades.length ? (
+          <div className="scroll">
+            <table className="table">
+              <thead><tr><th>#</th><th>Side</th><th>Entry</th><th>Exit</th><th>Reason</th><th style={{ textAlign: 'right' }}>Points</th><th style={{ textAlign: 'right' }}>P&amp;L (1 lot)</th><th>Status</th></tr></thead>
               <tbody>
-                {s.trades.slice(0, 8).map((t, i) => (
+                {trades.map((t, i) => (
                   <tr key={i}>
-                    <td style={{ color: t.direction === 'BUY' ? 'var(--success)' : 'var(--danger)' }}>{t.direction}</td>
+                    <td className="sub">{i + 1}</td>
+                    <td style={{ color: t.direction === 'BUY' ? 'var(--success)' : 'var(--danger)', fontWeight: 600 }}>{t.direction}</td>
                     <td>{fmt(t.entry_price)}<div className="sub">{t.entry_date.slice(0, 10)}</div></td>
                     <td>{t.open ? <span className="sub">open</span> : <>{fmt(t.exit_price)}<div className="sub">{t.exit_date?.slice(0, 10)}</div></>}</td>
                     <td className="sub">{(t.exit_reason ?? '').replace(/_/g, ' ').toLowerCase() || '–'}</td>
-                    <td style={{ color: tone(t.pnl_points) }}>{t.pnl_points == null ? '–' : (t.pnl_rupees != null ? <>{rs(t.pnl_rupees)}<div className="sub">{pts(t.pnl_points)}</div></> : pts(t.pnl_points))}</td>
+                    <td style={{ textAlign: 'right', color: tone(t.pnl_points) }}>{pts(t.pnl_points)}</td>
+                    <td style={{ textAlign: 'right', color: tone(t.pnl_points) }}>{t.pnl_rupees != null ? rs(t.pnl_rupees) : '–'}</td>
+                    <td>{t.open ? <span className="chip ok">open</span> : <span className="chip muted">closed</span>}</td>
                   </tr>))}
               </tbody>
-            </table>)}
-        </>)}
+            </table>
+          </div>
+        ) : <p className="sub">No trades yet on this instrument.</p>}
+      </div>
+    </>)
+}
+
+/** The hero stop bar: where the live HA close sits between the entry and the stop. */
+function StopBar({ p, last }: { p: Position; last?: number | null }) {
+  const ltp = last ?? p.entry_price
+  const lo = Math.min(p.entry_price, p.active_stop, ltp)
+  const hi = Math.max(p.entry_price, p.active_stop, ltp)
+  const span = hi - lo || 1
+  const at = (v: number) => `${((v - lo) / span) * 100}%`
+  return (
+    <div className="stopbar">
+      <div className="track">
+        <i className="stop" style={{ left: at(p.active_stop) }} title={`stop ${fmt(p.active_stop)}`} />
+        <i className="entry" style={{ left: at(p.entry_price) }} title={`entry ${fmt(p.entry_price)}`} />
+        <i className="ltp" style={{ left: at(ltp) }} title={`HA close ${fmt(ltp)}`} />
+      </div>
+      <div className="legend2">
+        <span><i style={{ background: 'var(--danger)' }} />stop {fmt(p.active_stop)}</span>
+        <span><i style={{ background: 'var(--text-muted)' }} />entry {fmt(p.entry_price)}</span>
+        <span><i style={{ background: 'var(--accent)' }} />now {fmt(ltp)}</span>
+      </div>
     </div>)
 }
 
@@ -173,28 +280,30 @@ export default function AdvancedTopBottomPage() {
   })
   const [typed, setTyped] = useState('')
   const [focused, setFocused] = useState(false)
+  const [sel, setSel] = useState<string>('')
 
-  if (q.isError) return <div className="page"><div className="card"><h2>Advanced Top Bottom</h2><p className="sub">Could not load. Please refresh.</p></div></div>
-  if (!q.data) return <div className="page"><div className="skeleton" style={{ height: 140 }} /></div>
+  if (q.isError) return <div className="page tbpage"><div className="card"><h2>Advanced Top Bottom</h2><p className="sub">Could not load. Please refresh.</p></div></div>
+  if (!q.data) return <div className="page tbpage"><div className="skeleton" style={{ height: 160 }} /></div>
   const d = q.data
-  const pick = (sym: string) => { add.mutate(sym); setTyped(''); setFocused(false) }
+  const pick = (sym: string) => { add.mutate(sym); setSel(sym); setTyped(''); setFocused(false) }
   const submit = () => { const s = typed.trim(); if (s) pick(s) }
   const q2 = typed.trim().toUpperCase()
   const matches = q2
     ? (d.universe ?? []).filter((s) => s.includes(q2) && !d.symbols.includes(s))
       .sort((a, b) => (a.startsWith(q2) ? 0 : 1) - (b.startsWith(q2) ? 0 : 1) || a.localeCompare(b)).slice(0, 10)
     : []
+  const selected = d.stocks.find((s) => s.symbol === sel) ?? d.stocks[0]
 
   return (
-    <div className="page">
-      <div className="card" style={{ borderLeft: '4px solid var(--accent)' }}>
+    <div className="page tbpage">
+      {/* header + add box: a high stacking context so the autocomplete paints OVER the tabs and dashboard below it */}
+      <div className="card" style={{ borderLeft: '4px solid var(--accent)', position: 'relative', zIndex: 50 }}>
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
           <div>
             <h2 style={{ margin: 0 }}>Advanced Top Bottom <span className="sub" style={{ fontWeight: 400 }}>· PAPER</span></h2>
             <div className="sub" style={{ marginTop: 4, maxWidth: 680 }}>
-              The Top Bottom system on a <b>Heikin-Ashi</b> line: the line is <b>MA 1 of the HA close</b> (the HA close
-              itself). Tops, bottoms, entries, the trailing stop and the reverse all work exactly as Top Bottom, on that
-              line. Pick your own F&amp;O stocks and indices; each is sized at <b>one lot</b>, end-of-day and paper only.
+              The Top Bottom system on a <b>Heikin-Ashi</b> line (MA 1 of the HA close), on the <b>futures</b> contract, one
+              lot each — end-of-day and paper only. Pick your own F&amp;O stocks and indices; pick one below to study it.
             </div>
           </div>
           <div className="row" style={{ gap: 6, alignItems: 'flex-start' }}>
@@ -204,7 +313,7 @@ export default function AdvancedTopBottomPage() {
                 onKeyDown={(e) => { if (e.key === 'Enter') submit() }} placeholder="Add a stock or index" autoComplete="off"
                 style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid var(--border)', minWidth: 220 }} />
               {focused && matches.length > 0 && (
-                <div role="listbox" style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 30, marginTop: 4, maxHeight: 300, overflowY: 'auto',
+                <div role="listbox" style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 60, marginTop: 4, maxHeight: 300, overflowY: 'auto',
                   background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: 8, boxShadow: '0 10px 30px rgba(0,0,0,.28)' }}>
                   {matches.map((s) => {
                     const i = s.indexOf(q2)
@@ -232,6 +341,15 @@ export default function AdvancedTopBottomPage() {
 
       {!d.symbols.length
         ? <div className="card"><p className="sub">No stocks yet. Add one above to see its Advanced Top Bottom line, position and trades.</p></div>
-        : d.stocks.map((s) => <StockCard key={s.symbol} s={s} onRemove={(sym) => remove.mutate(sym)} removing={remove.isPending} />)}
+        : <>
+          {d.stocks.length > 1 && (
+            <div className="symtabs">
+              {d.stocks.map((s) => (
+                <button key={s.symbol} className={s.symbol === selected.symbol ? 'on' : ''} onClick={() => setSel(s.symbol)}>
+                  {s.symbol}{s.position ? (s.position.direction === 'BUY' ? ' ▲' : ' ▼') : ''}
+                </button>))}
+            </div>)}
+          {selected && <StockDashboard key={selected.symbol} s={selected} onRemove={(sym) => { remove.mutate(sym); setSel('') }} removing={remove.isPending} />}
+        </>}
     </div>)
 }

@@ -75,18 +75,20 @@ def universe() -> list[str]:
     return list(INDICES) + [s for s in stocks if s not in INDICES]
 
 
-async def _future_lot(symbol: str) -> int:
-    """The real exchange lot size from the nearest listed future (stock FUTSTK or index FUTIDX), straight from Angel
-    One's own scrip master — never guessed. 0 if the name has no listed future (then P&L stays in points, not rupees)."""
+async def _future_info(symbol: str) -> tuple[str | None, str | None, int]:
+    """The nearest listed future (stock FUTSTK or index FUTIDX) straight from Angel One's own scrip master — never
+    guessed. Returns (trading_symbol, expiry_iso, lot_size), exactly like Top Bottom's "BANKNIFTY25JAN27F · exp
+    2027-01-25". (None, None, 0) if the name has no listed future (then P&L stays in points, not rupees)."""
     try:
         from app.providers import angelone_scrip_master as sm
         up = symbol.strip().upper()
         contracts = [c for c in await sm.get_future_contracts(up) if c.underlying.upper() == up]
         if contracts:
-            return int(min(contracts, key=lambda c: c.expiry).lot_size or 0)
+            c = min(contracts, key=lambda c: c.expiry)
+            return c.trading_symbol, c.expiry, int(c.lot_size or 0)
     except Exception:
-        log.debug("adv-top-bottom: lot-size lookup failed for %s", symbol, exc_info=True)
-    return 0
+        log.debug("adv-top-bottom: future lookup failed for %s", symbol, exc_info=True)
+    return None, None, 0
 
 
 def note(u: dict, msg: str, now: dt.datetime) -> None:
@@ -132,7 +134,8 @@ def _iso(x) -> str:
 
 def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[float], lows: list[float],
                     closes: list[float], breakeven_pct: float | None = STOCK_BREAKEVEN_PCT,
-                    recent: int = RECENT_TRADES, instrument_class: str = "STOCK", lot_size: int = 0) -> dict:
+                    recent: int = RECENT_TRADES, instrument_class: str = "STOCK", lot_size: int = 0,
+                    contract: str | None = None, expiry: str | None = None) -> dict:
     """Pure: real daily OHLC in, the Advanced Top Bottom view out. Transforms to Heikin-Ashi bodies, then runs the
     Top Bottom engine on the HA-close line (intraday=None -> pure close-driven), one lot of `lot_size` so the P&L is in
     rupees like Top Bottom (points when lot_size is 0). No I/O; unit-tested on its own."""
@@ -142,10 +145,11 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
 
     hd, ho, hh, hl, hc = ha_series(dates, opens, highs, lows, closes)
     if not hc:
-        return {"symbol": symbol, "instrument_class": instrument_class, "lot_size": lot_size, "candles": [], "swings": [],
+        return {"symbol": symbol, "instrument_class": instrument_class, "lot_size": lot_size, "contract": contract,
+                "expiry": expiry, "candles": [], "swings": [],
                 "latest_top": None, "latest_bottom": None, "position": None, "trades": [], "last_close": None}
 
-    _signals, trades = run_top_bottom_backtest(symbol, symbol, "", instrument_class, lot_size, hd, hc, ho,
+    _signals, trades = run_top_bottom_backtest(symbol, contract or symbol, expiry or "", instrument_class, lot_size, hd, hc, ho,
                                                intraday=None, highs=hh, lows=hl, breakeven_pct=breakeven_pct)
     swings = detect_confirmed_swings(hd, hc, SWING_LEFT_BARS, SWING_RIGHT_BARS)
     latest_top = next((s.price for s in reversed(swings) if s.kind == "TOP"), None)
@@ -173,6 +177,8 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
         "symbol": symbol,
         "instrument_class": instrument_class,
         "lot_size": lot_size,
+        "contract": contract,
+        "expiry": expiry,
         "candles": [{"date": _iso(d), "open": round(o, 2), "high": round(hi, 2), "low": round(lo, 2), "close": round(c, 2)}
                     for d, o, hi, lo, c in zip(hd, ho, hh, hl, hc)],
         "swings": [{"kind": s.kind, "date": _iso(s.pivot_date), "confirmed_date": _iso(s.confirmed_date), "price": round(s.price, 2)} for s in swings],
@@ -199,14 +205,15 @@ async def evaluate(provider, symbol: str, now: dt.datetime) -> dict:
         klass, breakeven = "STOCK", STOCK_BREAKEVEN_PCT
     if m is None:
         raise LookupError(f"{sym}: not found")
-    lot = await _future_lot(sym)
+    contract, expiry, lot = await _future_info(sym)
     df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, now - dt.timedelta(days=DAILY_DAYS), now)
     if len(df):
         df = df[df.index.dayofweek < 5]
         df = drop_incomplete_trailing_daily_bar(df, now)
     if not len(df):
-        return {"symbol": sym, "instrument_class": klass, "lot_size": lot, "candles": [], "swings": [],
+        return {"symbol": sym, "instrument_class": klass, "lot_size": lot, "contract": contract, "expiry": expiry,
+                "candles": [], "swings": [],
                 "latest_top": None, "latest_bottom": None, "position": None, "trades": [], "last_close": None}
     dates = [d.to_pydatetime() if hasattr(d, "to_pydatetime") else d for d in df.index]
     return evaluate_series(sym, dates, list(df["open"]), list(df["high"]), list(df["low"]), list(df["close"]),
-                           breakeven_pct=breakeven, instrument_class=klass, lot_size=lot)
+                           breakeven_pct=breakeven, instrument_class=klass, lot_size=lot, contract=contract, expiry=expiry)
