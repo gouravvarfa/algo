@@ -46,7 +46,7 @@ def test_call_swing_machine():
     r.swing_bar(m, X(T("10:12"), 101, 108, 36))
     assert m["high"] == 108
     assert r.swing_bar(m, X(T("10:15"), 107, 104, 35)) == ["high_ok"]             # the first red under the high confirms it
-    assert r.plan_of("CE", m) == {"side": "CE", "entry": 108, "stop": 96, "risk_pts": 12, "target": 121.8, "high_t": "2026-12-24 10:12",
+    assert r.plan_of("CE", m) == {"side": "CE", "entry": 108, "stop": 96, "risk_pts": 12, "target": 126.0, "high_t": "2026-12-24 10:12",
                                   "low_t": "2026-12-24 10:06"}
     assert r.tick_cross(m, 107.9) is None
     assert r.tick_cross(m, 108.05) == "entry"
@@ -76,7 +76,7 @@ def test_other_extreme_ends_watch():
 
 
 def test_put_is_the_mirror():
-    """Owner's example: RSI near 70, HIGH 25,400, LOW 25,360, BUY PUT below 25,360, SL 25,400, 70% at 25,314."""
+    """Owner's example: RSI near 70, HIGH 25,400, LOW 25,360, BUY PUT below 25,360, SL 25,400, 50% at 25,300."""
     seq = [(25380, 25400, 69.0), (25400, 25392, 68.5), (25392, 25370, 65), (25370, 25360, 62), (25360, 25366, 60)]
     m = {"phase": None}
     evs = []
@@ -85,12 +85,12 @@ def test_put_is_the_mirror():
         evs += r.swing_bar(m, r.mirror("PE", ha, {"high": max(o, c), "low": min(o, c)}, rs))
     assert evs == ["armed", "low_ok", "high_ok"]
     pl = r.plan_of("PE", m)
-    assert pl["entry"] == 25360 and pl["stop"] == 25400 and pl["risk_pts"] == 40 and pl["target"] == 25314
+    assert pl["entry"] == 25360 and pl["stop"] == 25400 and pl["risk_pts"] == 40 and pl["target"] == 25300
     assert r.tick_cross(m, -25359.5) == "entry"          # NIFTY 25,359.50: below the LOW
 
 
 def test_book_lots():
-    assert r.book_lots(68) == 48 and r.book_lots(1) == 1 and r.book_lots(2) == 1 and r.book_lots(3) == 2
+    assert r.book_lots(68) == 34 and r.book_lots(1) == 1 and r.book_lots(2) == 1 and r.book_lots(3) == 2
 
 
 # ---------------------------------------------------------------------------------------------------------- the runner, with a fake feed
@@ -197,24 +197,24 @@ def _armed(run, st, side="CE", tok="c1", low=100.0, high=112.0):
     return m
 
 
-def test_premium_trade_books_70_then_runs_to_1515():
+def test_premium_trade_books_part_then_runs_to_1515():
     orr, run, st = runner_with({"c1": {}, "p1": {}})
     _armed(run, st)
     orr.feed.latest["c1"] = Tick(112.5)
     run.tick(st, T("10:01"))
     p = st["users"]["u"]["position"]
     assert p["basis"] == "premium" and p["symbol"] == "NIFTY30DEC2625300CE" and p["entry"] == 112.5 and p["stop"] == 100
-    assert p["target"] == pytest.approx(125.8) and p["lots"] == 128 and p["book_lots"] == 90     # 1 L / (12 premium pts x 65) = 128; 70% = 90
-    orr.feed.latest["c1"] = Tick(126.0)
+    assert p["target"] == pytest.approx(130.0) and p["lots"] == 128 and p["book_lots"] == 64     # 1 L / (12 premium pts x 65) = 128; 50% = 64
+    orr.feed.latest["c1"] = Tick(130.5)                          # 1:1.5 reached -> 50% (64 lots) out
     run.tick(st, T("10:20"))
-    assert len(p["legs"]) == 1 and p["legs"][0]["lots"] == 90
-    orr.feed.latest["c1"] = Tick(104.0)                          # back down, above the stop 100: the 30% run on
+    assert len(p["legs"]) == 1 and p["legs"][0]["lots"] == 64
+    orr.feed.latest["c1"] = Tick(104.0)                          # back down, above the stop 100: the rest run on
     run.tick(st, T("11:00"))
     assert st["users"]["u"]["position"] is not None
     orr.feed.latest["c1"] = Tick(130.0)
     run.tick(st, T("15:15"))
     tr = st["users"]["u"]["trades"][0]
-    assert tr["why"] == "15:15" and tr["booked"] and tr["pnl"] == pytest.approx(13.5 * 90 * 65 + 17.5 * 38 * 65)
+    assert tr["why"] == "15:15" and tr["booked"] and tr["pnl"] == pytest.approx(18.0 * 64 * 65 + 17.5 * 64 * 65)
 
 
 def test_put_setup_on_the_put_premium_and_its_stop():
@@ -271,7 +271,7 @@ def test_option_chart_has_no_wicks_and_the_lines():
     out = r.option_chart(st, st["users"]["u"], run, "CE", T("15:30"))
     assert out["option"]["token"] == "c1" and out["candles"] and "rsi" not in out           # the RSI is NIFTY's (its own chart)
     assert all(c["high"] == max(c["open"], c["close"]) and c["low"] == min(c["open"], c["close"]) for c in out["candles"])
-    assert [l["price"] for l in out["lines"]] == [112.0, 100.0, pytest.approx(125.8)]
+    assert [l["price"] for l in out["lines"]] == [112.0, 100.0, pytest.approx(130.0)]
 
 
 def test_held_option_chart_drawn_even_when_it_is_no_longer_the_watched_atm():
@@ -281,7 +281,7 @@ def test_held_option_chart_drawn_even_when_it_is_no_longer_the_watched_atm():
     orr, run, st = runner_with({"c1": {}, "p1": _rows(y, 40, 60.0, 1.0)})      # p1 has 40 premium candles; the PE side is never armed
     st["users"]["u"]["position"] = {"side": "PE", "basis": "premium", "token": "p1", "symbol": "NIFTY30DEC2625300PE",
                                     "strike": 25300, "expiry": "2026-12-30", "entry": 60.0, "stop": 50.0, "target": 80.0,
-                                    "lots": 100, "lot_size": 65, "book_lots": 70, "legs": [], "entered": "2026-12-24 10:00:00", "exit_due": None}
+                                    "lots": 100, "lot_size": 65, "book_lots": 50, "legs": [], "entered": "2026-12-24 10:00:00", "exit_due": None}
     assert run.calc.get("PE") is None                                          # nothing in calc for PE: the old code gave 0 candles
     out = r.option_chart(st, st["users"]["u"], run, "PE", T("15:30"))
     assert out["option"]["token"] == "p1" and out["option"]["held"] is True

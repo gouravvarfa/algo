@@ -24,7 +24,7 @@ interface OptData extends ChartData { side: 'CE' | 'PE'; option: { symbol: strin
 const rs = (v: number | null | undefined) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'))
 const num = (v: number | null | undefined) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: 2 }))
 const tone = (v: number | null | undefined) => ((v ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')
-const why = (w: string) => (w === 'STOP' ? 'Stop-loss' : w === '15:15' ? '15:15 exit' : w === 'NEXT DAY' ? 'Next day' : w === '1:1.15' ? '1:1.15 (70%)' : w)
+const why = (w: string) => (w === 'STOP' ? 'Stop-loss' : w === '15:15' ? '15:15 exit' : w === 'NEXT DAY' ? 'Next day' : w)
 
 /** A 3-minute Heikin Ashi chart, bodies only (owner: "candel me wicks ko htadena"), with RSI(28) in its own pane under it, live, opened
  * zoomed in on the newest candles (again when `fitKey` changes: a new option). */
@@ -110,7 +110,7 @@ function OptChart({ side }: { side: 'CE' | 'PE' }) {
 
 function phaseText(side: 'CE' | 'PE', s: Side, r: Rules) {
   const n = side === 'CE' ? 'CALL' : 'PUT'
-  if (s.plan) return <>READY · BUY the ATM {n} the moment its premium trades above <b>{num(s.plan.entry)}</b> · SL <b style={{ color: 'var(--danger)' }}>{num(s.plan.stop)}</b> ({num(s.plan.risk_pts)} pts) · 70% at <b>{num(s.plan.target)}</b></>
+  if (s.plan) return <>READY · BUY the ATM {n} the moment its premium trades above <b>{num(s.plan.entry)}</b> · SL <b style={{ color: 'var(--danger)' }}>{num(s.plan.stop)}</b> ({num(s.plan.risk_pts)} pts) · {r.book_pct}% at <b>{num(s.plan.target)}</b></>
   if (s.phase === 'low') return <>NIFTY RSI {side === 'CE' ? `≤ ${r.near}` : `≥ ${r.near_ob}`} seen · the {n}'s LOW so far <b>{num(s.low)}</b> · waiting for a green Heikin Ashi candle to confirm it</>
   if (s.phase === 'up') return <>LOW <b>{num(s.low)}</b> confirmed · HIGH forming <b>{num(s.high)}</b> · waiting for the first red Heikin Ashi candle</>
   return <>Waiting for NIFTY's RSI {side === 'CE' ? `${r.oversold} or near (≤ ${r.near})` : `${r.overbought} or near (≥ ${r.near_ob})`}</>
@@ -158,7 +158,7 @@ function Track({ side, s, r }: { side: 'CE' | 'PE'; s: Side; r: Rules }) {
 }
 
 /** RSI Reversal · Heikin Ashi (owner, 24 Dec 2026): NIFTY 3-minute HA + RSI(28); oversold -> LOW -> HIGH -> its break = BUY the ATM call,
- * overbought -> the mirror with the ATM put; 70% out at 1:1.15, the rest on the original stop until 15:15. PAPER only. */
+ * overbought -> the mirror with the ATM put; the booked part out at the target, the rest on the original stop until 15:15. PAPER only. */
 export default function RsiHaPage() {
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['rsi-ha'], queryFn: () => get<RsiHaData>('/api/rsi-ha'), refetchInterval: 3_000, retry: false })

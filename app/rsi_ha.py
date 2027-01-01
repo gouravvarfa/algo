@@ -6,7 +6,7 @@ Rules (as the owner gave them, 24 Dec 2026: "heko achi candel lena hai 3 minute 
   call or put me hona chahiye or uske according entry hona chahiye"): NIFTY's RSI(28) (of its 3-minute HA closes) arms a side: 32 or below
   the CALL, 68 or above the PUT (the other side ends a watch); the swings and the entry are read on the ATM option's OWN 3-minute HA premium
   chart: the CALL on the ATM call's, the PUT on the ATM put's, both the same way up (a put's premium rises when NIFTY falls): its LOW -> its
-  HIGH -> the premium trades above that HIGH = BUY that option; stop its LOW; 70% out at 1:1.15 in premium; lots = risk / (premium R x lot). The
+  HIGH -> the premium trades above that HIGH = BUY that option; stop its LOW; 50% out at 1:1.5 in premium; lots = risk / (premium R x lot). The
   watched option is the ATM one; it moves to the new ATM only while its setup is not started (no RSI watch on) and NIFTY is 40 points
   from its strike. Its candles: the candle API's last days (asked once per option, the shared throttled queue) and the live ticks.
   As first given (NIFTY's candles; kept as the pure functions mirror() / real()):
@@ -20,8 +20,8 @@ Rules (as the owner gave them, 24 Dec 2026: "heko achi candel lena hai 3 minute 
     NIFTY trades below that LOW = BUY the ATM put at once. Stop = the HIGH.
   * Before the entry: the stop level traded through -> that swing is cancelled and the setup looks for a new one from there (a new LOW /
     HIGH and a new confirmation). The other extreme of the RSI (68+ for a CALL watch, 32- for a PUT watch) ends the watch.
-  * Profit: at 1:1.15 (R = the entry level - the stop level, in NIFTY points) 70% of the lots are sold; the other 30% keep the ORIGINAL stop
-    (not moved) until the stop or 15:15.
+  * Profit: at 1:1.5 (R = the entry level - the stop level, in NIFTY points) 50% of the lots are sold; the other 50% keep the ORIGINAL stop
+    (not moved) until the stop or 15:15 (owner, 1 Jan 2027: was 70% at 1:1.15).
   * Size: 1% of Rs 1 crore (the person's capital and risk %) / (DELTA x R x lot), never more than the capital pays for in premium.
   * The ATM option (the strike nearest NIFTY) of the nearest weekly expiry (on the expiry day itself the next one, as One Red), one trade
     at a time, no entry after 15:00, out at 15:15, fresh each day.
@@ -52,8 +52,8 @@ TF = 3
 RSI_N = 28
 OVERSOLD, OVERBOUGHT = 30, 70
 NEAR = 32.0                          # "30 ke ass pass": 32 or below = oversold; overbought mirrors it: 100 - 32 = 68 or above
-RR_BOOK = 1.15                       # 70% booked at 1:1.15
-BOOK_PART = 0.70
+RR_BOOK = 1.5                        # the partial booked at 1:1.5 (owner, 1 Jan 2027: was 1:1.15)
+BOOK_PART = 0.50                     # book 50% at the target, the rest runs (owner, 1 Jan 2027: was 70%)
 DELTA = orl.DELTA
 NEAR_STRIKES = 300                   # the calls and puts this close to NIFTY stay subscribed (an entry is priced from a live tick at once)
 OPT_REFRESH = 30.0
@@ -474,7 +474,7 @@ class Runner:
         elif e == "high_ok":
             pl = plan_prem(m)
             note(sig, f"{hhmm} {n} setup ready on {sym}: HIGH {pl['entry']:,.2f} confirmed by a red Heikin Ashi candle. BUY it the moment its premium "
-                      f"trades above {pl['entry']:,.2f}; stop {pl['stop']:,.2f} ({pl['risk_pts']:,.2f} pts), 70% out at {pl['target']:,.2f}", now)
+                      f"trades above {pl['entry']:,.2f}; stop {pl['stop']:,.2f} ({pl['risk_pts']:,.2f} pts), {int(BOOK_PART * 100)}% out at {pl['target']:,.2f}", now)
         elif e == "cancel":
             note(sig, f"{hhmm} {n} setup cancelled: the candle traded below the LOW; its LOW is now {m['low']:,.2f}", now)
         elif e == "missed":
@@ -514,7 +514,7 @@ class Runner:
                 if fill is None:
                     return False
                 b = p["book_lots"]
-                self._leg(p, b, fill, "1:1.15", now)
+                self._leg(p, b, fill, f"1:{RR_BOOK:g}", now)
                 note(u, f"1:{RR_BOOK:g} reached: SELL {b} lots ({b * p['lot_size']}) of {p['symbol']} @ {fill:,.2f} ({fill - p['entry']:+,.2f}); "
                         f"{p['lots'] - b} lots run with the stop at {p['stop']:,.2f} until 15:15", now)
                 if p["lots"] - b <= 0:
@@ -551,7 +551,7 @@ class Runner:
         tr = {**{k: p.get(k) for k in ("id", "entered", "side", "basis", "symbol", "strike", "expiry", "entry", "nifty_entry", "level", "stop", "target",
                                          "risk_pts", "lots", "qty", "risk_rs", "premium_rs")},
               "exited": now.strftime("%Y-%m-%d %H:%M:%S"), "legs": legs, "why": legs[-1]["why"] if legs else "",
-              "booked": any(g["why"] == "1:1.15" for g in legs), "pnl": round(sum(g["pnl"] for g in legs), 2)}
+              "booked": any(g["why"].startswith("1:") for g in legs), "pnl": round(sum(g["pnl"] for g in legs), 2)}
         u["trades"].insert(0, tr)
         del u["trades"][500:]
         u["position"] = None
@@ -674,7 +674,7 @@ def option_chart(st: dict, u: dict, runner: Runner | None, side: str, now: dt.da
         pl = plan_prem(m)
         if pl:
             lines += [{"price": pl["entry"], "title": "BUY above (HIGH)", "color": "#2563eb"}, {"price": pl["stop"], "title": "SL (LOW)", "color": "#dc2626"},
-                      {"price": pl["target"], "title": f"1:{RR_BOOK:g} · 70%", "color": "#d97706"}]
+                      {"price": pl["target"], "title": f"1:{RR_BOOK:g} · {int(BOOK_PART * 100)}%", "color": "#d97706"}]
         elif m.get("phase") in ("low", "up"):
             lines.append({"price": round(m["low"], 2), "title": "LOW", "color": "#7c3aed"})
             if m.get("phase") == "up" and m.get("high") is not None:

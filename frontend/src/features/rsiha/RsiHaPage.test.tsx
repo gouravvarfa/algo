@@ -19,11 +19,11 @@ const DATA = {
   position: null,
   trades: [{ id: 't1', entered: '2026-12-24 11:12:03', exited: '2026-12-24 12:03:10', side: 'PE', symbol: 'NIFTY30DEC2625350PE', entry: 100, lots: 76, qty: 4940,
     level: 25_360, stop: 25_400, target: 25_314, booked: true, why: 'STOP', pnl: 49_335, charges: 900, slippage: 4940, net: 43_495,
-    legs: [{ t: '2026-12-24 11:30:00', lots: 53, qty: 3445, exit: 123, why: '1:1.15', nifty: 25_314, pnl: 79_235 },
+    legs: [{ t: '2026-12-24 11:30:00', lots: 53, qty: 3445, exit: 123, why: '1:1.5', nifty: 25_314, pnl: 79_235 },
       { t: '2026-12-24 12:03:10', lots: 23, qty: 1495, exit: 80, why: 'STOP', nifty: 25_400.5, pnl: -29_900 }] }],
   count: 1, wins: 1, gross: 49_335, net: 43_495, charges: 5840,
   log: [{ t: '2026-12-24 10:54:00', msg: '10:51 PUT setup ready' }], notes: [],
-  rules: { tf: 3, rsi: 28, oversold: 30, overbought: 70, near: 32, near_ob: 68, rr: 1.15, book_pct: 70, last_entry: '15:00', exit_at: '15:15' },
+  rules: { tf: 3, rsi: 28, oversold: 30, overbought: 70, near: 32, near_ob: 68, rr: 1.5, book_pct: 50, last_entry: '15:00', exit_at: '15:15' },
 }
 const ok = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))
 
@@ -43,7 +43,7 @@ describe('RSI Reversal · Heikin Ashi (owner, 24 Dec 2026)', () => {
     expect(await screen.findByRole('heading', { name: 'RSI Reversal · Heikin Ashi · NIFTY 3-min · PAPER' })).toBeInTheDocument()
     expect(screen.getByText(/no wicks: every level is the Heikin Ashi body/)).toBeInTheDocument()
     expect(screen.getByText(/READY · BUY the ATM PUT the moment its premium trades above/)).toBeInTheDocument()
-    expect(screen.getByText(/53 @ 123 \(1:1.15 \(70%\), 11:30\) · 23 @ 80 \(Stop-loss, 12:03\)/)).toBeInTheDocument()
+    expect(screen.getByText(/53 @ 123 \(1:1.5, 11:30\) · 23 @ 80 \(Stop-loss, 12:03\)/)).toBeInTheDocument()
     await waitFor(() => expect(calls.some((c) => c.url.includes('/api/rsi-ha/chart'))).toBe(true))
     fireEvent.click(screen.getByRole('button', { name: 'Switch OFF' }))
     await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.includes('/api/rsi-ha/settings') && c.body === JSON.stringify({ enabled: false }))).toBe(true))
