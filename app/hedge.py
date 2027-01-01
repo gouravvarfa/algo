@@ -223,10 +223,12 @@ def touched_15m(bars15: list[tuple], price: float, sw: int = 2, away: float = M1
 
 
 def all_lines(u: dict, pos: dict | None) -> list[float]:
-    """Every line a 15-minute close is checked against: the person's own, the system's daily / weekly ones and the entry day's 15-minute ones."""
+    """Every line a 15-minute close is checked against: the person's own and the system's MAIN daily / weekly ones (owner, 1 Jan 2027:
+    the most-touched 15-minute line was dropped — it rolled the week on noise; the December replay showed rolling on it turned the net
+    from a profit into a loss, so only the main daily / weekly support / resistance move the position now)."""
     out = [x["price"] for x in u.get("lines", [])]
     if pos:
-        out += [x["price"] for x in pos.get("auto_lines", [])] + [x["price"] for x in pos.get("m15_lines", [])]
+        out += [x["price"] for x in pos.get("auto_lines", [])]
     return out
 
 
@@ -886,18 +888,15 @@ class Runner:
         return lines
 
     async def _set_system_lines(self, u: dict, pos: dict, now: dt.datetime) -> None:
-        """The system's daily / weekly lines AND the most-touched 15-minute line for this week (owner, 22 Dec 2026: "weekly or daily me
-        support abb tumh khud mark karoge"; 29 Dec 2026: the 15-minute line is the single most-touched one): worked out at the entry and
-        kept for the whole week, so a roll is never decided by a line that moved."""
+        """The system's MAIN daily / weekly lines for this week (owner, 22 Dec 2026: "weekly or daily me support abb tumh khud mark
+        karoge"): worked out at the entry and kept for the whole week, so a roll is never decided by a line that moved. The most-touched
+        15-minute line was dropped on 1 Jan 2027 — it rolled the week on noise, so only the main daily / weekly levels roll now."""
         lines = await asyncio.to_thread(self.system_lines_for, now.date())
         pos["auto_lines"] = lines
+        pos["m15_lines"] = []                      # the 15-minute line no longer rolls the week; kept empty for the stored shape
         if lines:
             note(u, "system lines for this week: " + ", ".join(f"{x['price']:.0f} ({'weekly' if x['tf'] == 'W' else 'daily'} "
                                                               f"{'resistance' if x['kind'] == 'R' else 'support'})" for x in lines), now)
-        m15 = await asyncio.to_thread(self._m15_touched_lines, now.date(), pos.get("spot") or 0.0)
-        pos["m15_lines"] = m15
-        note(u, "15-minute most-touched lines: " + (", ".join(f"{x['price']:.0f} ({'resistance' if x['kind'] == 'R' else 'support'}, "
-                                                              f"{x['touches']} touches)" for x in m15) or "none"), now)
 
     def _m15_touched_lines(self, day: dt.date, price: float) -> list[dict]:
         """This week's 15-minute lines (owner, 29 Dec 2026): the single MOST-TOUCHED resistance above the entry price and support below it,
@@ -1041,7 +1040,7 @@ def view(u: dict, runner: Runner | None) -> dict:
     from app.paper_trading.engine import now_ist
     month = month_view(u, u.get("capital", DEFAULT_CAPITAL), (out_pos or {}).get("total") or 0.0, now_ist().date())   # open week incl. its rolls
     if pos:
-        sys_lines = list(pos.get("auto_lines", [])) + list(pos.get("m15_lines", []))
+        sys_lines = list(pos.get("auto_lines", []))       # the 15-minute most-touched line was dropped (1 Jan 2027): only daily / weekly here
     else:                                           # no open week: the lines the next entry would use (today's, worked out once a day)
         try:
             sys_lines = runner.system_lines_for(now_ist().date()) if runner is not None else []

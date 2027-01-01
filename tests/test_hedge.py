@@ -575,7 +575,8 @@ def test_hand_lines_removed_once_system_lines_stay(tmp_path, monkeypatch):
     assert [x["price"] for x in b["lines_removed"][0]["lines"]] == [25472.0, 25205.0]
     assert "25472" in b["log"][0]["msg"]
     assert b["position"]["auto_lines"] == sys_lines and b["position"]["m15_lines"] == [{"price": 25500.0}]
-    assert hedge.all_lines(b, b["position"]) == [26300.0, 25400.0, 25500.0]
+    # owner, 1 Jan 2027: the 15-minute most-touched line was dropped from the roll check — only the main daily / weekly lines roll the week
+    assert hedge.all_lines(b, b["position"]) == [26300.0, 25400.0]
     # a line drawn afterwards stays: the removal never runs again
     hedge.set_lines(b, [{"price": 25600, "tf": "D"}], now)
     hedge.save_state(st)

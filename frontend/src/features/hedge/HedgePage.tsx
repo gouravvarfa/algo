@@ -53,7 +53,7 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
             BUY a hedge priced closest to ₹{r.hedge} (₹{r.hedge_band?.[0] ?? 1}–₹{r.hedge_band?.[1] ?? 9}) at the sold strike or further out (strictly further when both are the same expiry).</>)}
         {step(4, 'The lines decide the moves: yours and the system\'s',
           <>Every 15-minute candle CLOSE is checked against your support / resistance lines AND the system\'s own (dashed on the chart): 3 resistances + 3 supports it marks on the daily and on the weekly chart at each entry
-            (where price turned most often, recent turns weigh more, snapped to a round 50 / 100), kept for the whole week; and the single MOST-TOUCHED 15-minute resistance above / support below (not every 15-minute level, so a weak nearby level never rolls the week on noise), also kept for the week.
+            (where price turned most often, recent turns weigh more, snapped to a round 50 / 100), kept for the whole week. Only these MAIN daily / weekly levels roll the week — the most-touched 15-minute line was dropped (1 Jan 2027: it rolled the week on noise, which turned the December net from a profit into a loss).
             GAP day (NIFTY opens below a support / above a resistance): the first 15-minute candle (09:15–09:30) must close beyond the line, and then the system WAITS until the price
             breaks that candle's LOW (gap down) / HIGH (gap up); only then it rolls. A 15-minute close back across the line first = no roll.
             <br />• Close BELOW a line (support broken): the PUT side is closed; the CALL side is closed and a fresh ₹{r.sell} call + ₹{r.hedge} hedge is sold (same expiry).
@@ -76,6 +76,7 @@ function Rules({ r, capital }: { r: HedgeData['rules']; capital: number }) {
 export default function HedgePage() {
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['hedge'], queryFn: () => get<HedgeData>('/api/hedge'), refetchInterval: 10_000, retry: false })
+  const realQ = useQuery({ queryKey: ['hedge-real'], queryFn: () => get<RealData>('/api/hedge/real'), refetchInterval: 10_000, retry: false })   // actual money (net after cost), shown above the chart
   const saveLines = useMutation({ mutationFn: (lines: HLine[]) => post('/api/hedge/lines', { lines }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const settings = useMutation({ mutationFn: (b: { enabled?: boolean; capital?: number }) => post('/api/hedge/settings', b), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
   const eventDays = useMutation({ mutationFn: (dates: string[]) => post('/api/hedge/event-days', { dates }), onSuccess: () => qc.invalidateQueries({ queryKey: ['hedge'] }) })
@@ -87,6 +88,7 @@ export default function HedgePage() {
   const [evDate, setEvDate] = useState('')
   const [evClosed, setEvClosed] = useState(false)
   const d = q.data
+  const real = realQ.data
   const lineTf: 'D' | 'W' = tf === '1W' ? 'W' : 'D'       // a line put on the weekly chart is a weekly line, else a daily one
   useEffect(() => { if (d && lines === null) setLines(d.lines) }, [d, lines])
   const evPhase = q.data?.event_notice ? (q.data.event_notice.today_event ? 'event' : q.data.event_notice.pre_event ? 'pre' : '') : ''
@@ -132,9 +134,32 @@ export default function HedgePage() {
           <button className={d.enabled ? 'btn' : 'btn primary'} disabled={settings.isPending} onClick={() => settings.mutate({ enabled: !d.enabled })}>
             {d.enabled ? 'Switch OFF' : 'Switch ON (paper)'}</button>
         </div>
+        {real?.on && real.summary ? (
+          <div style={{ marginTop: 12 }}>
+            <div className="sub" style={{ marginBottom: 6 }}><b style={{ color: 'var(--text)', fontSize: 14 }}>This week · actual money</b> — net after real slippage + charges{real.since ? `, since ${real.since}` : ''}</div>
+            <div className="row" style={{ gap: 28, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              {(real.sources ?? ['angel', 'sahi']).map((src) => {
+                const s = real.summary![src]
+                return (
+                  <div key={src}>
+                    <div className="sub">{SRC_LABEL[src] ?? src} · net</div>
+                    <b style={{ fontSize: 22, color: tone(s.net) }}>{rs(s.net)}</b>
+                    <div className="sub">gross {rs(s.realized)} · slippage −{rs(s.slippage)} · charges −{rs(s.charges)}</div>
+                  </div>)
+              })}
+              <div><div className="sub">gross premium (before cost)</div><b style={{ color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b>
+                {p && <div className="sub">{ptsStr(p.total, p.lots * p.lot_size)} covered</div>}</div>
+            </div>
+          </div>
+        ) : (
+          <div style={{ marginTop: 12 }}>
+            <div className="sub">This week (paper · gross premium)</div>
+            <b style={{ fontSize: 22, color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b>
+            {p && <span className="sub"> · {ptsStr(p.total, p.lots * p.lot_size)} covered</span>}
+            <div className="sub" style={{ marginTop: 2 }}>Gross premium before cost. Switch on the as-if-real book below to see the money after slippage + charges.</div>
+          </div>
+        )}
         <div className="row" style={{ gap: 24, marginTop: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div><div className="sub">This week (paper)</div><b style={{ fontSize: 22, color: tone(p?.total) }}>{p ? rs(p.total) : '–'}</b>
-            {p && <div className="sub">{ptsStr(p.total, p.lots * p.lot_size)} covered</div>}</div>
           <div><div className="sub">All weeks booked</div><b style={{ color: tone(d.booked) }}>{rs(d.booked)}</b></div>
           <div><div className="sub">Weeks done</div><b>{d.cycles.length}</b></div>
           <div><div className="sub">Status</div><b style={{ color: d.enabled ? 'var(--success)' : 'var(--danger)' }}>{d.enabled ? 'ON' : 'OFF'}</b></div>
