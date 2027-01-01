@@ -603,7 +603,7 @@ async def _adv_tb_eval(symbol: str, now) -> dict:
     except LookupError:
         return {"symbol": symbol, "error": "not found"}
     except Exception:
-        log.exception("adv-top-bottom: %s failed", symbol)
+        logging.getLogger(__name__).exception("adv-top-bottom: %s failed", symbol)
         return {"symbol": symbol, "error": "could not evaluate"}
     _ADV_TB_CACHE[symbol] = (_time.monotonic(), view)
     return view
