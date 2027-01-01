@@ -1,6 +1,9 @@
 """Advanced Top Bottom (app/adv_top_bottom.py): HA-line engine + the per-user add / remove list."""
+import asyncio
 import datetime as dt
 import json
+
+import pandas as pd
 
 from app import adv_top_bottom as adv
 
@@ -67,3 +70,77 @@ def test_state_round_trips(tmp_path, monkeypatch):
     adv.save_state(st)
     again = adv.load_state()
     assert again["users"]["u2"]["stocks"] == ["INFY"]
+
+
+# --------------------------------------------------------------------------- the daily-candle cache (throttle-proofing)
+_PATH = [100, 102, 104, 106, 108, 110, 109, 107, 105, 103, 101, 103, 105, 107, 109, 111, 113, 115, 114, 112]
+
+
+class _Meta:
+    exch_seg = "NSE"
+    token = "9999"
+
+
+class _Prov:
+    """A stand-in provider: counts its daily-candle calls so a test can prove when Angel was (not) hit."""
+    def __init__(self, df=None, fail=False):
+        self._df, self._fail, self.calls = df, fail, 0
+
+    async def resolve_index(self, sym):
+        return _Meta()
+
+    async def resolve_equity(self, sym):
+        return _Meta()
+
+    async def get_daily_ohlc_range(self, exch, token, since, now):
+        self.calls += 1
+        if self._fail:
+            raise RuntimeError("AngelOneApiError: HTTP 403")
+        return self._df
+
+
+def _frame(path):
+    dates, o, h, l, c = _ohlc(path)
+    return pd.DataFrame({"open": o, "high": h, "low": l, "close": c}, index=pd.DatetimeIndex(dates))
+
+
+async def _no_future(sym):
+    return (None, None, 0)
+
+
+def test_daily_cache_round_trips_to_the_same_view(tmp_path, monkeypatch):
+    monkeypatch.setattr(adv, "DAILY_CACHE_DIR", tmp_path / "dc")
+    dates, o, h, l, c = _ohlc(_PATH)
+    live = adv.evaluate_series("TEST", dates, o, h, l, c, instrument_class="STOCK", lot_size=50)
+    adv._save_daily_cache("9999", "TEST", dt.datetime(2027, 1, 1, 16), dates, o, h, l, c)
+    view = adv._view_from_cache(adv._load_daily_cache("9999"), "TEST", "STOCK", adv.STOCK_BREAKEVEN_PCT,
+                                50, None, None, stale=True)
+    assert view["candles"] == live["candles"]             # byte-for-byte the same engine output off the saved series
+    assert view["trades"] == live["trades"]
+    assert view["last_close"] == live["last_close"]
+    assert view["stale"] is True and view["data_as_of"] == "2027-01-01"
+
+
+def test_evaluate_serves_the_saved_line_when_angel_throttles(tmp_path, monkeypatch):
+    monkeypatch.setattr(adv, "DAILY_CACHE_DIR", tmp_path / "dc")
+    monkeypatch.setattr(adv, "_future_info", _no_future)
+    monkeypatch.setattr(adv, "_market_open", lambda now: True)
+    ok = _Prov(df=_frame(_PATH))
+    first = asyncio.run(adv.evaluate(ok, "TEST", dt.datetime(2027, 1, 1, 14)))   # fills the disk cache
+    assert ok.calls == 1 and not first.get("stale")
+    bad = _Prov(fail=True)                                                       # another day, Angel now throttling
+    later = asyncio.run(adv.evaluate(bad, "TEST", dt.datetime(2027, 1, 2, 14)))
+    assert bad.calls == 1                                                        # it did try Angel first
+    assert later.get("stale") is True                                           # ...then fell back, marked stale
+    assert later["candles"] == first["candles"]                                 # last-known line, never "could not evaluate"
+
+
+def test_evaluate_reuses_the_sessions_copy_without_calling_angel(tmp_path, monkeypatch):
+    monkeypatch.setattr(adv, "DAILY_CACHE_DIR", tmp_path / "dc")
+    monkeypatch.setattr(adv, "_future_info", _no_future)
+    monkeypatch.setattr(adv, "_market_open", lambda now: True)
+    prov = _Prov(df=_frame(_PATH))
+    asyncio.run(adv.evaluate(prov, "TEST", dt.datetime(2027, 1, 1, 14)))         # first: fetch + save
+    assert prov.calls == 1
+    again = asyncio.run(adv.evaluate(prov, "TEST", dt.datetime(2027, 1, 1, 14, 30)))   # same session: from disk
+    assert prov.calls == 1 and not again.get("stale")                           # no second Angel call, and it is fresh

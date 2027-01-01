@@ -22,6 +22,8 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 STATE_PATH = Path("data/adv_top_bottom/state.json")
+DAILY_CACHE_DIR = STATE_PATH.parent / "daily_cache"   # one <token>.json per instrument: the last daily candles we fetched,
+                                                      # kept on disk so a restart + an Angel throttle still shows the line
 STOCK_BREAKEVEN_PCT = 0.03          # FRACTION, as the engine wants (entry x (1+pct)): stocks arm the breakeven stop at +3%,
                                     # exactly like Top Bottom. Indices pass breakeven_pct=None -> the engine's own 2% index rule.
 DAILY_DAYS = 1900                    # ~5 years of daily candles, like the Top Bottom backtest
@@ -190,6 +192,70 @@ def evaluate_series(symbol: str, dates: list, opens: list[float], highs: list[fl
     }
 
 
+# ------------------------------------------------------------------------------------------- the daily-candle cache
+# Stocks are fetched from Angel One on demand (unlike NIFTY, they are not in the live feed), and Angel throttles the
+# candle endpoint hard (HTTP 403) on quiet days; a deploy/restart then empties the in-memory view cache, so the next
+# request hit a throttle with nothing to fall back on and the page read "could not evaluate". So every successful fetch
+# is also written to disk: a throttle (even straight after a restart) then serves the last saved line, and a copy
+# already fetched for the session is served without calling Angel at all — far less load on the shared data account.
+def _daily_cache_path(token: str) -> Path:
+    return DAILY_CACHE_DIR / f"{token}.json"
+
+
+def _load_daily_cache(token: str) -> dict | None:
+    try:
+        data = json.loads(_daily_cache_path(token).read_text("utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("dates") or not all(
+            k in data for k in ("dates", "open", "high", "low", "close")):
+        return None                                   # ignore a partial/old-shape file rather than crash evaluate()
+    return data
+
+
+def _market_open(now: dt.datetime):
+    """True / False if the NSE cash session is open at `now`, or None when that cannot be told — never assume either."""
+    try:
+        from app.paper_trading.engine import NSE, market_open
+        return bool(market_open(now, NSE))
+    except Exception:
+        log.debug("adv-top-bottom: market_open check failed", exc_info=True)
+        return None
+
+
+def _save_daily_cache(token: str, sym: str, now: dt.datetime, dates: list, opens, highs, lows, closes) -> None:
+    payload = {
+        "token": str(token), "symbol": sym, "fetched_at": now.isoformat(),
+        "session_complete": _market_open(now) is False,   # fetched after the close -> today's finished bar is in here
+        "dates": [d.isoformat() if hasattr(d, "isoformat") else str(d) for d in dates],
+        "open": [float(x) for x in opens], "high": [float(x) for x in highs],
+        "low": [float(x) for x in lows], "close": [float(x) for x in closes],
+    }
+    DAILY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(DAILY_CACHE_DIR), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, _daily_cache_path(token))
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _view_from_cache(cache: dict, sym: str, klass: str, breakeven, lot: int, contract, expiry, *, stale: bool) -> dict:
+    """Rebuild the view straight from a saved daily series — same inputs evaluate_series got live, so the same output."""
+    dates = [dt.datetime.fromisoformat(d) for d in cache["dates"]]
+    view = evaluate_series(sym, dates, cache["open"], cache["high"], cache["low"], cache["close"],
+                           breakeven_pct=breakeven, instrument_class=klass, lot_size=lot, contract=contract, expiry=expiry)
+    if stale:
+        view["stale"] = True
+        view["data_as_of"] = (cache.get("fetched_at") or "")[:10] or None
+    return view
+
+
 async def evaluate(provider, symbol: str, now: dt.datetime) -> dict:
     """Fetch this instrument's real daily candles and return its Advanced Top Bottom view. An index resolves as an index
     (the engine's own 2% breakeven rule); every other name is an F&O stock (3%). It is sized at one lot of the real
@@ -207,16 +273,30 @@ async def evaluate(provider, symbol: str, now: dt.datetime) -> dict:
         raise LookupError(f"{sym}: not found")
     contract, expiry, lot = await _future_info(sym)
     since = now - dt.timedelta(days=DAILY_DAYS)
+
+    # Serve the saved copy without touching Angel when it already holds this session's completed history: during market
+    # hours today's bar is still forming and is dropped anyway, and after the close a copy fetched post-close already
+    # has today's finished bar. This is what cuts the shared-account load; only a new session needs a fresh fetch.
+    cache = _load_daily_cache(m.token)
+    open_now = _market_open(now)
+    if cache and cache.get("fetched_at", "")[:10] == now.date().isoformat() and (
+            open_now is True or (open_now is False and cache.get("session_complete"))):
+        return _view_from_cache(cache, sym, klass, breakeven, lot, contract, expiry, stale=False)
+
     try:
         df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, since, now)
     except Exception as exc:
-        # Angel One throttles candle requests (HTTP 403) hard on quiet days; fall back to the stored daily copy
-        # like the paper engine does, so a throttle shows the last-known line instead of "could not evaluate".
+        # Angel One throttles candle requests (HTTP 403) hard on quiet days, and a restart has just emptied the
+        # in-memory view cache; serve the last saved daily copy (marked stale) so a throttle shows the last-known line
+        # instead of "could not evaluate". Only if nothing was ever saved, fall back to the live store, then give up.
+        if cache:
+            log.warning("adv-top-bottom: %s daily from the disk cache (%s)", sym, str(exc)[:60])
+            return _view_from_cache(cache, sym, klass, breakeven, lot, contract, expiry, stale=True)
         from app.live import candle_store
         df = candle_store.get(m.token, "ONE_DAY", since)
         if not len(df):
             raise
-        log.warning("adv-top-bottom: %s daily from the stored copy (%s)", sym, str(exc)[:60])
+        log.warning("adv-top-bottom: %s daily from the live store (%s)", sym, str(exc)[:60])
     if len(df):
         df = df[df.index.dayofweek < 5]
         df = drop_incomplete_trailing_daily_bar(df, now)
@@ -225,5 +305,7 @@ async def evaluate(provider, symbol: str, now: dt.datetime) -> dict:
                 "candles": [], "swings": [],
                 "latest_top": None, "latest_bottom": None, "position": None, "trades": [], "last_close": None}
     dates = [d.to_pydatetime() if hasattr(d, "to_pydatetime") else d for d in df.index]
-    return evaluate_series(sym, dates, list(df["open"]), list(df["high"]), list(df["low"]), list(df["close"]),
+    opens, highs, lows, closes = list(df["open"]), list(df["high"]), list(df["low"]), list(df["close"])
+    _save_daily_cache(m.token, sym, now, dates, opens, highs, lows, closes)   # survive the next restart + throttle
+    return evaluate_series(sym, dates, opens, highs, lows, closes,
                            breakeven_pct=breakeven, instrument_class=klass, lot_size=lot, contract=contract, expiry=expiry)
