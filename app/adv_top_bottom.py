@@ -206,7 +206,17 @@ async def evaluate(provider, symbol: str, now: dt.datetime) -> dict:
     if m is None:
         raise LookupError(f"{sym}: not found")
     contract, expiry, lot = await _future_info(sym)
-    df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, now - dt.timedelta(days=DAILY_DAYS), now)
+    since = now - dt.timedelta(days=DAILY_DAYS)
+    try:
+        df = await provider.get_daily_ohlc_range(m.exch_seg, m.token, since, now)
+    except Exception as exc:
+        # Angel One throttles candle requests (HTTP 403) hard on quiet days; fall back to the stored daily copy
+        # like the paper engine does, so a throttle shows the last-known line instead of "could not evaluate".
+        from app.live import candle_store
+        df = candle_store.get(m.token, "ONE_DAY", since)
+        if not len(df):
+            raise
+        log.warning("adv-top-bottom: %s daily from the stored copy (%s)", sym, str(exc)[:60])
     if len(df):
         df = df[df.index.dayofweek < 5]
         df = drop_incomplete_trailing_daily_bar(df, now)

@@ -14,7 +14,7 @@ interface Position { direction: 'BUY' | 'SELL'; entry_date: string; entry_price:
 interface TradeRow { direction: 'BUY' | 'SELL'; entry_date: string; entry_price: number; exit_date: string | null; exit_price: number | null; exit_reason: string | null; pnl_points: number | null; pnl_rupees?: number | null; open: boolean }
 interface StockView {
   symbol: string; instrument_class?: string; lot_size?: number; contract?: string | null; expiry?: string | null; candles?: Candle[]; swings?: Swing[]; latest_top?: number | null; latest_bottom?: number | null
-  position?: Position | null; trades?: TradeRow[]; last_close?: number | null; error?: string
+  position?: Position | null; trades?: TradeRow[]; last_close?: number | null; error?: string; stale?: boolean
 }
 interface AdvData { stocks: StockView[]; symbols: string[]; universe?: string[]; indices?: string[]; log: { at: string; msg: string }[]; rules: { breakeven_pct: number; index_breakeven_pct?: number; max_stocks: number; swing_bars: number } }
 
@@ -139,6 +139,7 @@ function StockDashboard({ s, onRemove, removing }: { s: StockView; onRemove: (sy
           <div className="hero-top">
             <span className="eyebrow">Advanced Top Bottom · Heikin-Ashi line · daily · PAPER</span>
             {isIdx && <span className="chip">index</span>}
+            {s.stale && <span className="chip muted" title="Angel One throttled the live candles; showing the last-known view">last known · feed throttled</span>}
           </div>
           <div className="hero-pos">
             {p ? <span className={'dirpill ' + (p.direction === 'BUY' ? 'buy' : 'sell')}>{p.direction === 'BUY' ? '▲ LONG' : '▼ SHORT'}</span>

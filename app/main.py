@@ -604,6 +604,9 @@ async def _adv_tb_eval(symbol: str, now) -> dict:
         return {"symbol": symbol, "error": "not found"}
     except Exception:
         logging.getLogger(__name__).exception("adv-top-bottom: %s failed", symbol)
+        hit = _ADV_TB_CACHE.get(symbol)          # on a throttle, show the last-known view (stale) rather than an error
+        if hit:
+            return {**hit[1], "stale": True}
         return {"symbol": symbol, "error": "could not evaluate"}
     _ADV_TB_CACHE[symbol] = (_time.monotonic(), view)
     return view
